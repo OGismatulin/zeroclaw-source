@@ -556,7 +556,7 @@ pub(crate) enum SteerOutcome {
 
 type SteerWaiter = (tokio::sync::oneshot::Sender<SteerOutcome>, bool);
 
-pub(crate) struct WebhookTurnSlot {
+pub struct WebhookTurnSlot {
     id: u64,
     steer_tx: tokio::sync::mpsc::Sender<String>,
     waiters: Vec<SteerWaiter>,
@@ -851,7 +851,7 @@ pub struct AppState {
     /// Wrapped in `Arc<AtomicU64>` because `AppState: Clone` and `AtomicU64`
     /// is not `Clone`. See `cancel_tokens` for the CAS-removal protocol.
     pub cancel_token_seq: Arc<std::sync::atomic::AtomicU64>,
-    pub(crate) webhook_turns: Arc<std::sync::Mutex<HashMap<String, WebhookTurnSlot>>>,
+    pub webhook_turns: Arc<std::sync::Mutex<HashMap<String, WebhookTurnSlot>>>,
     pub webhook_asks: webhook_ask::WebhookAsks,
     /// Timeout (seconds) for acquiring `webhook_session.lock()` before
     /// returning HTTP 503 `previous_turn_stuck`. Configurable via
@@ -13361,6 +13361,58 @@ path = "{trigger_path}"
         let stop = webhook_json(&state, "tg_user_99999", "/stop", Some("interrupt"), None).await;
         assert_eq!(stop["status"], "stopped");
         assert_eq!(a.await.unwrap()["status"], "cancelled");
+        assert_eq!(provider_impl.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn webhook_steer_after_last_drain_runs_own_turn() {
+        let provider_impl = Arc::new(MockModelProvider::default());
+        provider_impl.slow_ms.store(600, Ordering::SeqCst);
+        let state = make_test_state(provider_impl.clone(), Arc::new(MockMemory));
+        let a_state = state.clone();
+        let a = zeroclaw_spawn::spawn!(async move {
+            webhook_json(&a_state, "tg_user_99999", "m1", Some("steer"), None).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let b = webhook_json(&state, "tg_user_99999", "m2", Some("steer"), None).await;
+        let a = a.await.unwrap();
+        assert_eq!(a["status"], "ok");
+        assert_eq!(b["status"], "ok", "late steer must run its own turn: {b}");
+        assert!(b["response"].as_str().is_some_and(|r| !r.is_empty()));
+        assert_eq!(provider_impl.calls.load(Ordering::SeqCst), 2);
+        let session = state.webhook_session.lock().await;
+        let history = &session.as_ref().unwrap().history;
+        let m2 = history
+            .iter()
+            .filter(|m| m.role == "user" && m.content.ends_with("] m2"))
+            .count();
+        assert_eq!(m2, 1, "m2 must be in history exactly once: {history:?}");
+    }
+
+    #[tokio::test]
+    async fn webhook_owner_future_aborted_cancels_queued_steer() {
+        let provider_impl = Arc::new(MockModelProvider::default());
+        provider_impl.slow_ms.store(1500, Ordering::SeqCst);
+        let state = make_test_state(provider_impl.clone(), Arc::new(MockMemory));
+        let a_state = state.clone();
+        let a = zeroclaw_spawn::spawn!(async move {
+            webhook_json(&a_state, "tg_user_99999", "m1", Some("steer"), None).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let b_state = state.clone();
+        let b = zeroclaw_spawn::spawn!(async move {
+            webhook_json(&b_state, "tg_user_99999", "m2", Some("steer"), None).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        a.abort();
+        assert!(a.await.unwrap_err().is_cancelled());
+        let b = tokio::time::timeout(std::time::Duration::from_secs(3), b)
+            .await
+            .expect("queued steer must be released when the owner future is dropped")
+            .unwrap();
+        assert_eq!(b["status"], "cancelled");
+        assert!(state.webhook_turns.lock().unwrap().is_empty());
+        assert!(state.cancel_tokens.lock().unwrap().is_empty());
         assert_eq!(provider_impl.calls.load(Ordering::SeqCst), 1);
     }
 

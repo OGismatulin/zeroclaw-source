@@ -122,6 +122,8 @@ fn test_state(config: Config) -> AppState {
         #[cfg(feature = "webauthn")]
         webauthn: None,
         webhook_session: Arc::new(tokio::sync::Mutex::new(None)),
+        webhook_turns: Arc::default(),
+        webhook_asks: Arc::default(),
         cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         cancel_token_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         webhook_lock_timeout_secs: 5,
