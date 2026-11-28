@@ -13564,6 +13564,35 @@ path = "{trigger_path}"
         );
     }
 
+    #[tokio::test]
+    async fn webhook_group_session_registers_no_ask_channel() {
+        let provider = Arc::new(ScriptedToolProvider::new(
+            "ask_user",
+            r#"{"question":"Цвет?","timeout_secs":5}"#,
+            0,
+        ));
+        let state = make_test_state(provider.clone(), Arc::new(MockMemory));
+        allow_ask_user(&state);
+        let body = webhook_json(
+            &state,
+            "tg_chat_5_user_1",
+            "спроси цвет",
+            Some("answer"),
+            None,
+        )
+        .await;
+        assert_ne!(body["status"], "cancelled");
+        assert!(state.webhook_asks.lock().unwrap().is_empty());
+        assert!(
+            provider
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.contains("No channels available"))
+        );
+    }
+
     // ── Context compression wiring tests (spec 2026-05-06) ──────────────
 
     /// After a webhook turn completes, WebhookSessionState must carry the
