@@ -979,6 +979,74 @@ pub async fn agent_turn(
     agent_alias: Option<&str>,
     turn_id: Option<&str>,
 ) -> Result<String> {
+    agent_turn_with_steering(
+        config,
+        model_provider,
+        history,
+        tools_registry,
+        observer,
+        provider_name,
+        model,
+        temperature,
+        silent,
+        channel_name,
+        channel_reply_target,
+        multimodal_config,
+        max_tool_iterations,
+        approval,
+        excluded_tools,
+        dedup_exempt_tools,
+        activated_tools,
+        model_switch_callback,
+        strict_tool_parsing,
+        parallel_tools,
+        max_tool_result_chars,
+        context_token_budget,
+        channel,
+        cancellation_token,
+        hooks,
+        origin,
+        memory,
+        agent_alias,
+        turn_id,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn agent_turn_with_steering(
+    config: Option<&zeroclaw_config::schema::Config>,
+    model_provider: &dyn ModelProvider,
+    history: &mut Vec<ChatMessage>,
+    tools_registry: &scoped::ScopedToolRegistry,
+    observer: &dyn Observer,
+    provider_name: &str,
+    model: &str,
+    temperature: Option<f64>,
+    silent: bool,
+    channel_name: &str,
+    channel_reply_target: Option<&str>,
+    multimodal_config: &zeroclaw_config::schema::MultimodalConfig,
+    max_tool_iterations: usize,
+    approval: Option<&ApprovalManager>,
+    excluded_tools: &[String],
+    dedup_exempt_tools: &[String],
+    activated_tools: Option<&std::sync::Arc<std::sync::Mutex<crate::tools::ActivatedToolSet>>>,
+    model_switch_callback: Option<ModelSwitchCallback>,
+    strict_tool_parsing: bool,
+    parallel_tools: bool,
+    max_tool_result_chars: usize,
+    context_token_budget: usize,
+    channel: Option<&dyn Channel>,
+    cancellation_token: Option<CancellationToken>,
+    hooks: Option<&crate::hooks::HookRunner>,
+    origin: TurnOrigin,
+    memory: Option<crate::agent::memory_inject::TurnMemory<'_>>,
+    agent_alias: Option<&str>,
+    turn_id: Option<&str>,
+    steering: Option<&mut tokio::sync::mpsc::Receiver<String>>,
+) -> Result<String> {
     agent_turn_with_sop_reassembly(
         config,
         model_provider,
@@ -1010,6 +1078,7 @@ pub async fn agent_turn(
         agent_alias,
         turn_id,
         None,
+        steering,
     )
     .await
 }
@@ -1047,6 +1116,7 @@ async fn agent_turn_with_sop_reassembly(
     agent_alias: Option<&str>,
     turn_id: Option<&str>,
     sop_reassembly: Option<SopStepReassembly<'_>>,
+    steering: Option<&mut tokio::sync::mpsc::Receiver<String>>,
 ) -> Result<String> {
     let turn_id = turn_id.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_string);
     #[cfg(test)]
@@ -1119,7 +1189,7 @@ async fn agent_turn_with_sop_reassembly(
         channel,
         collected_receipts: None,
         event_tx: None,
-        steering: None,
+        steering,
         new_messages_out: None,
         image_cache: None,
         // Origin and the per-turn memory half are threaded from the entry
@@ -3621,6 +3691,7 @@ pub async fn process_message(
                     Some(agent_alias),
                     Some(&turn_id),
                     Some(SopStepReassembly { config: &config }),
+                    None,
                 ),
             )
             .await
@@ -13495,6 +13566,66 @@ This is an example, not an invocation."#;
             );
             assert_eq!(invocations.load(Ordering::SeqCst), 1);
         });
+    }
+
+    #[tokio::test]
+    async fn agent_turn_with_steering_appends_steer_message_to_history() {
+        let model_provider = ScriptedModelProvider::from_text_responses(vec!["done"]);
+        let tools_registry =
+            crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
+        let mut history = vec![
+            ChatMessage::system("test-system"),
+            ChatMessage::user("hello"),
+        ];
+        let observer = NoopObserver;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(4);
+        tx.send("[steer] добавь итог".to_string()).await.unwrap();
+
+        let result = agent_turn_with_steering(
+            None,
+            &model_provider,
+            &mut history,
+            &tools_registry,
+            &observer,
+            "mock-provider",
+            "mock-model",
+            Some(0.0),
+            true,
+            "webhook",
+            None,
+            &zeroclaw_config::schema::MultimodalConfig::default(),
+            4,
+            None,
+            &[],
+            &[],
+            None,
+            None,
+            false,
+            false,
+            0,
+            0,
+            None,
+            None,
+            None,
+            TurnOrigin::Interactive,
+            None,
+            None,
+            None,
+            Some(&mut rx),
+        )
+        .await
+        .expect("turn completes");
+
+        assert!(result.ends_with("done"));
+        let pos_user = history
+            .iter()
+            .position(|m| m.role == "user" && m.content == "hello")
+            .unwrap();
+        let pos_steer = history
+            .iter()
+            .position(|m| m.role == "user" && m.content == "[steer] добавь итог")
+            .expect("steer message must land in caller history");
+        assert!(pos_steer > pos_user);
     }
 
     #[test]
