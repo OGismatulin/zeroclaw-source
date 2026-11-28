@@ -2926,6 +2926,93 @@ _EVENT_TURN_CANCELLED = "turn_cancelled"
 _EVENT_CONTEXT_STATE = "context_state"
 _EVENT_PROVIDER_FALLBACK = "provider_fallback"
 _EVENT_MCP_CONNECT_FAILURE = "mcp_connect_failure"
+_EVENT_ASK_USER_QUESTION = "ask_user_question"
+
+_ASK_EN_HINT = "_Reply with a number or type your answer._"
+_ASK_RU_HINT = "Ответьте следующим сообщением — номером или текстом."
+_ASK_RU_HINT_FREE = "Ответьте следующим сообщением."
+_ASK_MAX_CHARS = 3500
+
+_PLAN_MARKS = {"completed": "✅", "in_progress": "▶️", "pending": "⬜"}
+_PLAN_MIN_INTERVAL_SECS = 15.0
+_PLAN_MAX_MESSAGES = 12
+_PLAN_MAX_ITEMS = 20
+_PLAN_ITEM_MAX_CHARS = 200
+_PLAN_MAX_CHARS = 4000
+_MD_ESCAPE = str.maketrans({c: "\\" + c for c in "\\*_#[]$~|=`"})
+
+
+@dataclass(frozen=True, slots=True)
+class _PlanItem:
+    content: str
+    status: str
+    active_form: str | None
+
+
+def _md_text(value: str) -> str:
+    """Escape model text for bot rich Markdown (rich-markdown.md escape table)."""
+    return html.escape(" ".join(value.split()), quote=False).translate(_MD_ESCAPE)
+
+
+def _parse_todo_plan(arguments: str) -> list[_PlanItem] | None:
+    """Mirror of Rust todo_write::parse_entries; None means invalid."""
+    try:
+        data = json.loads(arguments)
+    except (TypeError, ValueError):
+        return None
+    todos = data.get("todos") if isinstance(data, dict) else None
+    if not isinstance(todos, list):
+        return None
+    items: list[_PlanItem] = []
+    for raw in todos:
+        if not isinstance(raw, dict):
+            return None
+        content, status = raw.get("content"), raw.get("status")
+        if not isinstance(content, str) or not content:
+            return None
+        if not isinstance(status, str) or status not in _PLAN_MARKS:
+            return None
+        active = raw.get("activeForm")
+        items.append(_PlanItem(content, status, active if isinstance(active, str) and active else None))
+    return items
+
+
+def _matching_ask_args(queue: "deque[str] | None", text: str) -> str:
+    """The ask_user start whose question Rust published (parallel calls share the queue)."""
+    for raw in reversed(queue or ()):
+        try:
+            args = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        question = args.get("question") if isinstance(args, dict) else None
+        # Rust trims the question before it publishes it
+        if isinstance(question, str) and f"**{question.strip()}**" in text:
+            return raw
+    return ""
+
+
+def _plan_sig(items: list[_PlanItem]) -> tuple[tuple[str, str, str | None], ...]:
+    return tuple((i.content, i.status, i.active_form) for i in items)
+
+
+def _render_plan(items: list[_PlanItem]) -> str:
+    done = sum(item.status == "completed" for item in items)
+    text = ""
+    # The budget binds the escaped text (`&` becomes `&amp;`), so shorten items until it fits.
+    for cap in (_PLAN_ITEM_MAX_CHARS, 100, 50, 25):
+        lines = [f"📋 **План** · {done} из {len(items)}", ""]
+        for item in items[:_PLAN_MAX_ITEMS]:
+            label = item.active_form if item.status == "in_progress" and item.active_form else item.content
+            label = " ".join(label.split())
+            if len(label) > cap:
+                label = label[:cap] + "…"
+            lines.append(f"- {_PLAN_MARKS[item.status]} {_md_text(label)}")
+        if len(items) > _PLAN_MAX_ITEMS:
+            lines.append(f"- … ещё {len(items) - _PLAN_MAX_ITEMS}")
+        text = "\n".join(lines)
+        if len(text.encode("utf-16-le")) // 2 <= _PLAN_MAX_CHARS:
+            break
+    return text
 
 
 class _ToolEvent(TypedDict):
@@ -3064,6 +3151,53 @@ def _consume_mcp_connect_failure(
     post_notify(int(operator_user_id), message)
 
 
+class _SharedNotifiers:
+    """One ProgressNotifier per daemon while any request of its user is in flight.
+
+    Steering keeps a second request open for the whole first turn; a notifier
+    per request would send every progress event twice.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        # key -> [notifier, refs, stopped event or None while running]
+        self._live: dict[str, list[Any]] = {}
+
+    def acquire(
+        self, key: str, factory: Callable[[], "ProgressNotifier"]
+    ) -> "ProgressNotifier":
+        while True:
+            with self._lock:
+                entry = self._live.get(key)
+                if entry is None:
+                    notifier = factory()
+                    notifier.start()
+                    entry = self._live[key] = [notifier, 0, None]
+                if entry[2] is None:
+                    entry[1] += 1
+                    return entry[0]
+                stopping = entry[2]
+            # A second reader would resend the events the draining one still reads.
+            stopping.wait(5.0)
+
+    def release(self, key: str) -> None:
+        with self._lock:
+            entry = self._live.get(key)
+            if entry is None or entry[2] is not None:
+                return
+            entry[1] -= 1
+            if entry[1] > 0:
+                return
+            entry[2] = threading.Event()
+        try:
+            entry[0].stop()
+        finally:
+            with self._lock:
+                if self._live.get(key) is entry:
+                    del self._live[key]
+            entry[2].set()
+
+
 class ProgressNotifier:
     """Monitor runtime trace and send progress notifications to Telegram.
 
@@ -3198,7 +3332,9 @@ class ProgressNotifier:
         fallback_lock: threading.Lock | None = None,
         fallback_window_secs: int = 1800,
         mcp_failure_tracker: _McpFailureTracker | None = None,
+        private_session: bool = True,
     ) -> None:
+        self.private_session = private_session
         self.trace_path = trace_path
         self.user_id = user_id
         self.notify_url = notify_url
@@ -3222,6 +3358,11 @@ class ProgressNotifier:
         self._last_sent_ts: float = float("-inf")
         self._ctx_state = ctx_state
         self._ctx_state_lock = ctx_state_lock
+        self._plan_sent_sig: tuple[tuple[str, str, str | None], ...] | None = None
+        self._plan_pending: list[_PlanItem] | None = None
+        self._plan_last_sent: float = float("-inf")
+        self._plan_sent = 0
+        self._plan_pending_lag_ms = -1
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._monitor, daemon=True)
@@ -3316,6 +3457,9 @@ class ProgressNotifier:
             drain_reopened = False
             while True:
                 stopping = self._stop.is_set()
+                self._flush_pending_plan(
+                    now=time.monotonic(), force=False, log_deferred=False
+                )
 
                 line = f.readline()
                 if not line:
@@ -3406,6 +3550,7 @@ class ProgressNotifier:
                         f"reason={payload.get('reason', '')}",
                         flush=True,
                     )
+                    pending_starts.clear()
                     continue
 
                 if et == _EVENT_CONTEXT_STATE:
@@ -3420,6 +3565,18 @@ class ProgressNotifier:
                     self._handle_mcp_connect_failure(event)
                     continue
 
+                if et == _EVENT_ASK_USER_QUESTION:
+                    self._handle_ask_question(
+                        event,
+                        start_args=_matching_ask_args(
+                            pending_starts.get("ask_user"), str(payload.get("text") or "")
+                        ),
+                    )
+                    # the agent now waits for a human, not for the model
+                    mark_activity()
+                    state["watchdog_fired"] = True
+                    continue
+
                 if et == _EVENT_TOOL_CALL_START:
                     tool = payload.get("tool", "")
                     args = payload.get("arguments", "")
@@ -3431,6 +3588,21 @@ class ProgressNotifier:
                     tool = str(payload.get("tool", ""))
                     queue = pending_starts.get(tool)
                     args_str = queue.popleft() if queue else ""
+
+                    if tool == "TodoWrite":
+                        self._handle_plan(
+                            args_str,
+                            success=bool(event.get("success", True)),
+                            now=time.monotonic(),
+                            lag_ms=self._event_lag_ms(event),
+                        )
+                        mark_activity()
+                        continue
+
+                    # the question was already shown on ask_user_question
+                    if tool == "ask_user":
+                        mark_activity()
+                        continue
 
                     # Skip notify_telegram — our own progress mechanism.
                     if tool == "shell" and "notify_telegram" in args_str:
@@ -3489,6 +3661,9 @@ class ProgressNotifier:
                 self._flush_buffer(buffer, force=True)
                 stats["flush_sent"] += 1
         finally:
+            # also runs on the early returns above: a deferred plan must not be lost
+            with contextlib.suppress(Exception):
+                self._flush_pending_plan(now=time.monotonic(), force=True)
             try:
                 f.close()
             except Exception:
@@ -3525,6 +3700,116 @@ class ProgressNotifier:
             # silently dropping possible current-turn progress.
             return True
         return event_ts >= self._started_at
+
+    def _event_lag_ms(self, event: dict[str, object]) -> int:
+        ts = self._parse_event_timestamp(event)
+        if ts is None:
+            return -1
+        return max(0, int((datetime.now(timezone.utc) - ts).total_seconds() * 1000))
+
+    def _plan_log(
+        self, items: list[_PlanItem] | None, outcome: str, lag_ms: int
+    ) -> None:
+        n = len(items) if items else 0
+        done = sum(i.status == "completed" for i in items) if items else 0
+        print(
+            f"[ProgressNotifier] plan user={self.user_id} items={n} done={done} "
+            f"outcome={outcome} lag_ms={lag_ms}",
+            flush=True,
+        )
+
+    def _handle_plan(
+        self, arguments: str, *, success: bool, now: float, lag_ms: int = -1
+    ) -> None:
+        if not self.private_session:
+            self._plan_log(None, "group", lag_ms)
+            return
+        if not success:
+            self._plan_log(None, "tool_failed", lag_ms)
+            return
+        items = _parse_todo_plan(arguments)
+        if items is None:
+            self._plan_log(None, "invalid", lag_ms)
+            return
+        if not items:
+            # an empty list clears the tracker: the deferred state is stale
+            self._plan_pending = None
+            self._plan_sent_sig = ()
+            self._plan_log(items, "empty", lag_ms)
+            return
+        if _plan_sig(items) == self._plan_sent_sig:
+            self._plan_pending = None
+            self._plan_log(items, "dedup", lag_ms)
+            return
+        self._plan_pending = items
+        self._plan_pending_lag_ms = lag_ms
+        self._flush_pending_plan(now=now, force=False)
+
+    def _flush_pending_plan(
+        self, *, now: float, force: bool, log_deferred: bool = True
+    ) -> None:
+        items = self._plan_pending
+        if items is None:
+            return
+        if self._plan_sent >= _PLAN_MAX_MESSAGES:
+            self._plan_pending = None
+            self._plan_log(items, "capped", self._plan_pending_lag_ms)
+            return
+        if not force and now - self._plan_last_sent < _PLAN_MIN_INTERVAL_SECS:
+            if log_deferred:
+                self._plan_log(items, "deferred", self._plan_pending_lag_ms)
+            return
+        self._plan_pending = None
+        self._plan_last_sent = now
+        self._plan_sent += 1
+        self._plan_sent_sig = _plan_sig(items)
+        try:
+            ok = self._post_notify(int(self.user_id), _render_plan(items), log_body=False)
+        except Exception:
+            ok = False
+        self._plan_log(items, "sent" if ok else "send_failed", self._plan_pending_lag_ms)
+
+    def _handle_ask_question(self, event: dict, *, start_args: str) -> None:
+        lag = self._event_lag_ms(event)
+        try:
+            args = json.loads(start_args) if start_args else {}
+        except ValueError:
+            args = {}
+        question = args.get("question") if isinstance(args, dict) else None
+        if isinstance(question, str) and question.strip():
+            raw = args.get("choices")
+            # same normalisation as ask_user.rs: non-empty strings, trimmed
+            choices = (
+                [c.strip() for c in raw if isinstance(c, str) and c.strip()]
+                if isinstance(raw, list) else []
+            )
+            parts = ["❓ **Вопрос агента**", "", _md_text(question.strip()[:_ASK_MAX_CHARS])]
+            if choices:
+                parts.append("")
+                parts.extend(f"{i}. {_md_text(c)}" for i, c in enumerate(choices, 1))
+            has_choices = bool(choices)
+        else:
+            # Rust already built this text with markup, so it is not escaped again
+            text = str((event.get("payload") or {}).get("text") or "")
+            has_choices = _ASK_EN_HINT in text
+            text = text.replace(_ASK_EN_HINT, "").strip()[:_ASK_MAX_CHARS]
+            if not text:
+                print(
+                    f"[ProgressNotifier] ask user={self.user_id} outcome=invalid lag_ms={lag}",
+                    flush=True,
+                )
+                return
+            parts = ["❓ **Вопрос агента**", "", text]
+        parts += ["", _ASK_RU_HINT if has_choices else _ASK_RU_HINT_FREE]
+        try:
+            ok = self._post_notify(int(self.user_id), "\n".join(parts), log_body=False)
+        except Exception:
+            ok = False
+        print(
+            f"[ProgressNotifier] ask user={self.user_id} "
+            f"outcome={'sent' if ok else 'send_failed'} lag_ms={lag}",
+            flush=True,
+        )
 
     def _describe_tool(self, tool: str, args_str: str) -> str:
         if tool == "shell":
@@ -3642,7 +3927,9 @@ class ProgressNotifier:
             summary += f" — ошибок: {errors}"
         return summary
 
-    def _post_notify(self, user_id: int, message: str) -> None:
+    def _post_notify(
+        self, user_id: int, message: str, *, log_body: bool = True
+    ) -> bool:
         try:
             payload = json.dumps({"user_id": user_id, "message": message}).encode()
             req = request.Request(
@@ -3655,12 +3942,15 @@ class ProgressNotifier:
                 },
             )
             with request.urlopen(req, timeout=5.0) as resp:
+                shown = message if log_body else f"<{len(message)} chars>"
                 print(
-                    f"[ProgressNotifier] sent ({resp.status}) to {user_id}: {message}",
+                    f"[ProgressNotifier] sent ({resp.status}) to {user_id}: {shown}",
                     flush=True,
                 )
+            return True
         except Exception as exc:
             print(f"[ProgressNotifier] send failed to {user_id}: {exc}", flush=True)
+            return False
 
     def _send_notify(self, message: str) -> None:
         print(f"[ProgressNotifier] dispatching: {message}", flush=True)
@@ -5620,39 +5910,46 @@ def build_default_server(settings: ManagerSettings) -> GatewayManagerServer:
         notify_secret=notify_secret,
     )
 
+    shared_notifiers = _SharedNotifiers()
+
     def _forward(
         instance: DaemonInstance,
         *,
         headers: dict[str, str],
         body: bytes,
     ) -> tuple[int, dict[str, object]]:
-        notifier: ProgressNotifier | None = None
+        notifier_key: str | None = None
         user_id = instance.user_key.removeprefix("tg_")
         if notify_url and user_id.isdigit():
             trace_path = (
                 instance.workspace_root / "workspace" / "logs" / "runtime-trace.jsonl"
             )
-            notifier = ProgressNotifier(
-                trace_path=trace_path,
-                user_id=user_id,
-                notify_url=notify_url,
-                notify_secret=notify_secret,
-                ctx_state=ctx_state,
-                ctx_state_lock=ctx_state_lock,
-                operator_user_id=operator_user_id,
-                fallback_state=fallback_state,
-                fallback_lock=fallback_lock,
-                fallback_window_secs=fallback_window_secs,
-                mcp_failure_tracker=mcp_failure_tracker,
+            private_session = (headers.get("X-Session-Id") or "").startswith("tg_user_")
+            notifier_key = instance.user_key
+            shared_notifiers.acquire(
+                notifier_key,
+                lambda: ProgressNotifier(
+                    trace_path=trace_path,
+                    user_id=user_id,
+                    notify_url=notify_url,
+                    notify_secret=notify_secret,
+                    ctx_state=ctx_state,
+                    ctx_state_lock=ctx_state_lock,
+                    operator_user_id=operator_user_id,
+                    fallback_state=fallback_state,
+                    fallback_lock=fallback_lock,
+                    fallback_window_secs=fallback_window_secs,
+                    mcp_failure_tracker=mcp_failure_tracker,
+                    private_session=private_session,
+                ),
             )
-            notifier.start()
         try:
             return forward_webhook_to_child(
                 instance, headers=headers, body=body, timeout=timeout
             )
         finally:
-            if notifier:
-                notifier.stop()
+            if notifier_key is not None:
+                shared_notifiers.release(notifier_key)
 
     def _janitor_alert(code: str, error: str, hint: str) -> None:
         operator_error_notifier.notify(
