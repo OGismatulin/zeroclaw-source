@@ -95,6 +95,8 @@ async fn cancellation_webhook(
             message: message.into(),
             model: None,
             provider: None,
+            on_busy: None,
+            user_text: None,
         })),
     )
     .await

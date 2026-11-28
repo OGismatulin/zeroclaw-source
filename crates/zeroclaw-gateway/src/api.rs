@@ -2352,6 +2352,8 @@ pub(crate) mod tests {
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_session: Arc::new(tokio::sync::Mutex::new(None)),
+            webhook_turns: Arc::default(),
+            webhook_asks: Arc::default(),
             hooks: None,
         }
     }

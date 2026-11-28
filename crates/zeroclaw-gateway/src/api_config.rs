@@ -2682,6 +2682,8 @@ mod tests {
             cancel_token_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             webhook_lock_timeout_secs: 5,
             webhook_session: Arc::new(tokio::sync::Mutex::new(None)),
+            webhook_turns: Arc::default(),
+            webhook_asks: Arc::default(),
             hooks: None,
         }
     }

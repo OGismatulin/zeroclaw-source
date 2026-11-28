@@ -45,6 +45,7 @@ pub mod tls;
 pub mod version;
 #[cfg(feature = "gateway-voice-duplex")]
 pub mod voice_duplex;
+pub mod webhook_ask;
 #[cfg(any(
     feature = "channel-linq",
     feature = "channel-nextcloud",
@@ -511,6 +512,193 @@ pub(crate) fn cas_remove_cancel_token(state: &AppState, session_id: &str, my_id:
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OnBusy {
+    Legacy,
+    Steer,
+    Answer,
+    Interrupt,
+}
+
+impl OnBusy {
+    pub(crate) fn parse(raw: Option<&str>, session_id: &str) -> Self {
+        let parsed = match raw {
+            None => Self::Legacy,
+            Some("steer") => Self::Steer,
+            Some("answer") => Self::Answer,
+            Some("interrupt") => Self::Interrupt,
+            Some(other) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                        .with_attrs(::serde_json::json!({
+                            "on_busy": other.chars().take(32).collect::<String>()
+                        })),
+                    "unknown webhook on_busy value, using legacy behaviour"
+                );
+                Self::Legacy
+            }
+        };
+        if parsed == Self::Steer && !session_id.starts_with("tg_user_") {
+            Self::Legacy
+        } else {
+            parsed
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SteerOutcome {
+    Absorbed,
+    Rerun,
+    Cancelled,
+}
+
+type SteerWaiter = (tokio::sync::oneshot::Sender<SteerOutcome>, bool);
+
+pub(crate) struct WebhookTurnSlot {
+    id: u64,
+    steer_tx: tokio::sync::mpsc::Sender<String>,
+    waiters: Vec<SteerWaiter>,
+}
+
+pub(crate) enum Claim {
+    Owner(OwnedTurn),
+    Queued(tokio::sync::oneshot::Receiver<SteerOutcome>),
+}
+
+const STEER_QUEUE_CAP: usize = 16;
+
+fn cancel_waiters(waiters: Vec<SteerWaiter>) {
+    for (waiter, _) in waiters {
+        let _ = waiter.send(SteerOutcome::Cancelled);
+    }
+}
+
+pub(crate) fn claim_webhook_turn(
+    state: &AppState,
+    session_id: &str,
+    on_busy: OnBusy,
+    steer_text: &str,
+) -> Claim {
+    let mut map = state
+        .webhook_turns
+        .lock()
+        .expect("webhook_turns lock poisoned");
+    if on_busy == OnBusy::Steer
+        && let Some(slot) = map.get_mut(session_id)
+    {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        let in_queue = slot.steer_tx.try_send(steer_text.to_string()).is_ok();
+        slot.waiters.push((ack_tx, in_queue));
+        return Claim::Queued(ack_rx);
+    }
+    let cancel_handle = register_cancel_token(state, session_id);
+    if let Some(old) = map.remove(session_id) {
+        cancel_waiters(old.waiters);
+    }
+    let (steer_tx, steer_rx) = tokio::sync::mpsc::channel(STEER_QUEUE_CAP);
+    let id = cancel_handle.0;
+    map.insert(
+        session_id.to_string(),
+        WebhookTurnSlot {
+            id,
+            steer_tx,
+            waiters: Vec::new(),
+        },
+    );
+    Claim::Owner(OwnedTurn {
+        state: Box::new(state.clone()),
+        session_id: session_id.to_string(),
+        id,
+        steer_rx,
+        cancel_handle,
+        released: false,
+    })
+}
+
+pub(crate) fn stop_webhook_turn(state: &AppState, session_id: &str) {
+    let mut map = state
+        .webhook_turns
+        .lock()
+        .expect("webhook_turns lock poisoned");
+    let (id, _) = register_cancel_token(state, session_id);
+    cas_remove_cancel_token(state, session_id, id);
+    if let Some(old) = map.remove(session_id) {
+        cancel_waiters(old.waiters);
+    }
+}
+
+pub(crate) struct OwnedTurn {
+    state: Box<AppState>,
+    session_id: String,
+    pub(crate) id: u64,
+    pub(crate) steer_rx: tokio::sync::mpsc::Receiver<String>,
+    pub(crate) cancel_handle: (u64, tokio_util::sync::CancellationToken),
+    released: bool,
+}
+
+impl OwnedTurn {
+    pub(crate) fn finish(mut self, turn_ok: bool) {
+        self.release(turn_ok);
+    }
+
+    fn release(&mut self, turn_ok: bool) {
+        if std::mem::replace(&mut self.released, true) {
+            return;
+        }
+        cas_remove_cancel_token(&self.state, &self.session_id, self.cancel_handle.0);
+        let slot = {
+            let mut map = self
+                .state
+                .webhook_turns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match map.get(&self.session_id) {
+                Some(slot) if slot.id == self.id => map.remove(&self.session_id),
+                _ => None,
+            }
+        };
+        let Some(slot) = slot else { return };
+        self.steer_rx.close();
+        let mut leftover = 0usize;
+        while self.steer_rx.try_recv().is_ok() {
+            leftover += 1;
+        }
+        if !turn_ok {
+            cancel_waiters(slot.waiters);
+            return;
+        }
+        let queued = slot
+            .waiters
+            .iter()
+            .filter(|(_, in_queue)| *in_queue)
+            .count();
+        let mut absorbed = queued.saturating_sub(leftover);
+        for (waiter, in_queue) in slot.waiters {
+            let outcome = if in_queue && absorbed > 0 {
+                absorbed -= 1;
+                SteerOutcome::Absorbed
+            } else {
+                SteerOutcome::Rerun
+            };
+            let _ = waiter.send(outcome);
+        }
+    }
+}
+
+impl Drop for OwnedTurn {
+    fn drop(&mut self) {
+        self.release(false);
+    }
+}
+
+#[derive(Default)]
+pub struct WebhookTurnExtras<'a> {
+    pub steering: Option<&'a mut tokio::sync::mpsc::Receiver<String>>,
+    pub ask_channel: Option<Arc<dyn zeroclaw_api::channel::Channel>>,
+}
+
 /// The default agent alias for the gateway's no-`?agent=` listings: the
 /// lexicographically smallest ENABLED agent alias, or `None` when no agent is
 /// enabled. Deterministic by design - `config.agents` is a `HashMap` whose
@@ -663,6 +851,8 @@ pub struct AppState {
     /// Wrapped in `Arc<AtomicU64>` because `AppState: Clone` and `AtomicU64`
     /// is not `Clone`. See `cancel_tokens` for the CAS-removal protocol.
     pub cancel_token_seq: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) webhook_turns: Arc<std::sync::Mutex<HashMap<String, WebhookTurnSlot>>>,
+    pub webhook_asks: webhook_ask::WebhookAsks,
     /// Timeout (seconds) for acquiring `webhook_session.lock()` before
     /// returning HTTP 503 `previous_turn_stuck`. Configurable via
     /// `ZEROCLAW_WEBHOOK_LOCK_TIMEOUT_SECS` env (default 5s).
@@ -1794,6 +1984,8 @@ pub async fn run_gateway(
             None
         },
         webhook_session: Arc::new(TokioMutex::new(None)),
+        webhook_turns: Arc::default(),
+        webhook_asks: Arc::default(),
         hooks,
     };
 
@@ -2930,6 +3122,7 @@ async fn compress_webhook_history(
     }
 }
 
+#[cfg(test)]
 async fn run_gateway_webhook_agentic(
     state: &AppState,
     provider: &dyn ModelProvider,
@@ -2939,6 +3132,31 @@ async fn run_gateway_webhook_agentic(
     message: &str,
     session_id: Option<&str>,
     cancel_handle: Option<(u64, tokio_util::sync::CancellationToken)>,
+) -> anyhow::Result<TurnOutcome> {
+    run_gateway_webhook_agentic_with(
+        state,
+        provider,
+        provider_name,
+        model_name,
+        temperature,
+        message,
+        session_id,
+        cancel_handle,
+        WebhookTurnExtras::default(),
+    )
+    .await
+}
+
+async fn run_gateway_webhook_agentic_with(
+    state: &AppState,
+    provider: &dyn ModelProvider,
+    provider_name: &str,
+    model_name: &str,
+    temperature: Option<f64>,
+    message: &str,
+    session_id: Option<&str>,
+    cancel_handle: Option<(u64, tokio_util::sync::CancellationToken)>,
+    extras: WebhookTurnExtras<'_>,
 ) -> anyhow::Result<TurnOutcome> {
     if let Some(error) = needs_quickstart_for(model_name) {
         return Err(error);
@@ -3359,7 +3577,7 @@ async fn run_gateway_webhook_agentic(
             use ::zeroclaw_log::Instrument as _;
             let result = zeroclaw_runtime::agent::loop_::scope_session_key(
                 session_key_for_scope,
-                zeroclaw_runtime::agent::loop_::agent_turn(
+                zeroclaw_runtime::agent::loop_::agent_turn_with_steering(
                     Some(&config),
                     provider,
                     &mut history,
@@ -3395,6 +3613,7 @@ async fn run_gateway_webhook_agentic(
                     None,
                     Some(&agent_alias),
                     Some(&turn_id),
+                    extras.steering,
                 )
                 .instrument(session_scope),
             )
@@ -3908,6 +4127,10 @@ pub struct WebhookBody {
     pub model: Option<String>,
     #[serde(default)]
     pub provider: Option<String>,
+    #[serde(default)]
+    pub on_busy: Option<String>,
+    #[serde(default)]
+    pub user_text: Option<String>,
 }
 
 /// Webhook query parameters
@@ -4748,6 +4971,19 @@ async fn handle_webhook(
 
     let message = &webhook_body.message;
     let session_id = webhook_session_id(&headers);
+    let on_busy = session_id.as_deref().map_or(OnBusy::Legacy, |sid| {
+        OnBusy::parse(webhook_body.on_busy.as_deref(), sid)
+    });
+    let user_text = webhook_body.user_text.as_deref().unwrap_or(message);
+    if let Some(sid) = session_id.as_deref() {
+        if on_busy == OnBusy::Interrupt {
+            stop_webhook_turn(&state, sid);
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({"status": "stopped", "session_id": sid})),
+            );
+        }
+    }
 
     if state.auto_save && !zeroclaw_memory::should_skip_autosave_content(message) {
         let key = webhook_memory_key();
@@ -4834,6 +5070,61 @@ async fn handle_webhook(
                 });
             }
         };
+    let mut owned: Option<OwnedTurn> = None;
+    if let Some(sid) = session_id.as_deref() {
+        let steer_text = format!(
+            "[{}] {user_text}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S %Z")
+        );
+        loop {
+            match claim_webhook_turn(&state, sid, on_busy, &steer_text) {
+                Claim::Owner(o) => {
+                    owned = Some(o);
+                    break;
+                }
+                Claim::Queued(ack) => {
+                    let outcome = ack.await.unwrap_or(SteerOutcome::Cancelled);
+                    let label = match outcome {
+                        SteerOutcome::Absorbed => "absorbed",
+                        SteerOutcome::Rerun => "rerun",
+                        SteerOutcome::Cancelled => "cancelled",
+                    };
+                    zeroclaw_runtime::observability::runtime_trace::record_event(
+                        "webhook_steer",
+                        Some("webhook"),
+                        None,
+                        None,
+                        None,
+                        Some(outcome != SteerOutcome::Cancelled),
+                        None,
+                        serde_json::json!({"session_id": sid, "outcome": label}),
+                    );
+                    match outcome {
+                        SteerOutcome::Rerun => continue,
+                        SteerOutcome::Absorbed => {
+                            return (
+                                StatusCode::OK,
+                                Json(serde_json::json!({"status": "steered", "session_id": sid})),
+                            );
+                        }
+                        SteerOutcome::Cancelled => {
+                            return (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "status": "cancelled",
+                                    "model": model_name,
+                                    "provider": provider_name,
+                                    "session_id": sid,
+                                })),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let cancel_handle = owned.as_ref().map(|o| o.cancel_handle.clone());
+
     let started_at = Instant::now();
 
     state.observer.record_event(
@@ -4857,13 +5148,6 @@ async fn handle_webhook(
         },
     );
 
-    // Register a fresh cancellation token under the session_id key.
-    // If a previous turn (M1) was still in flight, this also signals it to abort.
-    // run_gateway_webhook_agentic uses the (id, token) handle for CAS-removal.
-    let cancel_handle = session_id
-        .as_deref()
-        .map(|sid| register_cancel_token(&state, sid));
-
     // Default path inherits the daemon temperature captured at startup;
     // override providers let the provider decide (None) — the explicit
     // (provider, model) pair carries no temperature of its own.
@@ -4872,7 +5156,8 @@ async fn handle_webhook(
         ActiveProvider::Owned(_) => None,
     };
 
-    match run_gateway_webhook_agentic(
+    let ask_channel = None;
+    let outcome_result = run_gateway_webhook_agentic_with(
         &state,
         active.as_ref_dyn(),
         &provider_name,
@@ -4881,9 +5166,16 @@ async fn handle_webhook(
         message,
         session_id.as_deref(),
         cancel_handle,
+        WebhookTurnExtras {
+            steering: owned.as_mut().map(|o| &mut o.steer_rx),
+            ask_channel,
+        },
     )
-    .await
-    {
+    .await;
+    if let Some(o) = owned.take() {
+        o.finish(matches!(&outcome_result, Ok(TurnOutcome::Ok(_))));
+    }
+    match outcome_result {
         Ok(TurnOutcome::Ok(response)) => {
             let duration = started_at.elapsed();
             // NOTE: agentic webhook path does not yet surface token usage
@@ -7293,6 +7585,8 @@ mod tests {
             cancel_token_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             webhook_lock_timeout_secs: 5,
             webhook_session: Arc::new(TokioMutex::new(None)),
+            webhook_turns: Arc::default(),
+            webhook_asks: Arc::default(),
             hooks: None,
             sop_engine: None,
             sop_audit: None,
@@ -8471,6 +8765,8 @@ path = "{trigger_path}"
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_session: Arc::new(TokioMutex::new(None)),
+            webhook_turns: Arc::default(),
+            webhook_asks: Arc::default(),
             hooks: None,
         };
 
@@ -8562,6 +8858,8 @@ path = "{trigger_path}"
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_session: Arc::new(TokioMutex::new(None)),
+            webhook_turns: Arc::default(),
+            webhook_asks: Arc::default(),
             hooks: None,
         };
 
@@ -9411,6 +9709,8 @@ path = "{trigger_path}"
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_session: Arc::new(TokioMutex::new(None)),
+            webhook_turns: Arc::default(),
+            webhook_asks: Arc::default(),
             hooks: None,
         };
 
@@ -9421,6 +9721,8 @@ path = "{trigger_path}"
             message: "hello".into(),
             model: None,
             provider: None,
+            on_busy: None,
+            user_text: None,
         }));
         let first = handle_webhook(
             State(state.clone()),
@@ -9437,6 +9739,8 @@ path = "{trigger_path}"
             message: "hello".into(),
             model: None,
             provider: None,
+            on_busy: None,
+            user_text: None,
         }));
         let second = handle_webhook(
             State(state),
@@ -9635,6 +9939,8 @@ path = "{trigger_path}"
                 message: "deploy".into(),
                 model: None,
                 provider: None,
+                on_busy: None,
+                user_text: None,
             })),
         )
         .await
@@ -9656,6 +9962,8 @@ path = "{trigger_path}"
                 message: "chat instead".into(),
                 model: None,
                 provider: None,
+                on_busy: None,
+                user_text: None,
             })),
         )
         .await
@@ -9691,6 +9999,8 @@ path = "{trigger_path}"
                 message: "chat".into(),
                 model: None,
                 provider: None,
+                on_busy: None,
+                user_text: None,
             })),
         )
         .await
@@ -9905,6 +10215,8 @@ path = "{trigger_path}"
                 message: "deploy".into(),
                 model: None,
                 provider: None,
+                on_busy: None,
+                user_text: None,
             })),
         )
         .await
@@ -10050,6 +10362,8 @@ path = "{trigger_path}"
                 message: "hello".into(),
                 model: None,
                 provider: None,
+                on_busy: None,
+                user_text: None,
             })),
         )
         .await
@@ -10197,6 +10511,8 @@ path = "{trigger_path}"
                 message: "deploy".into(),
                 model: None,
                 provider: None,
+                on_busy: None,
+                user_text: None,
             })),
         )
         .await
@@ -10256,6 +10572,8 @@ path = "{trigger_path}"
                 message: "deploy".into(),
                 model: None,
                 provider: None,
+                on_busy: None,
+                user_text: None,
             })),
         )
         .await
@@ -10340,6 +10658,8 @@ path = "{trigger_path}"
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_session: Arc::new(TokioMutex::new(None)),
+            webhook_turns: Arc::default(),
+            webhook_asks: Arc::default(),
             hooks: None,
         };
 
@@ -10358,6 +10678,8 @@ path = "{trigger_path}"
                 message: "hello".into(),
                 model: None,
                 provider: None,
+                on_busy: None,
+                user_text: None,
             })),
         )
         .await
@@ -10456,6 +10778,8 @@ path = "{trigger_path}"
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_session: Arc::new(TokioMutex::new(None)),
+            webhook_turns: Arc::default(),
+            webhook_asks: Arc::default(),
             hooks: None,
         };
 
@@ -10465,6 +10789,8 @@ path = "{trigger_path}"
             message: "hello one".into(),
             model: None,
             provider: None,
+            on_busy: None,
+            user_text: None,
         }));
         let first = handle_webhook(
             State(state.clone()),
@@ -10481,6 +10807,8 @@ path = "{trigger_path}"
             message: "hello two".into(),
             model: None,
             provider: None,
+            on_busy: None,
+            user_text: None,
         }));
         let second = handle_webhook(
             State(state),
@@ -10670,6 +10998,8 @@ path = "{trigger_path}"
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_session: Arc::new(TokioMutex::new(None)),
+            webhook_turns: Arc::default(),
+            webhook_asks: Arc::default(),
             hooks: None,
         };
 
@@ -10682,6 +11012,8 @@ path = "{trigger_path}"
                 message: "hello".into(),
                 model: None,
                 provider: None,
+                on_busy: None,
+                user_text: None,
             })),
         )
         .await
@@ -10763,6 +11095,8 @@ path = "{trigger_path}"
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_session: Arc::new(TokioMutex::new(None)),
+            webhook_turns: Arc::default(),
+            webhook_asks: Arc::default(),
             hooks: None,
         };
 
@@ -10781,6 +11115,8 @@ path = "{trigger_path}"
                 message: "hello".into(),
                 model: None,
                 provider: None,
+                on_busy: None,
+                user_text: None,
             })),
         )
         .await
@@ -10861,6 +11197,8 @@ path = "{trigger_path}"
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_session: Arc::new(TokioMutex::new(None)),
+            webhook_turns: Arc::default(),
+            webhook_asks: Arc::default(),
             hooks: None,
         };
 
@@ -10876,6 +11214,8 @@ path = "{trigger_path}"
                 message: "hello".into(),
                 model: None,
                 provider: None,
+                on_busy: None,
+                user_text: None,
             })),
         )
         .await
@@ -10964,6 +11304,8 @@ path = "{trigger_path}"
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_session: Arc::new(TokioMutex::new(None)),
+            webhook_turns: Arc::default(),
+            webhook_asks: Arc::default(),
             hooks: None,
         };
 
@@ -11061,6 +11403,8 @@ path = "{trigger_path}"
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_session: Arc::new(TokioMutex::new(None)),
+            webhook_turns: Arc::default(),
+            webhook_asks: Arc::default(),
             hooks: None,
         };
 
@@ -11166,6 +11510,8 @@ path = "{trigger_path}"
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_session: Arc::new(TokioMutex::new(None)),
+            webhook_turns: Arc::default(),
+            webhook_asks: Arc::default(),
             hooks: None,
         };
 
@@ -11320,6 +11666,8 @@ path = "{trigger_path}"
             cancel_token_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             webhook_lock_timeout_secs: 5,
             webhook_session: Arc::new(TokioMutex::new(None)),
+            webhook_turns: Arc::default(),
+            webhook_asks: Arc::default(),
             hooks: None,
         };
 
@@ -11899,6 +12247,8 @@ path = "{trigger_path}"
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_session: Arc::new(TokioMutex::new(None)),
+            webhook_turns: Arc::default(),
+            webhook_asks: Arc::default(),
             hooks: None,
         }
     }
@@ -11923,6 +12273,8 @@ path = "{trigger_path}"
                 message: "hello".into(),
                 model: None,
                 provider: None,
+                on_busy: None,
+                user_text: None,
             })),
         )
         .await
@@ -11978,6 +12330,8 @@ path = "{trigger_path}"
                 message: "hello".into(),
                 model: None,
                 provider: None,
+                on_busy: None,
+                user_text: None,
             })),
         )
         .await
@@ -12280,6 +12634,8 @@ path = "{trigger_path}"
                 message: message.into(),
                 model: None,
                 provider: None,
+                on_busy: None,
+                user_text: None,
             })),
         )
         .await
@@ -12497,6 +12853,8 @@ path = "{trigger_path}"
                 message: "hi".into(),
                 model: Some("gpt-5.4".into()),
                 provider: Some("nonexistent-provider".into()),
+                on_busy: None,
+                user_text: None,
             })),
         )
         .await
@@ -12533,6 +12891,8 @@ path = "{trigger_path}"
                 message: "hi".into(),
                 model: Some("   ".into()),
                 provider: None,
+                on_busy: None,
+                user_text: None,
             })),
         )
         .await
@@ -12673,6 +13033,335 @@ path = "{trigger_path}"
                 .any(|m| m.role == "system" && m.content.contains("[turn cancelled]")),
             "history must contain [turn cancelled] marker, got: {history:?}"
         );
+    }
+
+    #[test]
+    fn on_busy_parse_known_unknown_and_group() {
+        assert_eq!(OnBusy::parse(None, "tg_user_1"), OnBusy::Legacy);
+        assert_eq!(OnBusy::parse(Some("steer"), "tg_user_1"), OnBusy::Steer);
+        assert_eq!(OnBusy::parse(Some("answer"), "tg_user_1"), OnBusy::Answer);
+        assert_eq!(
+            OnBusy::parse(Some("interrupt"), "tg_chat_5_user_1"),
+            OnBusy::Interrupt
+        );
+        assert_eq!(OnBusy::parse(Some("bogus"), "tg_user_1"), OnBusy::Legacy);
+        assert_eq!(
+            OnBusy::parse(Some("steer"), "tg_chat_5_user_1"),
+            OnBusy::Legacy
+        );
+    }
+
+    const SID: &str = "tg_user_1";
+
+    fn steer_test_state() -> AppState {
+        make_test_state(Arc::new(MockModelProvider::default()), Arc::new(MockMemory))
+    }
+
+    fn owner(claim: Claim) -> OwnedTurn {
+        match claim {
+            Claim::Owner(o) => o,
+            Claim::Queued(_) => panic!("expected owner"),
+        }
+    }
+
+    fn queued(claim: Claim) -> tokio::sync::oneshot::Receiver<SteerOutcome> {
+        match claim {
+            Claim::Queued(ack) => ack,
+            Claim::Owner(_) => panic!("expected queued"),
+        }
+    }
+
+    async fn outcome(ack: tokio::sync::oneshot::Receiver<SteerOutcome>) -> SteerOutcome {
+        tokio::time::timeout(std::time::Duration::from_secs(2), ack)
+            .await
+            .expect("waiter must get an outcome")
+            .expect("outcome must be sent, not dropped")
+    }
+
+    #[tokio::test]
+    async fn webhook_steer_absorbed_when_drained() {
+        let state = steer_test_state();
+        let mut o = owner(claim_webhook_turn(&state, SID, OnBusy::Steer, "m1"));
+        let ack = queued(claim_webhook_turn(&state, SID, OnBusy::Steer, "m2"));
+        assert_eq!(o.steer_rx.recv().await.as_deref(), Some("m2"));
+        o.finish(true);
+        assert_eq!(outcome(ack).await, SteerOutcome::Absorbed);
+        assert!(state.webhook_turns.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn webhook_steer_leftover_reruns() {
+        let state = steer_test_state();
+        let o = owner(claim_webhook_turn(&state, SID, OnBusy::Steer, "m1"));
+        let ack = queued(claim_webhook_turn(&state, SID, OnBusy::Steer, "m2"));
+        o.finish(true);
+        assert_eq!(outcome(ack).await, SteerOutcome::Rerun);
+    }
+
+    #[tokio::test]
+    async fn webhook_steer_failed_turn_cancels_consumed() {
+        let state = steer_test_state();
+        let mut o = owner(claim_webhook_turn(&state, SID, OnBusy::Steer, "m1"));
+        let ack = queued(claim_webhook_turn(&state, SID, OnBusy::Steer, "m2"));
+        let _ = o.steer_rx.recv().await;
+        o.finish(false);
+        assert_eq!(outcome(ack).await, SteerOutcome::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn webhook_owner_dropped_frees_slot() {
+        let state = steer_test_state();
+        let o = owner(claim_webhook_turn(&state, SID, OnBusy::Steer, "m1"));
+        let ack = queued(claim_webhook_turn(&state, SID, OnBusy::Steer, "m2"));
+        drop(o);
+        assert_eq!(outcome(ack).await, SteerOutcome::Cancelled);
+        assert!(state.webhook_turns.lock().unwrap().is_empty());
+        assert!(state.cancel_tokens.lock().unwrap().get(SID).is_none());
+        let _next = owner(claim_webhook_turn(&state, SID, OnBusy::Steer, "m3"));
+    }
+
+    #[tokio::test]
+    async fn webhook_steer_full_queue_waits_and_reruns() {
+        let state = steer_test_state();
+        let mut o = owner(claim_webhook_turn(&state, SID, OnBusy::Steer, "m1"));
+        let acks: Vec<_> = (0..=STEER_QUEUE_CAP)
+            .map(|i| {
+                queued(claim_webhook_turn(
+                    &state,
+                    SID,
+                    OnBusy::Steer,
+                    &format!("s{i}"),
+                ))
+            })
+            .collect();
+        while o.steer_rx.try_recv().is_ok() {}
+        o.finish(true);
+        let mut got = Vec::new();
+        for ack in acks {
+            got.push(outcome(ack).await);
+        }
+        assert_eq!(
+            got.iter().filter(|x| **x == SteerOutcome::Absorbed).count(),
+            STEER_QUEUE_CAP
+        );
+        assert_eq!(got.last(), Some(&SteerOutcome::Rerun));
+    }
+
+    #[tokio::test]
+    async fn webhook_answer_replaces_owner_and_cancels_waiters() {
+        let state = steer_test_state();
+        let old = owner(claim_webhook_turn(&state, SID, OnBusy::Steer, "m1"));
+        let ack = queued(claim_webhook_turn(&state, SID, OnBusy::Steer, "m2"));
+        let new = owner(claim_webhook_turn(&state, SID, OnBusy::Answer, "m3"));
+        assert!(old.cancel_handle.1.is_cancelled());
+        assert_eq!(outcome(ack).await, SteerOutcome::Cancelled);
+        drop(old);
+        assert_eq!(
+            state.webhook_turns.lock().unwrap().get(SID).map(|s| s.id),
+            Some(new.id)
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_legacy_owner_shares_generation_and_steer_never_cancels() {
+        let state = steer_test_state();
+        let o = owner(claim_webhook_turn(&state, SID, OnBusy::Legacy, "m1"));
+        let token_id = state
+            .cancel_tokens
+            .lock()
+            .unwrap()
+            .get(SID)
+            .map(|(id, _)| *id);
+        assert_eq!(token_id, Some(o.id));
+        let _ack = queued(claim_webhook_turn(&state, SID, OnBusy::Steer, "m2"));
+        assert!(!o.cancel_handle.1.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn webhook_stop_cancels_owner_without_new_slot() {
+        let state = steer_test_state();
+        let o = owner(claim_webhook_turn(&state, SID, OnBusy::Steer, "m1"));
+        let ack = queued(claim_webhook_turn(&state, SID, OnBusy::Steer, "m2"));
+        stop_webhook_turn(&state, SID);
+        assert!(o.cancel_handle.1.is_cancelled());
+        assert_eq!(outcome(ack).await, SteerOutcome::Cancelled);
+        assert!(state.webhook_turns.lock().unwrap().is_empty());
+        assert!(state.cancel_tokens.lock().unwrap().get(SID).is_none());
+    }
+
+    struct ScriptedToolProvider {
+        tool: &'static str,
+        args: &'static str,
+        delay_ms: u64,
+        calls: AtomicUsize,
+        seen: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl ScriptedToolProvider {
+        fn new(tool: &'static str, args: &'static str, delay_ms: u64) -> Self {
+            Self {
+                tool,
+                args,
+                delay_ms,
+                calls: AtomicUsize::new(0),
+                seen: std::sync::Mutex::default(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for ScriptedToolProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("done".into())
+        }
+
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+
+        async fn chat(
+            &self,
+            request: zeroclaw_providers::ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+            self.seen
+                .lock()
+                .unwrap()
+                .extend(request.messages.iter().map(|m| m.content.to_string()));
+            let tool_calls = if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
+                vec![zeroclaw_providers::ToolCall {
+                    id: "tool-1".into(),
+                    name: self.tool.into(),
+                    arguments: self.args.into(),
+                    extra_content: None,
+                }]
+            } else {
+                Vec::new()
+            };
+            Ok(zeroclaw_providers::ChatResponse {
+                text: if tool_calls.is_empty() {
+                    Some("done".into())
+                } else {
+                    None
+                },
+                tool_calls,
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for ScriptedToolProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "ScriptedToolProvider"
+        }
+    }
+
+    async fn webhook_json(
+        state: &AppState,
+        sid: &str,
+        message: &str,
+        on_busy: Option<&str>,
+        user_text: Option<&str>,
+    ) -> serde_json::Value {
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Session-Id", sid.parse().unwrap());
+        let response = handle_webhook(
+            State(state.clone()),
+            test_connect_info(),
+            Query(WebhookQuery::default()),
+            headers,
+            Ok(Json(WebhookBody {
+                message: message.into(),
+                model: None,
+                provider: None,
+                on_busy: on_busy.map(str::to_string),
+                user_text: user_text.map(str::to_string),
+            })),
+        )
+        .await
+        .into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn webhook_steer_end_to_end_absorbed_by_running_loop() {
+        let provider = Arc::new(ScriptedToolProvider::new("nonexistent_tool", "{}", 1500));
+        let state = make_test_state(provider.clone(), Arc::new(MockMemory));
+        let a_state = state.clone();
+        let a = zeroclaw_spawn::spawn!(async move {
+            webhook_json(&a_state, "tg_user_99999", "m1", Some("steer"), None).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let b = webhook_json(
+            &state,
+            "tg_user_99999",
+            "ctx\nCurrent user message:\nm2",
+            Some("steer"),
+            Some("m2"),
+        )
+        .await;
+        let a = a.await.unwrap();
+        assert_eq!(b["status"], "steered");
+        assert_ne!(a["status"], "cancelled");
+        let seen = provider.seen.lock().unwrap();
+        assert!(
+            seen.iter().any(|c| c.ends_with("] m2")),
+            "second model call must see m2: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|c| c.contains("Current user message")),
+            "steer must use user_text"
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_legacy_body_still_cancels() {
+        let provider_impl = Arc::new(MockModelProvider::default());
+        provider_impl.slow_ms.store(1500, Ordering::SeqCst);
+        let state = make_test_state(provider_impl.clone(), Arc::new(MockMemory));
+        let a_state = state.clone();
+        let a = zeroclaw_spawn::spawn!(async move {
+            webhook_json(&a_state, "tg_user_99999", "m1", None, None).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let _b = webhook_json(&state, "tg_user_99999", "m2", None, None).await;
+        assert_eq!(a.await.unwrap()["status"], "cancelled");
+    }
+
+    #[tokio::test]
+    async fn webhook_stop_returns_stopped_without_model_call() {
+        let provider_impl = Arc::new(MockModelProvider::default());
+        provider_impl.slow_ms.store(1500, Ordering::SeqCst);
+        let state = make_test_state(provider_impl.clone(), Arc::new(MockMemory));
+        let a_state = state.clone();
+        let a = zeroclaw_spawn::spawn!(async move {
+            webhook_json(&a_state, "tg_user_99999", "m1", Some("steer"), None).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let stop = webhook_json(&state, "tg_user_99999", "/stop", Some("interrupt"), None).await;
+        assert_eq!(stop["status"], "stopped");
+        assert_eq!(a.await.unwrap()["status"], "cancelled");
+        assert_eq!(provider_impl.calls.load(Ordering::SeqCst), 1);
     }
 
     // ── Context compression wiring tests (spec 2026-05-06) ──────────────
@@ -12920,6 +13609,8 @@ path = "{trigger_path}"
                 message: "hello".into(),
                 model: None,
                 provider: None,
+                on_busy: None,
+                user_text: None,
             })),
         )
         .await
@@ -12969,6 +13660,8 @@ path = "{trigger_path}"
                 message: "hello".into(),
                 model: None,
                 provider: None,
+                on_busy: None,
+                user_text: None,
             })),
         )
         .await
@@ -13297,6 +13990,8 @@ path = "{trigger_path}"
                 message: "hello".into(),
                 model: None,
                 provider: None,
+                on_busy: None,
+                user_text: None,
             })),
         )
         .await
@@ -13454,6 +14149,8 @@ path = "{trigger_path}"
             cancel_token_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             webhook_lock_timeout_secs: 5,
             webhook_session: Arc::new(TokioMutex::new(None)),
+            webhook_turns: Arc::default(),
+            webhook_asks: Arc::default(),
             hooks: None,
             sop_engine: None,
             sop_audit: None,
@@ -13548,6 +14245,8 @@ path = "{trigger_path}"
             cancel_token_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             webhook_lock_timeout_secs: 5,
             webhook_session: Arc::new(TokioMutex::new(None)),
+            webhook_turns: Arc::default(),
+            webhook_asks: Arc::default(),
             hooks: None,
         };
 
@@ -14162,6 +14861,8 @@ path = "{trigger_path}"
             cancel_token_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             webhook_lock_timeout_secs: 5,
             webhook_session: Arc::new(TokioMutex::new(None)),
+            webhook_turns: Arc::default(),
+            webhook_asks: Arc::default(),
             hooks: None,
             #[cfg(feature = "webauthn")]
             webauthn: None,
