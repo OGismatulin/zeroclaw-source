@@ -3300,6 +3300,9 @@ async fn run_gateway_webhook_agentic_with(
         list_deferred_mcp_specs: false,
     })
     .await;
+    if let (Some(channel), Some(handle)) = (extras.ask_channel, &assembled.ask_user_handle) {
+        handle.write().insert("webhook".to_string(), channel);
+    }
     let deferred_section = assembled.combined_mcp_prompt_section();
     let activated_handle = assembled.activated_handle.clone();
     let mcp_tool_names = assembled.mcp_tool_names.clone();
@@ -4983,6 +4986,24 @@ async fn handle_webhook(
                 Json(serde_json::json!({"status": "stopped", "session_id": sid})),
             );
         }
+        if matches!(on_busy, OnBusy::Steer | OnBusy::Answer)
+            && webhook_ask::deliver_ask_answer(&state.webhook_asks, sid, user_text)
+        {
+            zeroclaw_runtime::observability::runtime_trace::record_event(
+                "ask_user_answered",
+                Some("webhook"),
+                None,
+                None,
+                None,
+                Some(true),
+                None,
+                serde_json::json!({"session_id": sid}),
+            );
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({"status": "answered", "session_id": sid})),
+            );
+        }
     }
 
     if state.auto_save && !zeroclaw_memory::should_skip_autosave_content(message) {
@@ -5156,7 +5177,15 @@ async fn handle_webhook(
         ActiveProvider::Owned(_) => None,
     };
 
-    let ask_channel = None;
+    let ask_channel = session_id
+        .as_deref()
+        .filter(|sid| on_busy != OnBusy::Legacy && sid.starts_with("tg_user_"))
+        .map(|sid| {
+            Arc::new(webhook_ask::WebhookAskChannel::new(
+                state.webhook_asks.clone(),
+                sid.to_string(),
+            )) as Arc<dyn zeroclaw_api::channel::Channel>
+        });
     let outcome_result = run_gateway_webhook_agentic_with(
         &state,
         active.as_ref_dyn(),
@@ -13414,6 +13443,125 @@ path = "{trigger_path}"
         assert!(state.webhook_turns.lock().unwrap().is_empty());
         assert!(state.cancel_tokens.lock().unwrap().is_empty());
         assert_eq!(provider_impl.calls.load(Ordering::SeqCst), 1);
+    }
+
+    fn allow_ask_user(state: &AppState) {
+        state
+            .config
+            .write()
+            .risk_profiles
+            .get_mut("default")
+            .unwrap()
+            .auto_approve
+            .push("ask_user".into());
+    }
+
+    #[tokio::test]
+    async fn webhook_answer_routes_to_pending_ask() {
+        use zeroclaw_api::channel::{Channel as _, SendMessage};
+        let state = steer_test_state();
+        let ch =
+            webhook_ask::WebhookAskChannel::new(state.webhook_asks.clone(), "tg_user_99999".into());
+        ch.send(&SendMessage::new("**Q?**", "")).await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let _listen = zeroclaw_spawn::spawn!(async move { ch.listen(tx).await });
+        webhook_ask::wait_bound(&state.webhook_asks, "tg_user_99999").await;
+        let body = webhook_json(
+            &state,
+            "tg_user_99999",
+            "ctx\nCurrent user message:\nда",
+            Some("steer"),
+            Some("да"),
+        )
+        .await;
+        assert_eq!(body["status"], "answered");
+        assert_eq!(rx.recv().await.unwrap().content, "да");
+        assert!(
+            state
+                .cancel_tokens
+                .lock()
+                .unwrap()
+                .get("tg_user_99999")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_interrupt_does_not_answer_pending_ask() {
+        use zeroclaw_api::channel::{Channel as _, SendMessage};
+        let state = steer_test_state();
+        let ch =
+            webhook_ask::WebhookAskChannel::new(state.webhook_asks.clone(), "tg_user_99999".into());
+        ch.send(&SendMessage::new("**Q?**", "")).await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let _listen = zeroclaw_spawn::spawn!(async move { ch.listen(tx).await });
+        webhook_ask::wait_bound(&state.webhook_asks, "tg_user_99999").await;
+        let body = webhook_json(&state, "tg_user_99999", "/stop", Some("interrupt"), None).await;
+        assert_eq!(body["status"], "stopped");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn webhook_ask_user_round_trip_through_handler() {
+        let provider = Arc::new(ScriptedToolProvider::new(
+            "ask_user",
+            r#"{"question":"Цвет?","choices":["Красный","Синий"],"timeout_secs":5}"#,
+            0,
+        ));
+        let state = make_test_state(provider.clone(), Arc::new(MockMemory));
+        allow_ask_user(&state);
+        let a_state = state.clone();
+        let a = zeroclaw_spawn::spawn!(async move {
+            webhook_json(
+                &a_state,
+                "tg_user_99999",
+                "спроси цвет",
+                Some("steer"),
+                None,
+            )
+            .await
+        });
+        webhook_ask::wait_bound(&state.webhook_asks, "tg_user_99999").await;
+        let b = webhook_json(
+            &state,
+            "tg_user_99999",
+            "ctx\nCurrent user message:\n2",
+            Some("steer"),
+            Some("2"),
+        )
+        .await;
+        assert_eq!(b["status"], "answered");
+        assert_ne!(a.await.unwrap()["status"], "cancelled");
+        assert!(
+            !provider
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.contains("Current user message:\n2"))
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_legacy_turn_registers_no_ask_channel() {
+        let provider = Arc::new(ScriptedToolProvider::new(
+            "ask_user",
+            r#"{"question":"Цвет?","timeout_secs":5}"#,
+            0,
+        ));
+        let state = make_test_state(provider.clone(), Arc::new(MockMemory));
+        allow_ask_user(&state);
+        let body = webhook_json(&state, "tg_user_99999", "спроси цвет", None, None).await;
+        assert_ne!(body["status"], "cancelled");
+        assert!(state.webhook_asks.lock().unwrap().is_empty());
+        assert!(
+            provider
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.contains("No channels available"))
+        );
     }
 
     // ── Context compression wiring tests (spec 2026-05-06) ──────────────
