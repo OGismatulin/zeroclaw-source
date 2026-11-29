@@ -1261,6 +1261,8 @@ from mcp.server.fastmcp import FastMCP  # noqa: E402
 
 mcp = FastMCP(
     "lalafo-db",
+    # INFO prints two lines per stateless request and floods fly logs (backlog #251)
+    log_level="WARNING",
     stateless_http=True,
     json_response=True,
     streamable_http_path="/",
