@@ -282,7 +282,7 @@ else
 fi
 
 echo "[fly-entrypoint] Starting DataHub MCP on 127.0.0.1:${DATAHUB_MCP_PORT:-4002}..."
-env -u DATAHUB_GMS_TOKEN DATAHUB_GMS_URL="${DATAHUB_GMS_URL:-https://datahub.yallasvc.net/api/gms}" DATAHUB_TELEMETRY_ENABLED=false FASTMCP_HOST=127.0.0.1 FASTMCP_PORT="${DATAHUB_MCP_PORT:-4002}" /opt/datahub-mcp/bin/mcp-server-datahub-http &
+env -u DATAHUB_GMS_TOKEN LOGURU_LEVEL=WARNING FASTMCP_LOG_LEVEL=WARNING DATAHUB_GMS_URL="${DATAHUB_GMS_URL:-https://datahub.yallasvc.net/api/gms}" DATAHUB_TELEMETRY_ENABLED=false FASTMCP_HOST=127.0.0.1 FASTMCP_PORT="${DATAHUB_MCP_PORT:-4002}" /opt/datahub-mcp/bin/mcp-server-datahub-http &
 DATAHUB_MCP_PID=$!
 DATAHUB_MCP_READY=0
 for i in $(seq 1 20); do

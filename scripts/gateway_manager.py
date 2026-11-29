@@ -3490,16 +3490,9 @@ class ProgressNotifier:
                     empty_reads += 1
                     if empty_reads % 3 == 0:
                         try:
-                            f, reopened = self._reopen_if_rolled(f, stats)
+                            f, _ = self._reopen_if_rolled(f, stats)
                         except OSError:
                             return
-                        if reopened:
-                            print(
-                                f"[ProgressNotifier] reopen "
-                                f"user={self.user_id} "
-                                f"seen={len(seen_ids)}",
-                                flush=True,
-                            )
                     self._stop.wait(0.2)
                     continue
                 empty_reads = 0
