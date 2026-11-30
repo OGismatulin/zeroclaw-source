@@ -24,6 +24,7 @@ import unicodedata
 import json
 import os
 import re
+import shlex
 import sqlite3
 import sys
 
@@ -436,6 +437,45 @@ def _is_grep_no_match(command: object, output: object, error: object) -> bool:
     return not str(error or "").strip()
 
 
+def _offer_gate_reason(user: str, command: object, output: object, error: object) -> str | None:
+    if (not isinstance(command, str) or not re.fullmatch(r"""[\w ./=+'"-]+""", command)
+            or not isinstance(error, str)):
+        return None
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return None
+    workspace = f"/zeroclaw-data/workspaces/{user}/workspace/"
+    if (len(argv) < 3 or argv[0] != "python3" or argv[2] != "offer"
+            or argv[1].removeprefix(workspace).removeprefix("./")
+            != "skills/micromarket-db/scripts/micromarket_levels.py"):
+        return None
+    lines = error.splitlines()
+    prefix = "RETRO_TOOL_OUTCOME "
+    if len(lines) != 2 or not lines[1].startswith(prefix):
+        return None
+    try:
+        marker = json.loads(lines[1].removeprefix(prefix), object_pairs_hook=tuple)
+    except ValueError:
+        return None
+    text = output.get("text") if isinstance(output, dict) else output
+    if not isinstance(text, str):
+        return None
+    for reason in ("phone_ambiguous", "no_targets"):
+        if not isinstance(marker, tuple) or len(marker) != 2 or not all(
+            pair in marker for pair in (("operation", "micromarket_levels.offer"), ("reason", reason))
+        ):
+            continue
+        if reason == "phone_ambiguous":
+            if not text.strip() and re.fullmatch(
+                r"phone .+ matches [0-9]+ users \[[^\]]+\]; re-run with --user-id", lines[0]
+            ):
+                return "offer_phone_ambiguous"
+        elif re.fullmatch(r"snapshot saved: .+\.json", lines[0]) and "RETRO_TOOL_OUTCOME " not in text:
+            return "offer_no_targets"
+    return None
+
+
 def normalize_trace_row(row: dict, user: str) -> Incident | None:
     """Map one trace row (native schema_version=2 OR legacy) to an Incident.
 
@@ -496,6 +536,10 @@ def normalize_trace_row(row: dict, user: str) -> Incident | None:
         and _is_grep_no_match(command, attrs.get("output"), attrs.get("error"))
     ):
         gate, gate_reason = True, "no_match"
+    if (native and not gate and kind == "tool_failure" and tool == "shell"
+            and row.get("message") == "tool failed: shell" and diagnostic is None):
+        gate_reason = _offer_gate_reason(user, command, attrs.get("output"), attrs.get("error"))
+        gate = gate_reason is not None
     if not gate and kind == "provider_failure" and clipped_error.strip() == _CANCELLED_BY_USER:
         gate, gate_reason = True, "cancelled"
     return Incident(
@@ -995,9 +1039,24 @@ class EpisodeTracker:
         self._commands: dict[str, str] = {}
         self._twin_gates: set[str] = set()
         self._earliest: datetime | None = None
+        self.question_keys: dict[str, set[tuple[str | None, str]]] = {}
 
     def observe(self, row: dict, incident: Incident | None, drift: Incident | None) -> None:
         stamp = _parse_ts(row.get("@timestamp") or row.get("timestamp"))
+        if row.get("event_type") == "webhook_question_key_v1" or row.get("message") == "webhook_question_key_v1":
+            turn = _turn_key(row)
+            zc = row.get("zeroclaw") or {}
+            payload = row.get("payload") or row.get("attributes") or {}
+            if (stamp is not None and isinstance(turn, str) and QUESTION_TURN_ID.fullmatch(turn)
+                    and isinstance(zc, dict) and isinstance(payload, dict)
+                    and (row.get("channel") or zc.get("channel")) == "webhook"):
+                session = zc.get("session_key") or payload.get("session_id")
+                state = payload.get("state")
+                self.question_keys.setdefault(turn, set()).add((
+                    session if isinstance(session, str) and session else None,
+                    state if state in ("stored", "skipped", "store_failed") else "invalid",
+                ))
+            return
         if stamp is not None and self._earliest is None:
             self._earliest = stamp
         if incident is not None and not incident.turn_id and incident.tool_call_id and incident.detail:
@@ -1084,7 +1143,10 @@ class EpisodeTracker:
             if not candidates:
                 return
             target = max(candidates, key=lambda ep: (ep["last"], ep["first"]))
-            qa_unambiguous = len(candidates) == 1
+            qa_unambiguous = len(candidates) == 1 and not any(
+                ep is target and turn in self.question_keys
+                for (_, turn), ep in self._open.items()
+            )
         if flag == "cancelled":
             target["cancelled"] = True
         elif flag == "error" or flag == "false":
@@ -1269,6 +1331,8 @@ class EpisodeTracker:
 
 QUESTION_LIMIT = 10000
 QUESTION_READ_SECS = 2.0
+QUESTION_TURN_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+QUESTION_KEY_PREFIX = "webhook_msg_turn_v1_"
 
 
 def _aware_ts(value: object) -> datetime | None:
@@ -1279,9 +1343,11 @@ def _aware_ts(value: object) -> datetime | None:
     return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else None
 
 
-def _question_rows(db: Path, starts: list[datetime]) -> list[tuple]:
-    if not starts:
+def _question_rows(db: Path, starts: list[datetime], exact: Mapping[str, str] | None = None) -> list[tuple]:
+    if not starts and not exact:
         return []
+    lower = _utc_iso(min(starts) - timedelta(seconds=60)) if starts else None
+    upper = _utc_iso(max(starts) + timedelta(seconds=60)) if starts else None
     deadline = time.monotonic() + QUESTION_READ_SECS
     for attempt in range(2):
         try:
@@ -1291,9 +1357,13 @@ def _question_rows(db: Path, starts: list[datetime]) -> list[tuple]:
                 rows = conn.execute(
                     "SELECT key, content, session_id, created_at FROM memories "
                     "WHERE category = ? AND substr(key, 1, 12) = ? "
-                    "AND julianday(created_at) BETWEEN julianday(?) AND julianday(?) LIMIT ?",
-                    ("conversation", "webhook_msg_", _utc_iso(min(starts) - timedelta(seconds=60)),
-                     _utc_iso(max(starts) + timedelta(seconds=60)), QUESTION_LIMIT + 1),
+                    "AND substr(key, 1, 17) != 'webhook_msg_turn_' "
+                    "AND julianday(created_at) BETWEEN julianday(?) AND julianday(?) "
+                    "UNION ALL SELECT m.key, CASE WHEN m.session_id = q.value THEN m.content END, "
+                    "m.session_id, m.created_at FROM json_each(?) q JOIN memories m "
+                    "ON m.key = q.key WHERE m.category = ? LIMIT ?",
+                    ("conversation", "webhook_msg_", lower, upper, json.dumps(exact or {}),
+                     "conversation", QUESTION_LIMIT + 1),
                 ).fetchall()
                 if len(rows) > QUESTION_LIMIT or time.monotonic() >= deadline:
                     raise TimeoutError("question_read_limit")
@@ -1334,6 +1404,43 @@ def _atomic_json(path: Path, value: str) -> None:
     os.replace(tmp, path)
 
 
+def _joined_question(join: str, ref: str, text: str, start: datetime, stamp: datetime | None) -> dict:
+    return {"join": join, "ref": ref, "normalizer": "v1",
+            "hash": question_hash(text), "chars": len(text),
+            "body_hash_v2": question_body_hash_v2(text),
+            "delta_s": round((stamp - start).total_seconds(), 3) if stamp else None}
+
+
+def _exact_question(ref, session, start, ep, marker, rows, unavailable, old_question, question):
+    def refuse(status, reason):
+        return {**question, "join": status, "reason": reason}
+
+    if marker == "conflict":
+        return refuse("ambiguous", "question_marker_conflict")
+    if old_question.get("join") == "exact" and marker in ("skipped", "store_failed", "invalid"):
+        return refuse("ambiguous", "question_marker_conflict")
+    if old_question.get("join") == "ambiguous" and old_question.get("reason"):
+        return old_question
+    if len(rows) > 1:
+        return refuse("ambiguous", "question_source_conflict")
+    if rows and rows[0][2] != session:
+        return refuse("ambiguous" if old_question.get("join") == "exact" else "missing", "question_session_mismatch")
+    if old_question.get("join") == "exact":
+        if rows and (not isinstance(rows[0][1], str) or question_hash(rows[0][1]) != old_question.get("hash")
+                     or question_body_hash_v2(rows[0][1]) != old_question.get("body_hash_v2")):
+            return refuse("ambiguous", "question_source_changed")
+        return old_question
+    if ep.get("start_maybe_evicted"):
+        return refuse("evicted", "question_start_evicted")
+    if marker == "store_failed" or unavailable:
+        return refuse("unavailable", "question_store_failed" if marker == "store_failed" else "question_read_unavailable")
+    if marker != "stored":
+        return refuse("missing", "question_" + (marker or "marker_missing"))
+    if not rows or not isinstance(rows[0][1], str):
+        return refuse("missing", "question_source_missing")
+    return _joined_question("exact", ref, rows[0][1], start, _aware_ts(rows[0][3]))
+
+
 def _collect_questions(data_root: Path, now: datetime, timezone_name: str,
                        question_users: frozenset[str], observed: dict[str, dict]) -> dict[str, int]:
     tz = ZoneInfo(timezone_name)
@@ -1361,22 +1468,48 @@ def _collect_questions(data_root: Path, now: datetime, timezone_name: str,
             for row in context.get("open", []):
                 if row.get("origin") == "chat":
                     candidates[(user, row["id"])] = row
+            exact_ids = {}
+            for key, ep in candidates.items():
+                session = ep.get("session_key")
+                turn = ep["id"].removeprefix(session + ":") if session else ""
+                if turn != ep["id"] and QUESTION_TURN_ID.fullmatch(turn):
+                    exact_ids[key] = (turn, session)
+            ref_sessions = {QUESTION_KEY_PREFIX + turn: session
+                            for turn, session in exact_ids.values()}
             starts = [_aware_ts(ep.get("start")) for ep in candidates.values()]
             starts = [stamp for stamp in starts if stamp is not None]
             try:
-                rows = _question_rows(context["workspace"] / "memory" / "brain.db", starts)
+                rows = _question_rows(context["workspace"] / "memory" / "brain.db", starts, ref_sessions)
                 unavailable = False
                 malformed_by_user[user] += sum(_aware_ts(row[3]) is None for row in rows)
             except (KeyError, OSError, sqlite3.Error, TimeoutError):
                 rows, unavailable = [], True
+            exact_rows: dict[str, list[tuple]] = {}
+            time_rows = []
+            for row in rows:
+                if row[0] in ref_sessions:
+                    exact_rows.setdefault(row[0], []).append(row)
+                else:
+                    time_rows.append(row)
+            modern = {}
+            for key, (turn, session) in exact_ids.items():
+                old = previous.get(key, {})
+                signals = context.get("question_keys", {}).get(turn, set())
+                ref = QUESTION_KEY_PREFIX + turn
+                marker = old.get("question_key_v1")
+                if signals:
+                    state = next(iter(signals))[1] if len(signals) == 1 and next(iter(signals))[0] == session else "conflict"
+                    marker = "conflict" if marker not in (None, "marker_missing", state) else state
+                if marker or ref in exact_rows or (old.get("question") or {}).get("join") == "exact":
+                    modern[key] = (ref, marker or "marker_missing")
             graph: dict[tuple[str, str], list[tuple]] = {}
             reverse: dict[str, set[tuple[str, str]]] = {}
             for key, ep in candidates.items():
                 start, session = _aware_ts(ep.get("start")), ep.get("session_key")
-                if start is None or not session:
+                if start is None or not session or key in modern:
                     continue
                 matches = []
-                for ref, text, row_session, created in rows:
+                for ref, text, row_session, created in time_rows:
                     stamp = _aware_ts(created)
                     if row_session == session and stamp and abs((stamp - start).total_seconds()) <= 60:
                         matches.append((ref, text, stamp))
@@ -1384,7 +1517,8 @@ def _collect_questions(data_root: Path, now: datetime, timezone_name: str,
                 graph[key] = matches
             for key, old in previous.items():
                 question = old.get("question") or {}
-                if key[0] == user and question.get("join") == "nearest" and question.get("ref"):
+                if (key[0] == user and key not in modern
+                        and question.get("join") == "nearest" and question.get("ref")):
                     reverse.setdefault(str(question["ref"]), set()).add(key)
             for key, ep in records.items():
                 start = _aware_ts(ep.get("start"))
@@ -1399,19 +1533,21 @@ def _collect_questions(data_root: Path, now: datetime, timezone_name: str,
                         else "unavailable" if unavailable else "missing")
                 question = {"join": join, "ref": None, "normalizer": "v1", "hash": None,
                             "chars": None, "delta_s": None}
+                old_question = old.get("question") or {}
+                marker = None
                 matches = graph.get(key, [])
                 eligible = bool(session) and not ep.get("start_maybe_evicted")
-                if eligible and not unavailable and len(matches) == 1 and len(reverse[str(matches[0][0])]) == 1:
+                if key in modern:
+                    ref, marker = modern[key]
+                    question = _exact_question(ref, session, start, ep, marker, exact_rows.get(ref, []),
+                                               unavailable, old_question, question)
+                elif eligible and not unavailable and len(matches) == 1 and len(reverse[str(matches[0][0])]) == 1:
                     ref, text, stamp = matches[0]
                     if isinstance(text, str) and isinstance(ref, str):
-                        question = {"join": "nearest", "ref": ref, "normalizer": "v1",
-                                    "hash": question_hash(text), "chars": len(text),
-                                    "body_hash_v2": question_body_hash_v2(text),
-                                    "delta_s": round((stamp - start).total_seconds(), 3)}
+                        question = _joined_question("nearest", ref, text, start, stamp)
                 elif eligible and matches:
                     question["join"] = "ambiguous"
-                old_question = old.get("question") or {}
-                if old_question.get("join") == "nearest":
+                if key not in modern and old_question.get("join") == "nearest":
                     old_ref = str(old_question.get("ref") or "")
                     disproved = (not unavailable and
                                  (len(matches) > 1 or len(reverse.get(old_ref, set())) > 1))
@@ -1435,6 +1571,8 @@ def _collect_questions(data_root: Path, now: datetime, timezone_name: str,
                        "episode_id": ep["id"], "user": user, "day": day, "session_key": session,
                        "origin": "chat", "start": ep["start"], "end": ep["end"],
                        "question": question, "answer": answer}
+                if marker:
+                    row["question_key_v1"] = marker
                 by_day[day] = [item for item in by_day[day]
                                if (item.get("user"), item.get("episode_id")) != key]
                 by_day[day].append(row)
@@ -1662,6 +1800,7 @@ def sweep(
                         if user in question_users:
                             question_observed[user] = {
                                 "workspace": workspace, "malformed": malformed,
+                                "question_keys": episodes.question_keys,
                                 "open": [episodes._record(ep) for ep in episodes._open.values()],
                                 "answers": {episodes._record(ep)["id"]: ep["qa_answer"]
                                             for ep in episodes._open.values()},
@@ -2438,7 +2577,8 @@ def write_question_coverage(data_root: Path, day, now: datetime, users: frozense
         rows = _json_lines(out / f"{day.isoformat()}.jsonl", strict=True)
         qa_rows = {(row.get("user"), row.get("episode_id")): row for row in rows}
         episodes = _json_lines(episodes_dir(data_root) / f"{day.isoformat()}.jsonl")
-        names = ("eligible", "joined", "ambiguous", "missing", "unavailable", "no_session", "evicted", "answer_available", "malformed")
+        names = ("eligible", "joined", "exact", "nearest", "ambiguous", "missing", "unavailable",
+                 "no_session", "evicted", "answer_available", "malformed")
         by_user = {user: dict.fromkeys(names, 0) for user in sorted(users)}
         for ep in episodes:
             user = ep.get("user")
@@ -2448,9 +2588,9 @@ def write_question_coverage(data_root: Path, day, now: datetime, users: frozense
             counts["eligible"] += 1
             qa = qa_rows.get((user, ep.get("id"))) or {}
             status = (qa.get("question") or {}).get("join", "unavailable")
-            if status == "nearest":
+            if status in ("exact", "nearest"):
                 counts["joined"] += 1
-            elif status in counts:
+            if status in counts:
                 counts[status] += 1
             else:
                 counts["unavailable"] += 1
