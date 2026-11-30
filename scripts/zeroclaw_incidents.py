@@ -1043,7 +1043,9 @@ class EpisodeTracker:
 
     def observe(self, row: dict, incident: Incident | None, drift: Incident | None) -> None:
         stamp = _parse_ts(row.get("@timestamp") or row.get("timestamp"))
-        if row.get("event_type") == "webhook_question_key_v1" or row.get("message") == "webhook_question_key_v1":
+        descriptor = row.get("event")
+        action = descriptor.get("action") if isinstance(descriptor, dict) else None
+        if "webhook_question_key_v1" in (row.get("event_type"), row.get("message"), action):
             turn = _turn_key(row)
             zc = row.get("zeroclaw") or {}
             payload = row.get("payload") or row.get("attributes") or {}
@@ -1092,8 +1094,6 @@ class EpisodeTracker:
             }
         ep["first"] = min(ep["first"], stamp)
         ep["last"] = max(ep["last"], stamp)
-        descriptor = row.get("event")
-        action = descriptor.get("action") if isinstance(descriptor, dict) else None
         if (row_session is None and (row.get("event_type") or action) == "llm_request"
                 and (row.get("channel") or zc.get("channel")) == "webhook"):
             ep["legacy_webhook_request"] = True
