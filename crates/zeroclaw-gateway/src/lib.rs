@@ -188,8 +188,8 @@ pub const RATE_LIMIT_MAX_KEYS_DEFAULT: usize = 10_000;
 /// Fallback max distinct idempotency keys retained in gateway memory.
 pub const IDEMPOTENCY_MAX_KEYS_DEFAULT: usize = 10_000;
 
-fn webhook_memory_key() -> String {
-    format!("webhook_msg_{}", Uuid::new_v4())
+fn webhook_memory_key(turn_id: &str) -> String {
+    format!("webhook_msg_turn_v1_{turn_id}")
 }
 
 #[cfg(feature = "channel-whatsapp-cloud")]
@@ -697,6 +697,7 @@ impl Drop for OwnedTurn {
 pub struct WebhookTurnExtras<'a> {
     pub steering: Option<&'a mut tokio::sync::mpsc::Receiver<String>>,
     pub ask_channel: Option<Arc<dyn zeroclaw_api::channel::Channel>>,
+    question: Option<(String, &'static str)>,
 }
 
 /// The default agent alias for the gateway's no-`?agent=` listings: the
@@ -3564,7 +3565,21 @@ async fn run_gateway_webhook_agentic_with(
         ),
         None => ::zeroclaw_log::Span::none(),
     };
-    let turn_id = uuid::Uuid::new_v4().to_string();
+    let turn_id = if let Some((turn_id, state)) = extras.question {
+        zeroclaw_runtime::observability::runtime_trace::record_event(
+            "webhook_question_key_v1",
+            Some("webhook"),
+            None,
+            None,
+            Some(&turn_id),
+            None,
+            None,
+            serde_json::json!({"session_id": session_id, "state": state}),
+        );
+        turn_id
+    } else {
+        Uuid::new_v4().to_string()
+    };
     let (mut result, provider_fallback) = if pre_turn_cancelled {
         (
             Err(zeroclaw_runtime::agent::loop_::ToolLoopCancelled.into()),
@@ -5006,18 +5021,27 @@ async fn handle_webhook(
         }
     }
 
-    if state.auto_save && !zeroclaw_memory::should_skip_autosave_content(message) {
-        let key = webhook_memory_key();
-        let _ = state
-            .mem
-            .store(
-                &key,
-                message,
-                MemoryCategory::Conversation,
-                session_id.as_deref(),
-            )
-            .await;
-    }
+    let turn_id = Uuid::new_v4().to_string();
+    let question_state =
+        if state.auto_save && !zeroclaw_memory::should_skip_autosave_content(message) {
+            if state
+                .mem
+                .store(
+                    &webhook_memory_key(&turn_id),
+                    message,
+                    MemoryCategory::Conversation,
+                    session_id.as_deref(),
+                )
+                .await
+                .is_ok()
+            {
+                "stored"
+            } else {
+                "store_failed"
+            }
+        } else {
+            "skipped"
+        };
 
     // ── Resolve active provider/model for THIS request ──
     // Default path: reuse state.model_provider + state.provider_name +
@@ -5198,6 +5222,7 @@ async fn handle_webhook(
         WebhookTurnExtras {
             steering: owned.as_mut().map(|o| &mut o.steer_rx),
             ask_channel,
+            question: Some((turn_id, question_state)),
         },
     )
     .await;
@@ -9160,8 +9185,8 @@ path = "{trigger_path}"
 
     #[test]
     fn webhook_memory_key_is_unique() {
-        let key1 = webhook_memory_key();
-        let key2 = webhook_memory_key();
+        let key1 = webhook_memory_key(&Uuid::new_v4().to_string());
+        let key2 = webhook_memory_key(&Uuid::new_v4().to_string());
 
         assert!(key1.starts_with("webhook_msg_"));
         assert!(key2.starts_with("webhook_msg_"));
@@ -12669,6 +12694,94 @@ path = "{trigger_path}"
         )
         .await
         .into_response()
+    }
+
+    #[tokio::test]
+    async fn webhook_autosave_and_trace_share_the_root_turn_identity() {
+        use zeroclaw_config::schema::{LogPersistence, MemoryConfig, ObservabilityConfig};
+
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut receiver = zeroclaw_log::subscribe_or_install();
+        while receiver.try_recv().is_ok() {}
+
+        let tmp = tempfile::tempdir().unwrap();
+        let trace_path = tmp.path().join("trace.jsonl");
+        zeroclaw_runtime::observability::runtime_trace::init_from_config(
+            &ObservabilityConfig {
+                log_persistence: LogPersistence::Rolling,
+                log_persistence_path: trace_path.to_string_lossy().into_owned(),
+                log_persistence_max_entries: 1000,
+                ..ObservabilityConfig::default()
+            },
+            tmp.path(),
+        );
+        let memory: Arc<dyn Memory> = zeroclaw_memory::create_memory(
+            &MemoryConfig {
+                backend: "sqlite".into(),
+                ..MemoryConfig::default()
+            },
+            tmp.path(),
+            None,
+        )
+        .unwrap()
+        .into();
+        let mut state = make_test_state(Arc::new(MockModelProvider::default()), memory.clone());
+        state.auto_save = true;
+        let inputs = [
+            "Question alpha sentinel",
+            "Question beta sentinel",
+            "Question gamma sentinel",
+        ];
+        for text in inputs {
+            let response = test_correlated_webhook(state.clone(), "s_qa", text).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let public = String::from_utf8_lossy(&bytes);
+            assert!(
+                !public.contains("webhook_question_key_v1")
+                    && !public.contains("webhook_msg_turn_v1_")
+            );
+        }
+        state.auto_save = false;
+        let response = test_correlated_webhook(state, "s_qa", "Skipped autosave sentinel").await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let turns: Vec<String> = std::iter::from_fn(|| receiver.try_recv().ok())
+            .filter(|row| {
+                row["message"] == "llm_request" && row["zeroclaw"]["session_key"] == "s_qa"
+            })
+            .filter_map(|row| row["trace_id"].as_str().map(str::to_owned))
+            .collect();
+        zeroclaw_log::clear_broadcast_hook();
+        let trace = std::fs::read_to_string(trace_path).unwrap();
+        let markers: Vec<serde_json::Value> = trace
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|row| row["event_type"] == "webhook_question_key_v1")
+            .collect();
+        assert_eq!(markers.len(), 4);
+        assert_eq!(turns.len(), 4);
+        for (index, (marker, turn)) in markers.iter().zip(&turns).enumerate() {
+            let text = inputs.get(index);
+            assert_eq!(marker["turn_id"], *turn);
+            assert_eq!(
+                marker["payload"],
+                serde_json::json!({
+                    "session_id": "s_qa",
+                    "state": if text.is_some() { "stored" } else { "skipped" },
+                })
+            );
+            let entry = memory
+                .get(&format!("webhook_msg_turn_v1_{turn}"))
+                .await
+                .unwrap();
+            assert_eq!(
+                entry.as_ref().map(|value| value.content.as_str()),
+                text.copied()
+            );
+        }
     }
 
     #[tokio::test]
