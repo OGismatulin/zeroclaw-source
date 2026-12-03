@@ -73,7 +73,7 @@ func TestPairQuietBoundary(t *testing.T) {
 	timer := time.NewTimer(time.Millisecond)
 	<-timer.C
 	start := time.Now()
-	if dispatch(b, event, timer, 20*time.Millisecond) != -1 {
+	if dispatch(b, event, timer, 20*time.Millisecond, nil) != -1 {
 		t.Fatal("history dispatch failed")
 	}
 	select {
@@ -91,7 +91,7 @@ func TestPairQuietBoundary(t *testing.T) {
 	for _, e := range []any{&events.LoggedOut{}, &events.StreamReplaced{}} {
 		input <- e
 		event, _ = quietBoundary(context.Background(), b, input)
-		code := dispatch(b, event, nil, 0)
+		code := dispatch(b, event, nil, 0, nil)
 		if code != 10 && code != 12 {
 			t.Fatal(code)
 		}

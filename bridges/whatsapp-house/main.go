@@ -161,7 +161,7 @@ func matches(groups []*types.GroupInfo, o options) []*types.GroupInfo {
 	}
 	return found
 }
-func execute(args []string) int {
+func execute(args []string) (result int) {
 	if len(args) == 1 && args[0] == "version" {
 		if info, ok := debug.ReadBuildInfo(); ok {
 			for _, d := range info.Deps {
@@ -221,29 +221,24 @@ func execute(args []string) int {
 	}
 	cli := whatsmeow.NewClient(dev, logger)
 	cli.ManualHistorySyncDownload = true
-	var pending *pendingHistory
-	captureFailed := make(chan struct{}, 1)
-	if o.mode == "pair" {
-		pending, err = openPendingHistory(dsn.Path)
-		if err != nil {
-			return 1
-		}
-		defer pending.db.Close()
+	pending, err := openPendingHistory(dsn.Path)
+	if err != nil {
+		return 1
 	}
+	defer pending.db.Close()
+	captureFailed := make(chan struct{}, 1)
 	input := make(chan any, 128)
 	handlerID := cli.AddEventHandler(func(e any) {
-		if pending != nil {
-			used, err := pending.capture(e)
-			if err != nil {
-				select {
-				case captureFailed <- struct{}{}:
-				default:
-				}
-				return
+		used, err := pending.capture(e)
+		if err != nil {
+			select {
+			case captureFailed <- struct{}{}:
+			default:
 			}
-			if used {
-				return
-			}
+			return
+		}
+		if used {
+			return
 		}
 		select {
 		case input <- e:
@@ -260,6 +255,11 @@ func execute(args []string) int {
 			return 1
 		}
 	}
+	unknown, err := pending.beginAttempt(o.mode)
+	if err != nil {
+		bridgeLog.Print("unverified initial history; start a new session")
+		return 1
+	}
 	var b *bridge
 	start := func() error {
 		s, err := OpenStore(filepath.Join(o.dir, "events.db"))
@@ -267,6 +267,7 @@ func execute(args []string) int {
 			return err
 		}
 		b = newBridge(ctx, o.dir, s, cli, cli, cfg.JID, cfg.Name, max)
+		b.status.HistoryIncomplete = unknown
 		b.heartbeat()
 		return nil
 	}
@@ -274,8 +275,37 @@ func execute(args []string) int {
 		cancel()
 		cli.Disconnect()
 		cli.RemoveEventHandler(handlerID)
+		var publish func() error
+		if o.mode == "pair" {
+			publish = func() error {
+				if err := writeJSON(cfgPath, cfg); err != nil {
+					return err
+				}
+				err := os.Remove(filepath.Join(o.dir, "bridge", "stop"))
+				if os.IsNotExist(err) {
+					return nil
+				}
+				return err
+			}
+		}
 		if b != nil {
 			b.jobs.Wait()
+			select {
+			case <-b.failed:
+				if result == 0 {
+					result = 1
+				}
+			default:
+			}
+		}
+		result = pending.finishAttempt(o.mode, result, publish)
+		if b != nil {
+			if result != 0 {
+				b.mu.Lock()
+				b.status.HistoryIncomplete = true
+				b.mu.Unlock()
+				b.heartbeat()
+			}
 			b.store.Close()
 		}
 	}()
@@ -328,9 +358,7 @@ func execute(args []string) int {
 					bridgeLog.Print("initial history incomplete; retry group selection, or start a new session for unavailable inline history")
 					return 1
 				}
-				if writeJSON(cfgPath, cfg) != nil {
-					return 1
-				}
+
 				b.filter.dropped.Add(overflow)
 				for _, old := range buffer {
 					if _, exit := b.handle(old); exit != 0 {
@@ -353,7 +381,7 @@ func execute(args []string) int {
 				return -1
 			}
 		}
-		return dispatch(b, event, timer, o.settle)
+		return dispatch(b, event, timer, o.settle, pending)
 	}
 	for {
 		var failure <-chan struct{}
@@ -397,10 +425,6 @@ func execute(args []string) int {
 			case <-b.failed:
 				return 1
 			default:
-			}
-			err = os.Remove(filepath.Join(o.dir, "bridge", "stop"))
-			if err != nil && !os.IsNotExist(err) {
-				return 1
 			}
 			return 0
 		case item, ok := <-qr:
@@ -489,8 +513,16 @@ func quietBoundary(ctx context.Context, b *bridge, input <-chan any) (any, int) 
 	return nil, 0
 }
 
-func dispatch(b *bridge, event any, timer *time.Timer, settle time.Duration) int {
+func dispatch(b *bridge, event any, timer *time.Timer, settle time.Duration, pending *pendingHistory) int {
 	history, code := b.handle(event)
+	if pending != nil && history && code == 0 {
+		pending.mu.Lock()
+		if pending.outstanding > 0 {
+			pending.outstanding--
+		}
+		pending.mu.Unlock()
+	}
+
 	if code != 0 {
 		return code
 	}

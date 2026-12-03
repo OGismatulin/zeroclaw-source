@@ -94,3 +94,98 @@ func TestAmbiguousHistorySurvivesRetry(t *testing.T) {
 		}
 	}
 }
+
+type blockedLookup struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (g blockedLookup) GetJoinedGroups(context.Context) ([]*types.GroupInfo, error) {
+	close(g.started)
+	<-g.release
+	a := &types.GroupInfo{}
+	a.Name = "Дом"
+	return []*types.GroupInfo{a, a}, nil
+}
+func TestFailedCaptureDuringLookupBlocksNextPair(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "session.db")
+	j, err := openPendingHistory(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = j.beginAttempt("pair"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = j.db.Exec("CREATE TRIGGER fail_capture BEFORE INSERT ON bridge_pending_history BEGIN SELECT RAISE(FAIL,'disk write failed'); END"); err != nil {
+		t.Fatal(err)
+	}
+	lookup := blockedLookup{make(chan struct{}), make(chan struct{})}
+	result := make(chan int, 1)
+	go func() { _, c := resolveGroup(context.Background(), lookup, options{name: "Дом"}); result <- c }()
+	<-lookup.started
+	_, err = j.capture(historyNotice(&w.HistorySyncNotification{DirectPath: proto.String("/lost")}))
+	close(lookup.release)
+	selectorCode := <-result
+	if selectorCode != 2 {
+		t.Fatal(selectorCode)
+	}
+	if err == nil {
+		t.Fatal("missing write failure")
+	}
+	if c := j.finishAttempt("pair", selectorCode, func() error { return writeJSON(filepath.Join(dir, "config.json"), config{}) }); c == 0 {
+		t.Fatal(c)
+	}
+	j.db.Close()
+	j, err = openPendingHistory(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.db.Close()
+	if _, err = j.beginAttempt("pair"); err == nil {
+		t.Fatal("ambiguous retry accepted without history")
+	}
+	if _, err = os.Stat(filepath.Join(dir, "config.json")); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+}
+func TestInterruptedRunRetainsUnknownHistory(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "session.db")
+	j, err := openPendingHistory(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.db.Close()
+	if unknown, err := j.beginAttempt("run"); err != nil || unknown {
+		t.Fatal(unknown, err)
+	}
+	// The process received a notification but terminated before the handler finished.
+	broken := historyNotice(&w.HistorySyncNotification{InitialHistBootstrapInlinePayload: []byte("invalid compressed history")})
+	used, err := j.capture(broken)
+	if used || err != nil {
+		t.Fatal(used, err)
+	}
+	b, _ := testBridge(t)
+	b.client = &whatsmeow.Client{}
+	if code := dispatch(b, broken, nil, 0, j); code != 1 {
+		t.Fatal("download failure not reported", code)
+	}
+	if c := j.finishAttempt("run", 0, nil); c != 1 {
+		t.Fatal(c)
+	}
+	j.db.Close()
+	j, err = openPendingHistory(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.db.Close()
+	if unknown, err := j.beginAttempt("run"); err != nil || !unknown {
+		t.Fatal("missing history gap", unknown, err)
+	}
+	if c := j.finishAttempt("run", 0, nil); c != 0 {
+		t.Fatal(c)
+	}
+	if unknown, err := j.beginAttempt("run"); err != nil || !unknown {
+		t.Fatal("history gap erased", unknown, err)
+	}
+}

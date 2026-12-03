@@ -10,10 +10,12 @@ import (
 )
 
 type pendingHistory struct {
-	mu       sync.Mutex
-	db       *sql.DB
-	resolved bool
-	inline   map[int64]any
+	mu          sync.Mutex
+	db          *sql.DB
+	resolved    bool
+	captureErr  error
+	outstanding int
+	inline      map[int64]any
 }
 
 func openPendingHistory(path string) (*pendingHistory, error) {
@@ -31,10 +33,23 @@ func openPendingHistory(path string) (*pendingHistory, error) {
 	}
 	return &pendingHistory{db: db, inline: map[int64]any{}}, nil
 }
-func (j *pendingHistory) capture(e any) (bool, error) {
+func (j *pendingHistory) capture(e any) (used bool, captureErr error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	defer func() {
+		if captureErr != nil {
+			j.captureErr = captureErr
+		}
+	}()
 	if j.resolved {
+		switch v := e.(type) {
+		case *events.HistorySync:
+			j.outstanding++
+		case *events.Message:
+			if v.Info.IsFromMe && v.Message.GetProtocolMessage().GetHistorySyncNotification() != nil {
+				j.outstanding++
+			}
+		}
 		return false, nil
 	}
 	var data []byte
@@ -116,4 +131,56 @@ func (j *pendingHistory) replay(handle func(any) error) error {
 			return err
 		}
 	}
+}
+
+func (j *pendingHistory) beginAttempt(mode string) (bool, error) {
+	tx, err := j.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec("CREATE TABLE IF NOT EXISTS bridge_history_guard(id INTEGER PRIMARY KEY CHECK(id=1), active TEXT NOT NULL, unknown INTEGER NOT NULL)")
+	if err != nil {
+		return false, err
+	}
+	_, err = tx.Exec("INSERT OR IGNORE INTO bridge_history_guard VALUES(1,'',0)")
+	if err != nil {
+		return false, err
+	}
+	var active string
+	var unknown bool
+	if err = tx.QueryRow("SELECT active,unknown FROM bridge_history_guard WHERE id=1").Scan(&active, &unknown); err != nil {
+		return false, err
+	}
+	if active == "pair" || mode == "pair" && active != "" {
+		return false, errors.New("previous history capture incomplete; new session required")
+	}
+	unknown = unknown || active == "run"
+	if _, err = tx.Exec("UPDATE bridge_history_guard SET active=?,unknown=? WHERE id=1", mode, unknown); err != nil {
+		return false, err
+	}
+	j.resolved = mode == "run"
+	return unknown, tx.Commit()
+}
+func (j *pendingHistory) finishAttempt(mode string, code int, publish func() error) int {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.captureErr != nil || j.outstanding > 0 {
+		if code == 0 || code == 2 {
+			return 1
+		}
+		return code
+	}
+	if code != 0 && !(mode == "pair" && code == 2) {
+		return code
+	}
+	if code == 0 && publish != nil {
+		if err := publish(); err != nil {
+			return 1
+		}
+	}
+	if _, err := j.db.Exec("UPDATE bridge_history_guard SET active='' WHERE id=1 AND active=?", mode); err != nil {
+		return 1
+	}
+	return code
 }
