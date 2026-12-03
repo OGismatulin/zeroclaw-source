@@ -16,6 +16,7 @@ from queue import Empty, Full, Queue
 STOP = threading.Event()
 HEARTBEAT = 60
 LOG_LIMIT = 5 << 20
+LOG_QUEUE_SIZE = 128
 TERMINAL = {10: "logged_out", 12: "stream_replaced"}
 
 
@@ -56,7 +57,23 @@ def append_log(path: Path, chunk: bytes) -> None:
         chunk = chunk[count:]
 
 
-def log_writer(path: Path, chunks: Queue[bytes], done: threading.Event) -> None:
+class LogCounters:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.write_errors = 0
+        self.dropped_chunks = 0
+
+    def snapshot(self) -> dict[str, int]:
+        with self.lock:
+            return {
+                "log_write_errors": self.write_errors,
+                "log_dropped_chunks": self.dropped_chunks,
+            }
+
+
+def log_writer(
+    path: Path, chunks: Queue[bytes], done: threading.Event, counters: LogCounters
+) -> None:
     while True:
         try:
             chunk = chunks.get(timeout=0.05)
@@ -67,14 +84,16 @@ def log_writer(path: Path, chunks: Queue[bytes], done: threading.Event) -> None:
         try:
             append_log(path, chunk)
         except OSError:
-            pass
+            with counters.lock:
+                counters.write_errors += 1
 
 
-def enqueue_log(chunks: Queue[bytes], chunk: bytes) -> None:
+def enqueue_log(chunks: Queue[bytes], chunk: bytes, counters: LogCounters) -> None:
     try:
         chunks.put_nowait(chunk)
     except Full:
-        pass
+        with counters.lock:
+            counters.dropped_chunks += 1
 
 
 def pairing_in_progress(lock_path: Path) -> bool:
@@ -88,7 +107,7 @@ def pairing_in_progress(lock_path: Path) -> bool:
     return False
 
 
-def run_child(data: Path, binary: str, tick: float, publish, chunks: Queue[bytes]) -> int:
+def run_child(data: Path, binary: str, tick: float, publish, emit_log) -> int:
     try:
         child = subprocess.Popen(
             [binary, "run", "--data", str(data)],
@@ -96,7 +115,7 @@ def run_child(data: Path, binary: str, tick: float, publish, chunks: Queue[bytes
             stderr=subprocess.PIPE,
         )
     except OSError:
-        enqueue_log(chunks, b"[supervisor] failed to start bridge\n")
+        emit_log(b"[supervisor] failed to start bridge\n")
         return 1
     assert child.stderr is not None
     with child.stderr, selectors.DefaultSelector() as selector:
@@ -128,7 +147,7 @@ def run_child(data: Path, binary: str, tick: float, publish, chunks: Queue[bytes
                 for key, _ in ready:
                     chunk = os.read(key.fd, 65536)
                     if chunk:
-                        enqueue_log(chunks, chunk)
+                        emit_log(chunk)
                     else:
                         selector.unregister(key.fileobj)
         finally:
@@ -143,12 +162,16 @@ def loop(data: Path, binary: str, tick: float, base: float) -> None:
     code = None
     stop_file = data / "bridge/stop"
     session_file = data / "bridge/session.db"
-    chunks: Queue[bytes] = Queue(maxsize=128)
+    chunks: Queue[bytes] = Queue(maxsize=LOG_QUEUE_SIZE)
+    counters = LogCounters()
     done = threading.Event()
     writer = threading.Thread(
-        target=log_writer, args=(data / "logs/bridge.log", chunks, done), daemon=True
+        target=log_writer, args=(data / "logs/bridge.log", chunks, done, counters), daemon=True
     )
     writer.start()
+
+    def emit_log(chunk: bytes) -> None:
+        enqueue_log(chunks, chunk, counters)
 
     def publish(state: str, *, pid: int | None = None, retry_at: str | None = None):
         now = time.time()
@@ -157,6 +180,7 @@ def loop(data: Path, binary: str, tick: float, base: float) -> None:
         write_atomic(data / "supervisor.json", {
             "state": state, "child_pid": pid, "restarts_1h": len(restarts),
             "last_exit_code": code, "next_start_at": retry_at, "heartbeat_at": iso(now),
+            **counters.snapshot(),
         })
 
     while not STOP.is_set():
@@ -178,7 +202,7 @@ def loop(data: Path, binary: str, tick: float, base: float) -> None:
             continue
 
         started = time.monotonic()
-        code = run_child(data, binary, tick, publish, chunks)
+        code = run_child(data, binary, tick, publish, emit_log)
         if code in TERMINAL:
             write_atomic(stop_file, {"reason": TERMINAL[code], "at": iso()})
             publish(TERMINAL[code])
@@ -203,9 +227,9 @@ def loop(data: Path, binary: str, tick: float, base: float) -> None:
                 break
             STOP.wait(HEARTBEAT)
         delay = min(delay * 2, base * 30)
-    publish("stopping")
     done.set()
     writer.join(timeout=0.5)
+    publish("stopping")
 
 
 def main() -> None:
