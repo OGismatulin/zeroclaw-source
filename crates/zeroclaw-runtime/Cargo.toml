@@ -57,6 +57,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 ring = "0.17"
 rusqlite = { version = "0.41.1", features = ["bundled", "fallible_uint"] }
 schemars = { version = "1.2", optional = true }
+scopeguard = "1.2"
 serde = { version = "1.0", default-features = false, features = ["derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
 strum = "0.28"
@@ -144,7 +145,6 @@ tempfile = "3.26"
 # bridge's setup-deadline and keepalive-liveness regressions need to reach a
 # minute-scale budget without waiting a minute.
 tokio = { version = "1.50", features = ["rt-multi-thread", "macros", "test-util"] }
-scopeguard = "1.2"
 filetime = "0.2"
 wiremock = "0.6"
 # Test-only registry constructor used by the daemon heartbeat MCP
