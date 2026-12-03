@@ -633,6 +633,7 @@ forbidden_paths = [
     "~/.config",
     "/zeroclaw-data/mcp_graylog",
     "/zeroclaw-data/m365",
+    "/zeroclaw-data/whatsapp",
 ]
 require_approval_for_medium_risk = false
 block_high_risk_commands = false
