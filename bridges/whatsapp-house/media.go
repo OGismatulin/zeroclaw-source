@@ -8,10 +8,13 @@ import (
 	w "go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/encoding/protojson"
+	"io"
+	"math"
 	"mime"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -97,9 +100,19 @@ func downloadMedia(ctx context.Context, dl Downloader, msg Event, dir string, ma
 		if err != nil {
 			return out
 		}
-		err = dl.DownloadToFile(ctx, body, f)
+		limit := maxBytes
+		if len(body.GetMediaKey()) > 0 {
+			limit = min(maxBytes, math.MaxInt64-26) + 26
+		} // AES padding and truncated HMAC.
+		bounded := &boundedFile{File: f, limit: limit}
+		err = dl.DownloadToFile(ctx, body, bounded)
 		info, statErr := f.Stat()
 		closeErr := f.Close()
+		if bounded.overflow {
+			os.Remove(f.Name())
+			out.MediaStatus = "too_large"
+			return out
+		}
 		if err == nil && statErr == nil && closeErr == nil {
 			if info.Size() > maxBytes {
 				os.Remove(f.Name())
@@ -116,4 +129,41 @@ func downloadMedia(ctx context.Context, dl Downloader, msg Event, dir string, ma
 		os.Remove(f.Name())
 	}
 	return out
+}
+
+// Bound encrypted writes before decryption. The wrapper also disables upstream *os.File preallocation.
+type boundedFile struct {
+	whatsmeow.File
+	limit    int64
+	overflow bool
+}
+
+func (f *boundedFile) fits(off int64, n int) bool {
+	if off >= 0 && off <= f.limit && int64(n) <= f.limit-off {
+		return true
+	}
+	f.overflow = true
+	return false
+}
+func (f *boundedFile) Write(p []byte) (int, error) {
+	off, err := f.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return 0, err
+	}
+	if !f.fits(off, len(p)) {
+		return 0, syscall.EFBIG
+	}
+	return f.File.Write(p)
+}
+func (f *boundedFile) WriteAt(p []byte, off int64) (int, error) {
+	if !f.fits(off, len(p)) {
+		return 0, syscall.EFBIG
+	}
+	return f.File.WriteAt(p, off)
+}
+func (f *boundedFile) Truncate(size int64) error {
+	if !f.fits(size, 0) {
+		return syscall.EFBIG
+	}
+	return f.File.Truncate(size)
 }

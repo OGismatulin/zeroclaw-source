@@ -8,7 +8,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
-	"log"
+
 	"os"
 	"sync"
 	"syscall"
@@ -36,7 +36,7 @@ func newBridge(ctx context.Context, dir string, s *Store, c *whatsmeow.Client, d
 }
 func stamp() string { return time.Now().UTC().Format(time.RFC3339Nano) }
 func (b *bridge) fail() {
-	log.Print("[bridge] storage operation failed")
+	bridgeLog.Print("storage operation failed")
 	select {
 	case b.failed <- struct{}{}:
 	default:
@@ -116,7 +116,7 @@ func (b *bridge) resume() error {
 }
 func (b *bridge) conn(kind string, detail any) {
 	raw, _ := json.Marshal(detail)
-	b.append(Event{Kind: "conn", ChatJID: b.filter.Group, MsgType: kind, Text: kind, SentAt: stamp(), Source: "live", RawJSON: string(raw)})
+	b.append(Event{Kind: "conn", ChatJID: "", MsgType: kind, Text: kind, SentAt: stamp(), Source: "live", RawJSON: string(raw)})
 	b.mu.Lock()
 	switch kind {
 	case "connected":
@@ -168,7 +168,7 @@ func (b *bridge) handle(event any) (history bool, exit int) {
 		if n := e.Message.GetProtocolMessage().GetHistorySyncNotification(); e.Info.IsFromMe && n != nil {
 			h, err := b.client.DownloadHistorySync(b.ctx, n, true)
 			if err != nil {
-				log.Print("[bridge] history download failed")
+				bridgeLog.Print("history download failed")
 				return true, 1
 			}
 			b.history(h)
@@ -186,7 +186,7 @@ func (b *bridge) handle(event any) (history bool, exit int) {
 	case *events.Connected:
 		b.conn("connected", nil)
 		if b.members() != nil {
-			log.Print("[bridge] member snapshot unavailable")
+			bridgeLog.Print("member snapshot unavailable")
 		}
 		if b.resume() != nil {
 			b.fail()

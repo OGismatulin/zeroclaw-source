@@ -8,7 +8,7 @@ import (
 	w "go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
-	"log"
+
 	"os"
 	"path/filepath"
 	"strings"
@@ -90,9 +90,9 @@ func TestPendingMediaResumedOnStart(t *testing.T) {
 func TestHandlerFiltersBeforeIO(t *testing.T) {
 	b, dl := testBridge(t)
 	var logs bytes.Buffer
-	orig := log.Writer()
-	log.SetOutput(&logs)
-	defer log.SetOutput(orig)
+	orig := bridgeLog.Writer()
+	bridgeLog.SetOutput(&logs)
+	defer bridgeLog.SetOutput(orig)
 	foreign := msg(&w.Message{ImageMessage: &w.ImageMessage{Caption: proto.String("secret-foreign")}})
 	foreign.Info.Chat = types.NewJID("other", "g.us")
 	b.handle(foreign)

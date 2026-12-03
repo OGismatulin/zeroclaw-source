@@ -12,9 +12,9 @@ import (
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
-	waLog "go.mau.fi/whatsmeow/util/log"
+
 	"google.golang.org/protobuf/proto"
-	"log"
+
 	"net/url"
 	"os"
 	"os/signal"
@@ -62,7 +62,10 @@ func parse(args []string) (o options, err error) {
 	if err != nil {
 		return o, err
 	}
-	if o.dir == "" || f.NArg() != 0 || o.mode == "pair" && ((o.phone == "") == !o.qr || (o.jid == "") == (o.name == "") || o.settle <= 0) {
+	recovery := o.jid != "" && !o.fresh
+	invalidLogin := (o.phone != "" && o.qr) || (o.phone == "" && !o.qr && !recovery)
+	invalidGroup := (o.jid == "") == (o.name == "")
+	if o.dir == "" || f.NArg() != 0 || o.mode == "pair" && (invalidLogin || invalidGroup || o.settle <= 0) {
 		return o, errors.New("invalid arguments")
 	}
 	o.dir, err = filepath.Abs(o.dir)
@@ -113,6 +116,10 @@ func prepare(o options) (*os.File, int) {
 	}
 	if o.mode == "pair" && err == nil {
 		if !o.fresh {
+			_, cfgErr := os.Stat(filepath.Join(o.dir, "config.json"))
+			if o.jid != "" && os.IsNotExist(cfgErr) {
+				return l, 0
+			}
 			l.Close()
 			return nil, 4
 		}
@@ -192,9 +199,14 @@ func execute(args []string) int {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	logger := waLog.Stdout("whatsmeow", "WARN", false)
+	logger := libraryLogger(os.Stderr)
 	store.DeviceProps.Os = proto.String("ZeroClaw · чат дома")
 	dsn := url.URL{Scheme: "file", Path: filepath.Join(o.dir, "bridge", "session.db"), RawQuery: "_pragma=foreign_keys(1)"}
+	_, sessionErr := os.Stat(dsn.Path)
+	hadSession := sessionErr == nil
+	if o.mode == "pair" && !hadSession && o.phone == "" && !o.qr {
+		return 1
+	}
 	db, err := sqlstore.New(ctx, "sqlite", dsn.String(), logger)
 	if err != nil {
 		return 1
@@ -217,7 +229,10 @@ func execute(args []string) int {
 		}
 	})
 	var qr <-chan whatsmeow.QRChannelItem
-	if o.mode == "pair" {
+	if o.mode == "pair" && !usesExistingSession(o, hadSession && !o.fresh, dev.ID != nil) {
+		if hadSession && !o.fresh {
+			return 4
+		}
 		qr, err = cli.GetQRChannel(ctx)
 		if err != nil {
 			return 1
@@ -246,7 +261,7 @@ func execute(args []string) int {
 	}
 	if err = cli.ConnectContext(ctx); err != nil {
 		if ctx.Err() != nil {
-			return 0
+			return cancelCode(o.mode)
 		}
 		return 1
 	}
@@ -264,6 +279,42 @@ func execute(args []string) int {
 	var buffer []any
 	var overflow int64
 	var phoneIssued bool
+	handleEvent := func(event any) int {
+		if b == nil {
+			switch event.(type) {
+			case *events.Connected:
+				var code int
+				cfg, code = resolveGroup(ctx, cli, o)
+				if code != 0 {
+					return code
+				}
+				if writeJSON(cfgPath, cfg) != nil || start() != nil {
+					return 1
+				}
+				b.filter.dropped.Add(overflow)
+				for _, old := range buffer {
+					if _, exit := b.handle(old); exit != 0 {
+						return exit
+					}
+				}
+				buffer = nil
+				timer = time.NewTimer(o.settle)
+				settled = timer.C
+			case *events.LoggedOut:
+				return 10
+			case *events.StreamReplaced:
+				return 12
+			default:
+				if len(buffer) < 10000 {
+					buffer = append(buffer, event)
+				} else {
+					overflow++
+				}
+				return -1
+			}
+		}
+		return dispatch(b, event, timer, o.settle)
+	}
 	for {
 		var failure <-chan struct{}
 		if b != nil {
@@ -271,7 +322,7 @@ func execute(args []string) int {
 		}
 		select {
 		case <-ctx.Done():
-			return 0
+			return cancelCode(o.mode)
 		case <-failure:
 			return 1
 		case <-heart.C:
@@ -281,11 +332,25 @@ func execute(args []string) int {
 		case <-members.C:
 			if b != nil && cli.IsConnected() {
 				if b.members() != nil {
-					log.Print("[bridge] member snapshot unavailable")
+					bridgeLog.Print("member snapshot unavailable")
 				}
 			}
 		case <-settled:
-			b.jobs.Wait()
+			event, decision := quietBoundary(ctx, b, input)
+			if event != nil {
+				timer.Reset(time.Millisecond)
+				if code := handleEvent(event); code >= 0 {
+					return code
+				}
+				continue
+			}
+			if decision < 0 {
+				timer.Reset(25 * time.Millisecond)
+				continue
+			}
+			if decision != 0 {
+				return decision
+			}
 			select {
 			case <-b.failed:
 				return 1
@@ -322,53 +387,8 @@ func execute(args []string) int {
 				return 1
 			}
 		case event := <-input:
-			if b == nil {
-				switch event.(type) {
-				case *events.Connected:
-					groups, err := cli.GetJoinedGroups(ctx)
-					if err != nil {
-						return 1
-					}
-					found := matches(groups, o)
-					if len(found) != 1 {
-						fmt.Fprintln(os.Stdout, "Совпадений:", len(found))
-						for _, g := range found {
-							fmt.Fprintln(os.Stdout, g.Name, g.JID.String())
-						}
-						return 2
-					}
-					cfg = config{found[0].JID.String(), found[0].Name, stamp()}
-					if writeJSON(cfgPath, cfg) != nil || start() != nil {
-						return 1
-					}
-					b.filter.dropped.Add(overflow)
-					for _, old := range buffer {
-						if _, exit := b.handle(old); exit != 0 {
-							return exit
-						}
-					}
-					buffer = nil
-					timer = time.NewTimer(o.settle)
-					settled = timer.C
-				case *events.LoggedOut:
-					return 10
-				case *events.StreamReplaced:
-					return 12
-				default:
-					if len(buffer) < 10000 {
-						buffer = append(buffer, event)
-					} else {
-						overflow++
-					}
-					continue
-				}
-			}
-			history, exit := b.handle(event)
-			if exit != 0 {
-				return exit
-			}
-			if history && timer != nil {
-				timer.Reset(o.settle)
+			if code := handleEvent(event); code >= 0 {
+				return code
 			}
 		}
 	}
@@ -377,7 +397,63 @@ func main() {
 	syscall.Umask(0077)
 	code := execute(os.Args[1:])
 	if code != 0 {
-		log.Printf("[bridge] exit %d", code)
+		bridgeLog.Printf("exit %d", code)
 	}
 	os.Exit(code)
+}
+
+type groupLookup interface {
+	GetJoinedGroups(context.Context) ([]*types.GroupInfo, error)
+}
+
+func resolveGroup(ctx context.Context, cli groupLookup, o options) (config, int) {
+	groups, err := cli.GetJoinedGroups(ctx)
+	if err != nil {
+		return config{}, 1
+	}
+	found := matches(groups, o)
+	if len(found) != 1 {
+		fmt.Fprintln(os.Stdout, "Совпадений:", len(found))
+		for _, g := range found {
+			fmt.Fprintln(os.Stdout, g.Name, g.JID.String())
+		}
+		return config{}, 2
+	}
+	return config{found[0].JID.String(), found[0].Name, stamp()}, 0
+}
+func usesExistingSession(o options, existing, linked bool) bool {
+	return o.mode == "pair" && o.jid != "" && existing && linked
+}
+func cancelCode(mode string) int {
+	if mode == "pair" {
+		return 1
+	}
+	return 0
+}
+func quietBoundary(ctx context.Context, b *bridge, input <-chan any) (any, int) {
+	if ctx.Err() != nil {
+		return nil, 1
+	}
+	select {
+	case event := <-input:
+		return event, -1
+	default:
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.status.MediaPending > 0 {
+		return nil, -1
+	}
+	return nil, 0
+}
+
+func dispatch(b *bridge, event any, timer *time.Timer, settle time.Duration) int {
+	history, code := b.handle(event)
+	if code != 0 {
+		return code
+	}
+	if history && timer != nil {
+		timer.Reset(settle)
+	}
+	return -1
 }
