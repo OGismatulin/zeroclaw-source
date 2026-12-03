@@ -221,8 +221,30 @@ func execute(args []string) int {
 	}
 	cli := whatsmeow.NewClient(dev, logger)
 	cli.ManualHistorySyncDownload = true
+	var pending *pendingHistory
+	captureFailed := make(chan struct{}, 1)
+	if o.mode == "pair" {
+		pending, err = openPendingHistory(dsn.Path)
+		if err != nil {
+			return 1
+		}
+		defer pending.db.Close()
+	}
 	input := make(chan any, 128)
-	cli.AddEventHandler(func(e any) {
+	handlerID := cli.AddEventHandler(func(e any) {
+		if pending != nil {
+			used, err := pending.capture(e)
+			if err != nil {
+				select {
+				case captureFailed <- struct{}{}:
+				default:
+				}
+				return
+			}
+			if used {
+				return
+			}
+		}
 		select {
 		case input <- e:
 		case <-ctx.Done():
@@ -251,6 +273,7 @@ func execute(args []string) int {
 	defer func() {
 		cancel()
 		cli.Disconnect()
+		cli.RemoveEventHandler(handlerID)
 		if b != nil {
 			b.jobs.Wait()
 			b.store.Close()
@@ -288,7 +311,24 @@ func execute(args []string) int {
 				if code != 0 {
 					return code
 				}
-				if writeJSON(cfgPath, cfg) != nil || start() != nil {
+				if start() != nil {
+					return 1
+				}
+				if err := pending.replay(func(e any) error {
+					if _, exit := b.handle(e); exit != 0 {
+						return errors.New("history processing failed")
+					}
+					select {
+					case <-b.failed:
+						return errors.New("history write failed")
+					default:
+						return nil
+					}
+				}); err != nil {
+					bridgeLog.Print("initial history incomplete; retry group selection, or start a new session for unavailable inline history")
+					return 1
+				}
+				if writeJSON(cfgPath, cfg) != nil {
 					return 1
 				}
 				b.filter.dropped.Add(overflow)
@@ -323,6 +363,8 @@ func execute(args []string) int {
 		select {
 		case <-ctx.Done():
 			return cancelCode(o.mode)
+		case <-captureFailed:
+			return 1
 		case <-failure:
 			return 1
 		case <-heart.C:
