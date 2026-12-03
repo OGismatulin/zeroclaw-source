@@ -1,0 +1,383 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"github.com/skip2/go-qrcode"
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/store/sqlstore"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
+	"log"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime/debug"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const version = "1"
+
+type config struct {
+	JID    string `json:"group_jid"`
+	Name   string `json:"group_name"`
+	Paired string `json:"paired_at"`
+}
+type options struct {
+	mode, dir, phone, name, jid string
+	qr, fresh                   bool
+	settle                      time.Duration
+}
+
+func parse(args []string) (o options, err error) {
+	if len(args) == 0 {
+		return o, errors.New("expected run, pair or version")
+	}
+	o.mode = args[0]
+	f := flag.NewFlagSet(o.mode, flag.ContinueOnError)
+	f.StringVar(&o.dir, "data", "", "data directory")
+	switch o.mode {
+	case "pair":
+		f.StringVar(&o.phone, "phone", "", "phone")
+		f.BoolVar(&o.qr, "qr", false, "terminal QR")
+		f.StringVar(&o.name, "group-name", "", "group name")
+		f.StringVar(&o.jid, "group-jid", "", "group JID")
+		f.BoolVar(&o.fresh, "new-session", false, "archive existing session")
+		f.DurationVar(&o.settle, "settle", 300*time.Second, "history quiet period")
+	case "run":
+	default:
+		return o, errors.New("unknown command")
+	}
+	err = f.Parse(args[1:])
+	if err != nil {
+		return o, err
+	}
+	if o.dir == "" || f.NArg() != 0 || o.mode == "pair" && ((o.phone == "") == !o.qr || (o.jid == "") == (o.name == "") || o.settle <= 0) {
+		return o, errors.New("invalid arguments")
+	}
+	o.dir, err = filepath.Abs(o.dir)
+	return
+}
+func lock(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+func prepare(o options) (*os.File, int) {
+	if os.MkdirAll(o.dir, 0700) != nil {
+		return nil, 1
+	}
+	dir, err := os.Open(o.dir)
+	if err != nil {
+		return nil, 1
+	}
+	defer dir.Close()
+	if err = syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return nil, 3
+	}
+	p := filepath.Join(o.dir, "bridge")
+	if os.MkdirAll(p, 0700) != nil {
+		return nil, 1
+	}
+	l, err := lock(filepath.Join(p, "lock"))
+	if err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, 3
+		}
+		return nil, 1
+	}
+	_, err = os.Stat(filepath.Join(p, "session.db"))
+	if err != nil && !os.IsNotExist(err) {
+		l.Close()
+		return nil, 1
+	}
+	if o.mode == "run" && os.IsNotExist(err) {
+		l.Close()
+		return nil, 11
+	}
+	if o.mode == "pair" && err == nil {
+		if !o.fresh {
+			l.Close()
+			return nil, 4
+		}
+		// Keep the former group binding with its session if pairing is interrupted.
+		previousConfig := filepath.Join(o.dir, "config.json")
+		if err := os.Rename(previousConfig, filepath.Join(p, "config.json")); err != nil && !os.IsNotExist(err) {
+			l.Close()
+			return nil, 1
+		}
+		if os.Rename(p, p+".old-"+time.Now().UTC().Format("20060102T150405.000000000Z")) != nil {
+			l.Close()
+			return nil, 1
+		}
+		l.Close()
+		if os.Mkdir(p, 0700) != nil {
+			return nil, 1
+		}
+		l, err = lock(filepath.Join(p, "lock"))
+		if err != nil {
+			return nil, 1
+		}
+	}
+	return l, 0
+}
+func normalized(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(strings.Map(func(r rune) rune {
+		if strings.ContainsRune("\"«»“”", r) {
+			return -1
+		}
+		return r
+	}, s)), " "))
+}
+func matches(groups []*types.GroupInfo, o options) []*types.GroupInfo {
+	var found []*types.GroupInfo
+	for _, g := range groups {
+		if o.jid != "" && g.JID.String() == o.jid || o.jid == "" && normalized(g.Name) == normalized(o.name) {
+			found = append(found, g)
+		}
+	}
+	return found
+}
+func execute(args []string) int {
+	if len(args) == 1 && args[0] == "version" {
+		if info, ok := debug.ReadBuildInfo(); ok {
+			for _, d := range info.Deps {
+				if d.Path == "go.mau.fi/whatsmeow" {
+					fmt.Println("whatsapp-bridge", version, "whatsmeow", d.Version)
+					return 0
+				}
+			}
+		}
+		return 1
+	}
+	o, err := parse(args)
+	if err != nil {
+		return 1
+	}
+	l, code := prepare(o)
+	if code != 0 {
+		return code
+	}
+	defer l.Close()
+	cfgPath := filepath.Join(o.dir, "config.json")
+	var cfg config
+	if o.mode == "run" {
+		d, err := os.ReadFile(cfgPath)
+		if err != nil || json.Unmarshal(d, &cfg) != nil || cfg.JID == "" {
+			return 11
+		}
+	}
+	max := int64(100 << 20)
+	if v := os.Getenv("WA_MEDIA_MAX_BYTES"); v != "" {
+		max, err = strconv.ParseInt(v, 10, 64)
+		if err != nil || max <= 0 {
+			return 1
+		}
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	logger := waLog.Stdout("whatsmeow", "WARN", false)
+	store.DeviceProps.Os = proto.String("ZeroClaw · чат дома")
+	dsn := url.URL{Scheme: "file", Path: filepath.Join(o.dir, "bridge", "session.db"), RawQuery: "_pragma=foreign_keys(1)"}
+	db, err := sqlstore.New(ctx, "sqlite", dsn.String(), logger)
+	if err != nil {
+		return 1
+	}
+	defer db.Close()
+	dev, err := db.GetFirstDevice(ctx)
+	if err != nil {
+		return 1
+	}
+	if o.mode == "run" && dev.ID == nil {
+		return 10
+	}
+	cli := whatsmeow.NewClient(dev, logger)
+	cli.ManualHistorySyncDownload = true
+	input := make(chan any, 128)
+	cli.AddEventHandler(func(e any) {
+		select {
+		case input <- e:
+		case <-ctx.Done():
+		}
+	})
+	var qr <-chan whatsmeow.QRChannelItem
+	if o.mode == "pair" {
+		qr, err = cli.GetQRChannel(ctx)
+		if err != nil {
+			return 1
+		}
+	}
+	var b *bridge
+	start := func() error {
+		s, err := OpenStore(filepath.Join(o.dir, "events.db"))
+		if err != nil {
+			return err
+		}
+		b = newBridge(ctx, o.dir, s, cli, cli, cfg.JID, cfg.Name, max)
+		b.heartbeat()
+		return nil
+	}
+	defer func() {
+		cancel()
+		cli.Disconnect()
+		if b != nil {
+			b.jobs.Wait()
+			b.store.Close()
+		}
+	}()
+	if o.mode == "run" && start() != nil {
+		return 1
+	}
+	if err = cli.ConnectContext(ctx); err != nil {
+		if ctx.Err() != nil {
+			return 0
+		}
+		return 1
+	}
+	heart := time.NewTicker(30 * time.Second)
+	defer heart.Stop()
+	members := time.NewTicker(24 * time.Hour)
+	defer members.Stop()
+	var timer *time.Timer
+	var settled <-chan time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	var buffer []any
+	var overflow int64
+	var phoneIssued bool
+	for {
+		var failure <-chan struct{}
+		if b != nil {
+			failure = b.failed
+		}
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-failure:
+			return 1
+		case <-heart.C:
+			if b != nil {
+				b.heartbeat()
+			}
+		case <-members.C:
+			if b != nil && cli.IsConnected() {
+				if b.members() != nil {
+					log.Print("[bridge] member snapshot unavailable")
+				}
+			}
+		case <-settled:
+			b.jobs.Wait()
+			select {
+			case <-b.failed:
+				return 1
+			default:
+			}
+			err = os.Remove(filepath.Join(o.dir, "bridge", "stop"))
+			if err != nil && !os.IsNotExist(err) {
+				return 1
+			}
+			return 0
+		case item, ok := <-qr:
+			if !ok {
+				qr = nil
+				continue
+			}
+			switch item.Event {
+			case "code":
+				if o.qr {
+					code, err := qrcode.New(item.Code, qrcode.Medium)
+					if err != nil {
+						return 1
+					}
+					fmt.Fprint(os.Stdout, code.ToSmallString(false))
+				} else if !phoneIssued {
+					code, err := cli.PairPhone(ctx, o.phone, true, whatsmeow.PairClientChrome, "Chrome (Linux)")
+					if err != nil {
+						return 1
+					}
+					fmt.Fprintln(os.Stdout, code)
+					phoneIssued = true
+				}
+			case "success", "err-scanned-without-multidevice":
+			default:
+				return 1
+			}
+		case event := <-input:
+			if b == nil {
+				switch event.(type) {
+				case *events.Connected:
+					groups, err := cli.GetJoinedGroups(ctx)
+					if err != nil {
+						return 1
+					}
+					found := matches(groups, o)
+					if len(found) != 1 {
+						fmt.Fprintln(os.Stdout, "Совпадений:", len(found))
+						for _, g := range found {
+							fmt.Fprintln(os.Stdout, g.Name, g.JID.String())
+						}
+						return 2
+					}
+					cfg = config{found[0].JID.String(), found[0].Name, stamp()}
+					if writeJSON(cfgPath, cfg) != nil || start() != nil {
+						return 1
+					}
+					b.filter.dropped.Add(overflow)
+					for _, old := range buffer {
+						if _, exit := b.handle(old); exit != 0 {
+							return exit
+						}
+					}
+					buffer = nil
+					timer = time.NewTimer(o.settle)
+					settled = timer.C
+				case *events.LoggedOut:
+					return 10
+				case *events.StreamReplaced:
+					return 12
+				default:
+					if len(buffer) < 10000 {
+						buffer = append(buffer, event)
+					} else {
+						overflow++
+					}
+					continue
+				}
+			}
+			history, exit := b.handle(event)
+			if exit != 0 {
+				return exit
+			}
+			if history && timer != nil {
+				timer.Reset(o.settle)
+			}
+		}
+	}
+}
+func main() {
+	syscall.Umask(0077)
+	code := execute(os.Args[1:])
+	if code != 0 {
+		log.Printf("[bridge] exit %d", code)
+	}
+	os.Exit(code)
+}
