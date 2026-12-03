@@ -187,6 +187,119 @@ pub struct DelegateTool {
     caller_alias: String,
 }
 
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct ResearchDispatch {
+    action: String,
+    run_id: String,
+    attempt: u8,
+    prepared_task_id: String,
+}
+
+impl ResearchDispatch {
+    fn parse(args: &serde_json::Value) -> Option<Self> {
+        let request: Self = serde::Deserialize::deserialize(args).ok()?;
+        (request.action == "launch_research"
+            && (1..=3).contains(&request.attempt)
+            && Self::valid_id(&request.run_id)
+            && Self::valid_id(&request.prepared_task_id))
+        .then_some(request)
+    }
+
+    fn valid_id(raw: &str) -> bool {
+        uuid::Uuid::parse_str(raw).is_ok_and(|id| id.hyphenated().to_string() == raw)
+    }
+
+    fn matches(&self, response: &serde_json::Value) -> bool {
+        response["run_id"] == self.run_id
+            && response["attempt"] == self.attempt
+            && response["prepared_task_id"] == self.prepared_task_id
+    }
+
+    fn receipt(&self, status: &str, task_id: Option<&str>, error: Option<&str>) -> ToolResult {
+        let mut output = json!({"status": status, "run_id": self.run_id, "attempt": self.attempt, "prepared_task_id": self.prepared_task_id});
+        if let Some(id) = task_id {
+            output["delegate_task_id"] = json!(id);
+        }
+        if let Some(code) = error {
+            output["error_code"] = json!(code);
+        }
+        ToolResult {
+            success: status != "rejected",
+            output: ToolOutput::json(output),
+            error: None,
+        }
+    }
+
+    async fn helper(
+        &self,
+        shell: &dyn Tool,
+        timeout: u64,
+        subcommand: &str,
+        task_id: Option<&str>,
+    ) -> Option<(bool, serde_json::Value)> {
+        let mut command = format!(
+            "python3 skills/jira/scripts/jira_analysis_run.py {subcommand} --run-id {} --attempt {} --prepared-task-id {}",
+            self.run_id, self.attempt, self.prepared_task_id
+        );
+        if let Some(id) = task_id {
+            command.push_str(" --task-id ");
+            command.push_str(id);
+        }
+        use super::shell::NATIVE_EXIT_CODE;
+        let (result, code) = NATIVE_EXIT_CODE
+            .scope(std::cell::Cell::new(None), async {
+                let result = shell
+                    .execute(
+                        json!({"command": command, "approved": false, "timeout_secs": timeout}),
+                    )
+                    .await;
+                (result, NATIVE_EXIT_CODE.with(std::cell::Cell::get))
+            })
+            .await;
+        let result = result.ok()?;
+        if !matches!((result.success, code), (true, Some(0)) | (false, Some(1))) {
+            return None;
+        }
+        if result.output.len() > 64 * 1024 {
+            return None;
+        }
+        let response = serde_json::from_str(result.output.as_str()).ok()?;
+        self.matches(&response)
+            .then_some((result.success, response))
+    }
+
+    fn launch_args(response: &serde_json::Value) -> Option<(&str, &str, &str)> {
+        let call = response["delegate_call"].as_object()?;
+        let agent = call.get("agent")?.as_str()?;
+        let prompt = call.get("prompt")?.as_str()?;
+        let sha = response["expected_prompt_sha256"].as_str()?;
+        (call.len() == 3
+            && call.get("background")?.as_bool()?
+            && !agent.is_empty()
+            && response["agent"] == agent
+            && response["kind"]
+                .as_str()
+                .is_some_and(|kind| !kind.is_empty() && response["phase"] == kind)
+            && response["requested_model"]
+                .as_str()
+                .is_some_and(|model| !model.trim().is_empty())
+            && !prompt.is_empty()
+            && prompt.trim() == prompt
+            && format!("{:x}", Sha256::digest(prompt.as_bytes())) == sha)
+            .then_some((agent, prompt, sha))
+    }
+}
+
+enum BackgroundLaunch {
+    RefusedBeforeSpawn(anyhow::Result<ToolResult>),
+    FailedUncertain(anyhow::Error),
+    Launched {
+        task_id: String,
+        prompt_sha256: String,
+    },
+}
+
 enum BackgroundFailure {
     Cancelled,
     Failed(String),
@@ -258,6 +371,7 @@ enum DelegateAdmission {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DelegateAction {
     Delegate,
+    LaunchResearch,
     CheckResult,
     ListResults,
     CancelTask,
@@ -265,8 +379,9 @@ enum DelegateAction {
 }
 
 impl DelegateAction {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Delegate,
+        Self::LaunchResearch,
         Self::CheckResult,
         Self::ListResults,
         Self::CancelTask,
@@ -276,6 +391,7 @@ impl DelegateAction {
     fn as_str(self) -> &'static str {
         match self {
             Self::Delegate => "delegate",
+            Self::LaunchResearch => "launch_research",
             Self::CheckResult => "check_result",
             Self::ListResults => "list_results",
             Self::CancelTask => "cancel_task",
@@ -1255,6 +1371,9 @@ impl Tool for DelegateTool {
                                     tasks, 'cancel_task' to cancel a running background task.",
                     "default": DelegateAction::Delegate.as_str()
                 },
+                "run_id": {"type": "string", "format": "uuid"},
+                "prepared_task_id": {"type": "string", "format": "uuid"},
+                "attempt": {"type": "integer", "minimum": 1, "maximum": 3},
                 "agent": {
                     "type": "string",
                     "minLength": 1,
@@ -1330,6 +1449,7 @@ impl Tool for DelegateTool {
         };
 
         match action {
+            DelegateAction::LaunchResearch => return Ok(self.launch_research(&args).await),
             DelegateAction::CheckResult => return self.handle_check_result(&args).await,
             DelegateAction::ListResults => return self.handle_list_results().await,
             DelegateAction::CancelTask => return self.handle_cancel_task(&args).await,
@@ -1677,13 +1797,207 @@ impl DelegateTool {
         prompt: &str,
         args: &serde_json::Value,
     ) -> anyhow::Result<ToolResult> {
+        match self.start_background(agent_name, prompt, Some(args)).await {
+            BackgroundLaunch::Launched { task_id, .. } => Ok(ToolResult {
+                success: true,
+                output: format!(
+                    "Background task started for agent '{agent_name}'.\n\
+                 task_id: {task_id}\n\
+                 Use action='check_result' with task_id='{task_id}' to retrieve the result."
+                )
+                .into(),
+                error: None,
+            }),
+            BackgroundLaunch::RefusedBeforeSpawn(result) => result,
+            BackgroundLaunch::FailedUncertain(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn research_observed_arguments(
+        args: &serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        ResearchDispatch::parse(args).map(|request| json!(request))
+    }
+
+    pub(crate) fn research_policy_rejection(args: &serde_json::Value) -> ToolResult {
+        match ResearchDispatch::parse(args) {
+            Some(request) => request.receipt("rejected", None, Some("policy_denied")),
+            None => ToolResult {
+                success: false,
+                output: ToolOutput::json(json!({"status":"rejected","error_code":"invalid_args"})),
+                error: None,
+            },
+        }
+    }
+
+    async fn launch_research(&self, args: &serde_json::Value) -> ToolResult {
+        use zeroclaw_api::attribution::{Role, ToolKind, ToolProvenance};
+
+        let Some(request) = ResearchDispatch::parse(args) else {
+            return Self::research_policy_rejection(args);
+        };
+        let p = &self.security;
+        if !crate::agent::tool_execution::research_shell_allowed()
+            || !p.is_tool_allowed("shell")
+            || !p.is_tool_allowed("delegate")
+            || !p.delegation_policy.permits()
+            || p.enforce_tool_operation(ToolOperation::Act, "delegate")
+                .is_err()
+            || self.workspace_dir.as_os_str().is_empty()
+            || self.workspace_dir != p.workspace_dir
+        {
+            return request.receipt("rejected", None, Some("policy_denied"));
+        }
+        let contains_shell = |names: &[String]| {
+            names
+                .iter()
+                .any(|name| matches!(name.as_str(), "*" | "shell"))
+        };
+        if contains_shell(&p.always_ask)
+            || (p.autonomy == crate::security::AutonomyLevel::Supervised
+                && !contains_shell(&p.auto_approve))
+        {
+            return request.receipt("rejected", None, Some("approval_required"));
+        }
+        let Some(shell) = self
+            .parent_tools
+            .read()
+            .iter()
+            .find(|t| {
+                t.name() == "shell"
+                    && t.role() == Role::Tool(ToolKind::Shell)
+                    && t.tool_provenance() == ToolProvenance::Native
+            })
+            .cloned()
+        else {
+            return request.receipt("rejected", None, Some("policy_denied"));
+        };
+        let timeout = if p.shell_timeout_secs == 0 {
+            60
+        } else {
+            p.shell_timeout_secs.min(60)
+        };
+        let Some((success, response)) = request
+            .helper(shell.as_ref(), timeout, "claim-research-dispatch", None)
+            .await
+        else {
+            return request.receipt("rejected", None, Some("helper_failure"));
+        };
+        match (success, response["status"].as_str()) {
+            (true, Some("claimed")) => {}
+            (true, Some("pending_reconcile")) => {
+                return request.receipt("pending_reconcile", None, None);
+            }
+            (true, Some("already_bound")) => {
+                if let Some(id) = response["delegate_task_id"]
+                    .as_str()
+                    .filter(|id| ResearchDispatch::valid_id(id))
+                {
+                    return request.receipt("already_bound", Some(id), None);
+                }
+                return request.receipt("rejected", None, Some("helper_failure"));
+            }
+            (false, Some("rejected")) => {
+                let code = response["error_code"]
+                    .as_str()
+                    .filter(|code| {
+                        matches!(
+                            *code,
+                            "run_inactive"
+                                | "slot_not_found"
+                                | "slot_closed"
+                                | "reservation_expired"
+                                | "source_conflict"
+                                | "prompt_tampered"
+                                | "slot_metadata_conflict"
+                        )
+                    })
+                    .unwrap_or("helper_failure");
+                return request.receipt("rejected", None, Some(code));
+            }
+            _ => return request.receipt("rejected", None, Some("helper_failure")),
+        }
+        let outcome = match ResearchDispatch::launch_args(&response) {
+            Some((agent, prompt, expected)) => {
+                match self.start_background(agent, prompt, None).await {
+                    BackgroundLaunch::Launched {
+                        task_id,
+                        prompt_sha256,
+                    } if prompt_sha256 == expected => Ok(task_id),
+                    BackgroundLaunch::RefusedBeforeSpawn(_) => Err("launch_refused"),
+                    _ => return request.receipt("pending_reconcile", None, None),
+                }
+            }
+            None => Err("integrity_failure"),
+        };
+        let id = match outcome {
+            Ok(id) => id,
+            Err(code) => {
+                let recorded = request
+                    .helper(shell.as_ref(), timeout, "record-research-no-launch", None)
+                    .await;
+                let recorded = matches!(recorded, Some((true, ref body)) if body["status"] == "no_launch_recorded");
+                return request.receipt(
+                    "rejected",
+                    None,
+                    Some(if recorded { code } else { "helper_failure" }),
+                );
+            }
+        };
+        let results = self.results_dir();
+        let dispatch = request.clone();
+        let launched = id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        zeroclaw_spawn::spawn!(async move {
+            let result = dispatch
+                .helper(
+                    shell.as_ref(),
+                    timeout,
+                    "bind-research-dispatch",
+                    Some(&launched),
+                )
+                .await;
+            let status = match result {
+                Some((true, ref body))
+                    if body["delegate_task_id"] == launched && body["status"] == "bound" =>
+                {
+                    "bound"
+                }
+                Some((true, ref body))
+                    if body["delegate_task_id"] == launched
+                        && body["status"] == "already_bound" =>
+                {
+                    "already_bound"
+                }
+                Some((false, ref body))
+                    if body["status"] == "rejected"
+                        && body["error_code"] == "run_inactive"
+                        && Self::cancel_background_task(&results, &launched)
+                            .await
+                            .is_ok_and(|r| r.success) =>
+                {
+                    "cancelled"
+                }
+                _ => "pending_reconcile",
+            };
+            let _ = tx.send(status);
+        });
+        request.receipt(rx.await.unwrap_or("pending_reconcile"), Some(&id), None)
+    }
+
+    async fn start_background(
+        &self,
+        agent_name: &str,
+        prompt: &str,
+        legacy_args: Option<&serde_json::Value>,
+    ) -> BackgroundLaunch {
         // Validate agent exists and check depth/security before spawning
         let agent_config = match self.agents.get(agent_name) {
             Some(cfg) => cfg.clone(),
             None => {
                 let available: Vec<&str> =
                     self.agents.keys().map(|s: &String| s.as_str()).collect();
-                return Ok(ToolResult {
+                return BackgroundLaunch::RefusedBeforeSpawn(Ok(ToolResult {
                     success: false,
                     output: ToolOutput::default(),
                     error: Some(format!(
@@ -1694,13 +2008,13 @@ impl DelegateTool {
                             available.join(", ")
                         }
                     )),
-                });
+                }));
             }
         };
 
         let max_depth = self.resolve_max_depth(&agent_config.runtime_profile);
         if self.depth >= max_depth {
-            return Ok(ToolResult {
+            return BackgroundLaunch::RefusedBeforeSpawn(Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
                 error: Some(format!(
@@ -1708,32 +2022,33 @@ impl DelegateTool {
                     depth = self.depth,
                     max = max_depth
                 )),
-            });
+            }));
         }
 
-        if let Err(error) = self
-            .security
-            .enforce_tool_operation(ToolOperation::Act, "delegate")
+        if legacy_args.is_some()
+            && let Err(error) = self
+                .security
+                .enforce_tool_operation(ToolOperation::Act, "delegate")
         {
-            return Ok(ToolResult {
+            return BackgroundLaunch::RefusedBeforeSpawn(Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
                 error: Some(error),
-            });
+            }));
         }
 
         let target_policy = match self.policy_for_target(agent_name) {
             Ok(p) => p,
             Err(e) => {
-                return Ok(ToolResult {
+                return BackgroundLaunch::RefusedBeforeSpawn(Ok(ToolResult {
                     success: false,
                     output: ToolOutput::default(),
                     error: Some(format!("{e:#}")),
-                });
+                }));
             }
         };
         if let Some(refusal) = self.independent_always_ask_refusal(agent_name) {
-            return Ok(refusal);
+            return BackgroundLaunch::RefusedBeforeSpawn(Ok(refusal));
         }
 
         // Runaway backstop: refuse a new background delegation once too many are already in
@@ -1746,7 +2061,7 @@ impl DelegateTool {
                 .count(),
             Self::MAX_CONCURRENT_BACKGROUND_DELEGATIONS,
         ) {
-            return Ok(ToolResult {
+            return BackgroundLaunch::RefusedBeforeSpawn(Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
                 error: Some(format!(
@@ -1754,15 +2069,17 @@ impl DelegateTool {
                      finish (check_result) or cancel one (cancel_task) before starting more.",
                     Self::MAX_CONCURRENT_BACKGROUND_DELEGATIONS
                 )),
-            });
+            }));
         }
 
         let task_id = uuid::Uuid::new_v4().to_string();
         let results_dir = self.results_dir();
-        tokio::fs::create_dir_all(&results_dir).await?;
+        if let Err(error) = tokio::fs::create_dir_all(&results_dir).await {
+            return BackgroundLaunch::RefusedBeforeSpawn(Err(error.into()));
+        }
 
-        let context = args
-            .get("context")
+        let context = legacy_args
+            .and_then(|args| args.get("context"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .unwrap_or("");
@@ -1773,6 +2090,7 @@ impl DelegateTool {
         };
 
         let prompt_sha256 = format!("{:x}", Sha256::digest(full_prompt.as_bytes()));
+        let launch_sha256 = prompt_sha256.clone();
         let started_at = chrono::Utc::now().to_rfc3339();
         let agent_name_owned = agent_name.to_string();
 
@@ -1790,15 +2108,20 @@ impl DelegateTool {
         };
         let result_path = results_dir.join(format!("{task_id}.json"));
         let child_token = self.cancellation_token.child_token();
-        let owner = Self::register_background_task_owner(&task_id, child_token.clone())?;
+        let owner = match Self::register_background_task_owner(&task_id, child_token.clone()) {
+            Ok(owner) => owner,
+            Err(error) => return BackgroundLaunch::FailedUncertain(error),
+        };
         let initial_guard = owner.owner().settlement.lock().await;
-        Self::write_result_atomic(&result_path, &initial_result).await?;
+        if let Err(error) = Self::write_result_atomic(&result_path, &initial_result).await {
+            return BackgroundLaunch::FailedUncertain(error);
+        }
 
         // EPIC-A supervision: register the task in the durable control-plane BEFORE the
         // spawn, so a crash between here and the spawn is recoverable by the reaper. A
         // no-op when not running under a booted daemon (the plane is absent).
         if let Some(cp) = crate::control_plane::control_plane() {
-            let _ = cp
+            let created = cp
                 .store
                 .create(crate::control_plane::TaskRecord {
                     id: task_id.clone(),
@@ -1818,6 +2141,18 @@ impl DelegateTool {
                     finished_at: None,
                 })
                 .await;
+            if let Err(error) = created
+                && legacy_args.is_none()
+            {
+                let failed = BackgroundDelegateResult {
+                    status: BackgroundTaskStatus::Failed,
+                    finished_at: Some(chrono::Utc::now().to_rfc3339()),
+                    error: Some("Background registration failed".into()),
+                    ..initial_result
+                };
+                let _ = Self::write_result_atomic(&result_path, &failed).await;
+                return BackgroundLaunch::FailedUncertain(error);
+            }
         }
 
         drop(initial_guard);
@@ -1992,16 +2327,10 @@ impl DelegateTool {
             ))
         );
 
-        Ok(ToolResult {
-            success: true,
-            output: format!(
-                "Background task started for agent '{agent_name}'.\n\
-                 task_id: {task_id}\n\
-                 Use action='check_result' with task_id='{task_id}' to retrieve the result."
-            )
-            .into(),
-            error: None,
-        })
+        BackgroundLaunch::Launched {
+            task_id,
+            prompt_sha256: launch_sha256,
+        }
     }
 
     // ── Parallel Execution ──────────────────────────────────────────
@@ -2697,9 +3026,16 @@ impl DelegateTool {
             });
         }
 
+        Self::cancel_background_task(&self.results_dir(), task_id).await
+    }
+
+    async fn cancel_background_task(
+        results_dir: &Path,
+        task_id: &str,
+    ) -> anyhow::Result<ToolResult> {
         let owner = Self::background_task_owner(task_id);
         let _guard = owner.owner().settlement.lock().await;
-        let result_path = self.results_dir().join(format!("{task_id}.json"));
+        let result_path = results_dir.join(format!("{task_id}.json"));
         if !result_path.exists() {
             return Ok(ToolResult {
                 success: false,
@@ -3454,6 +3790,7 @@ impl Observer for NoopObserver {
 
 #[cfg(test)]
 mod tests {
+    include!("delegate/research_seam.rs");
     use super::*;
     use crate::platform::{NativeRuntime, RuntimeAdapter};
     use crate::security::{AutonomyLevel, SecurityPolicy};
@@ -4687,6 +5024,410 @@ mod tests {
             caller_entry.is_none(),
             "delegated memory tools must not write to the caller agent scope"
         );
+    }
+
+    const DISPATCH_SENTINEL: &str = "private-content-must-not-escape";
+    const DISPATCH_RUN: &str = "01234567-89ab-cdef-0123-456789abcdef";
+    const DISPATCH_SLOT: &str = "bbbbbbbb-89ab-cdef-0123-456789abcdef";
+
+    fn dispatch_args() -> serde_json::Value {
+        json!({"action":"launch_research", "run_id":DISPATCH_RUN, "prepared_task_id":DISPATCH_SLOT, "attempt":1})
+    }
+
+    fn claimed_response() -> serde_json::Value {
+        json!({"run_id":DISPATCH_RUN, "prepared_task_id":DISPATCH_SLOT, "attempt":1, "status":"claimed", "agent":"researcher", "requested_model":"fixture", "kind":"research_topology","phase":"research_topology",
+            "delegate_call":{"agent":"researcher", "prompt":DISPATCH_SENTINEL,"background":true},
+            "expected_prompt_sha256":format!("{:x}", Sha256::digest(DISPATCH_SENTINEL.as_bytes()))})
+    }
+
+    struct DispatchShell {
+        claim: serde_json::Value,
+        bind_barrier: Option<Arc<tokio::sync::Notify>>,
+        bind_exit_code: i32,
+        commands: std::sync::Mutex<Vec<String>>,
+    }
+
+    zeroclaw_api::tool_attribution!(DispatchShell, zeroclaw_api::attribution::ToolKind::Shell);
+
+    #[async_trait]
+    impl Tool for DispatchShell {
+        fn name(&self) -> &str {
+            "shell"
+        }
+        fn description(&self) -> &str {
+            "Fixture shell"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            json!({})
+        }
+        async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+            assert_eq!(args["approved"], false);
+            assert_eq!(args["timeout_secs"], 15);
+            let command = args["command"].as_str().unwrap();
+            self.commands.lock().unwrap().push(command.to_owned());
+            let mut response = self.claim.clone();
+            if command.contains(" bind-research-dispatch ") {
+                if let Some(barrier) = self.bind_barrier.as_ref() {
+                    barrier.notified().await;
+                }
+                response["status"] = json!("rejected");
+                response["error_code"] = json!("run_inactive");
+                crate::tools::shell::NATIVE_EXIT_CODE
+                    .with(|code| code.set(Some(self.bind_exit_code)));
+                return Ok(ToolResult {
+                    success: false,
+                    output: response.to_string().into(),
+                    error: Some(DISPATCH_SENTINEL.into()),
+                });
+            }
+            crate::tools::shell::NATIVE_EXIT_CODE.with(|code| code.set(Some(0)));
+            if command.contains("record-research-no-launch") {
+                response["status"] = json!("no_launch_recorded");
+            }
+            Ok(ToolResult {
+                success: true,
+                output: response.to_string().into(),
+                error: Some(DISPATCH_SENTINEL.to_owned()),
+            })
+        }
+    }
+
+    fn dispatch_security(path: &Path) -> SecurityPolicy {
+        SecurityPolicy {
+            workspace_dir: path.to_owned(),
+            shell_timeout_secs: 15,
+            auto_approve: vec!["shell".into()],
+            ..(*security_allowing()).clone()
+        }
+    }
+
+    fn dispatch_tool(
+        policy: SecurityPolicy,
+        path: &Path,
+        claim: serde_json::Value,
+    ) -> (DelegateTool, Arc<DispatchShell>) {
+        let shell = Arc::new(DispatchShell {
+            claim,
+            bind_barrier: None,
+            bind_exit_code: 1,
+            commands: Default::default(),
+        });
+        let tool = DelegateTool::new(sample_agents(), None, Arc::new(policy))
+            .with_workspace_dir(path.to_owned())
+            .with_parent_tools(Arc::new(RwLock::new(vec![shell.clone()])));
+        (tool, shell)
+    }
+
+    #[tokio::test]
+    async fn research_dispatch_coordinator_cancellation_preserves_bind_and_native_cancel() {
+        use crate::agent::tool_execution::{ToolDispatchContext, execute_one_tool};
+        use crate::control_plane::{ControlPlaneHandle, TaskStatus};
+        const CHILD: &str = "ZC_TEST_RESEARCH_DISPATCH_CONTROL_PLANE";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "tools::delegate::tests::research_dispatch_coordinator_cancellation_preserves_bind_and_native_cancel";
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let db = tempfile::tempdir().unwrap();
+        let cp = ControlPlaneHandle::start(db.path()).await.unwrap();
+        let store = cp.store.clone();
+        assert!(crate::control_plane::init_control_plane(cp));
+        let (server, requests) = start_slow_chat_server(Duration::from_secs(10)).await;
+        let mut fixture = delegate_memory_fixture(Some(server.uri.clone())).await;
+        let barrier = Arc::new(tokio::sync::Notify::new());
+        let mut claimed = claimed_response();
+        claimed["agent"] = json!("target");
+        claimed["delegate_call"]["agent"] = json!("target");
+        let shell = Arc::new(DispatchShell {
+            claim: claimed,
+            bind_barrier: Some(barrier.clone()),
+            bind_exit_code: 1,
+            commands: Default::default(),
+        });
+        fixture.tool.security = Arc::new(SecurityPolicy {
+            allowed_tools: Some(vec!["shell".into(), "delegate".into()]),
+            auto_approve: vec!["shell".into()],
+            workspace_dir: fixture.workspace_dir.clone(),
+            shell_timeout_secs: 15,
+            ..(*fixture.tool.security).clone()
+        });
+        fixture.tool.parent_tools.write().push(shell.clone());
+        let tools: Vec<Box<dyn Tool>> = vec![
+            Box::new(fixture.tool),
+            Box::new(crate::tools::ArcToolRef(shell.clone())),
+        ];
+        let meta = crate::agent::turn::TurnMeta {
+            parent_agent_alias: None,
+            agent_alias: None,
+            turn_id: "jira-cancellation-test",
+            channel_name: "test",
+        };
+        let cancel = CancellationToken::new();
+        let outer = execute_one_tool(
+            "delegate",
+            dispatch_args(),
+            None,
+            ToolDispatchContext {
+                tools_registry: &tools,
+                activated_tools: None,
+                excluded_tools: &[],
+                model_switch_callback: None,
+            },
+            &meta,
+            &NoopObserver,
+            Some(&cancel),
+            None,
+            None,
+        );
+        let interrupt = async {
+            let task_id = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let command = shell
+                        .commands
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|cmd| cmd.contains(" bind-research-dispatch "))
+                        .cloned();
+                    if let Some(cmd) = command
+                        && requests.load(std::sync::atomic::Ordering::SeqCst) > 0
+                    {
+                        break cmd.split_whitespace().last().unwrap().to_owned();
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("worker and concurrent bind must be running");
+            cancel.cancel();
+            task_id
+        };
+        let (outer_result, task_id) = tokio::join!(outer, interrupt);
+        assert!(outer_result.is_err());
+        barrier.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while DelegateTool::background_task_cancels()
+                .lock()
+                .contains_key(&task_id)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("native cancel must settle the spawned worker");
+        let terminal = wait_for_terminal_background_result(&fixture.workspace_dir, &task_id).await;
+        assert_eq!(terminal.status, BackgroundTaskStatus::Cancelled);
+        assert_eq!(terminal.task_id, task_id);
+        assert_eq!(shell.commands.lock().unwrap().len(), 2);
+        assert_eq!(
+            store.get(&task_id).await.unwrap().unwrap().status,
+            TaskStatus::Cancelled
+        );
+
+        // A durable registration error occurs after writing the initial flat result.
+        rusqlite::Connection::open(db.path().join("control_plane.db")).unwrap()
+            .execute_batch("CREATE TRIGGER reject_dispatch BEFORE INSERT ON tasks BEGIN SELECT RAISE(ABORT, 'fixture'); END;").unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let (tool, shell) = dispatch_tool(
+            dispatch_security(workspace.path()),
+            workspace.path(),
+            claimed_response(),
+        );
+        let result = crate::agent::tool_execution::RESEARCH_SHELL_ALLOWED
+            .scope(true, tool.execute(dispatch_args()))
+            .await
+            .unwrap();
+        assert_eq!(result.output.data().unwrap()["status"], "pending_reconcile");
+        assert_eq!(shell.commands.lock().unwrap().len(), 1);
+        let files: Vec<_> = std::fs::read_dir(workspace.path().join("delegate_results"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let flat: BackgroundDelegateResult =
+            serde_json::from_slice(&std::fs::read(&files[0]).unwrap()).unwrap();
+        assert_eq!(flat.status, BackgroundTaskStatus::Failed);
+        assert!(store.get(&flat.task_id).await.unwrap().is_none());
+        server._task.abort();
+        let _ = server._task.await;
+    }
+
+    #[tokio::test]
+    async fn research_dispatch_does_not_cancel_on_wrong_exit_with_matching_rejection() {
+        let workspace = tempfile::tempdir().unwrap();
+        let shell = Arc::new(DispatchShell {
+            claim: claimed_response(),
+            bind_exit_code: 2,
+            bind_barrier: None,
+            commands: Default::default(),
+        });
+        let mut agents = sample_agents();
+        agents.get_mut("researcher").unwrap().model_provider = "fixture-no-provider.fixture".into();
+        let tool = DelegateTool::new(agents, None, Arc::new(dispatch_security(workspace.path())))
+            .with_workspace_dir(workspace.path().into())
+            .with_parent_tools(Arc::new(RwLock::new(vec![shell.clone()])));
+        let result = crate::agent::tool_execution::RESEARCH_SHELL_ALLOWED
+            .scope(true, tool.execute(dispatch_args()))
+            .await
+            .unwrap();
+        let receipt = result.output.data().unwrap();
+        assert_eq!(receipt["status"], "pending_reconcile");
+        assert!(!result.output.contains(DISPATCH_SENTINEL));
+        let terminal = wait_for_terminal_background_result(
+            workspace.path(),
+            receipt["delegate_task_id"].as_str().unwrap(),
+        )
+        .await;
+        assert_ne!(terminal.status, BackgroundTaskStatus::Cancelled);
+        assert_eq!(shell.commands.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn research_dispatch_invalid_request_never_claims_or_echoes_input() {
+        let temp = tempfile::tempdir().unwrap();
+        let (tool, shell) = dispatch_tool(
+            dispatch_security(temp.path()),
+            temp.path(),
+            claimed_response(),
+        );
+        for (field, value) in [
+            ("run_id", json!(DISPATCH_RUN.to_uppercase())),
+            ("prepared_task_id", json!(DISPATCH_SLOT.replace('-', ""))),
+            ("attempt", json!(0)),
+            ("attempt", json!(4)),
+            ("attempt", json!(1.0)),
+            ("attempt", json!("1")),
+            ("prompt", json!(DISPATCH_SENTINEL)),
+            ("context", json!(DISPATCH_SENTINEL)),
+            ("background", json!(true)),
+        ] {
+            let mut args = dispatch_args();
+            args[field] = value;
+            let result = crate::agent::tool_execution::RESEARCH_SHELL_ALLOWED
+                .scope(true, tool.execute(args))
+                .await
+                .unwrap();
+            assert_eq!(result.output.data().unwrap()["error_code"], "invalid_args");
+            assert!(!result.output.contains(DISPATCH_SENTINEL));
+        }
+        assert!(shell.commands.lock().unwrap().is_empty());
+        assert!(!temp.path().join("delegate_results").exists());
+    }
+
+    #[tokio::test]
+    async fn research_dispatch_refuses_policy_before_claim() {
+        let temp = tempfile::tempdir().unwrap();
+        let policy = || dispatch_security(temp.path());
+        let mut denied_shell = policy();
+        denied_shell.excluded_tools = Some(vec!["shell".into()]);
+        let mut denied_delegate = policy();
+        denied_delegate.excluded_tools = Some(vec!["delegate".into()]);
+        let mut approval = policy();
+        approval.always_ask = vec!["shell".into()];
+        let mut supervised = policy();
+        supervised.autonomy = crate::security::AutonomyLevel::Supervised;
+        supervised.auto_approve.clear();
+        let mut workspace = policy();
+        workspace.workspace_dir = temp.path().join("another");
+        for (p, turn) in [
+            (denied_shell, true),
+            (denied_delegate, true),
+            (approval, true),
+            (supervised, true),
+            (workspace, true),
+            (policy(), false),
+        ] {
+            let (tool, shell) = dispatch_tool(p, temp.path(), claimed_response());
+            let result = crate::agent::tool_execution::RESEARCH_SHELL_ALLOWED
+                .scope(turn, tool.execute(dispatch_args()))
+                .await
+                .unwrap();
+            assert!(!result.success);
+            assert!(shell.commands.lock().unwrap().is_empty());
+        }
+        assert!(!temp.path().join("delegate_results").exists());
+    }
+
+    #[tokio::test]
+    async fn research_dispatch_records_no_launch_only_after_exact_claim() {
+        let temp = tempfile::tempdir().unwrap();
+        for (field, value, expected_count) in [
+            ("expected_prompt_sha256", json!("0".repeat(64)), 2),
+            (
+                "delegate_call",
+                json!({"agent":"researcher","background":true,"prompt":DISPATCH_SENTINEL,"context":"extra"}),
+                2,
+            ),
+            (
+                "delegate_call",
+                json!({"agent":"researcher","background":true,"prompt":format!(" {DISPATCH_SENTINEL}")}),
+                2,
+            ),
+            ("agent", json!("other"), 2),
+            ("agent", json!(DISPATCH_SENTINEL), 2),
+            ("run_id", json!(DISPATCH_SLOT), 1),
+            ("status", json!(DISPATCH_SENTINEL), 1),
+        ] {
+            let mut claim = claimed_response();
+            claim[field] = value;
+            if claim["agent"] == DISPATCH_SENTINEL {
+                claim["delegate_call"]["agent"] = json!(DISPATCH_SENTINEL);
+            }
+            let (tool, shell) = dispatch_tool(dispatch_security(temp.path()), temp.path(), claim);
+            let result = crate::agent::tool_execution::RESEARCH_SHELL_ALLOWED
+                .scope(true, tool.execute(dispatch_args()))
+                .await
+                .unwrap();
+            assert!(!result.success);
+            assert!(!result.output.contains(DISPATCH_SENTINEL));
+            assert!(result.error.is_none());
+            let calls = shell.commands.lock().unwrap();
+            let coords =
+                format!("--run-id {DISPATCH_RUN} --attempt 1 --prepared-task-id {DISPATCH_SLOT}");
+            assert_eq!(
+                calls[0],
+                format!(
+                    "python3 skills/jira/scripts/jira_analysis_run.py claim-research-dispatch {coords}"
+                )
+            );
+            assert_eq!(calls.len(), expected_count);
+            if expected_count == 2 {
+                assert_eq!(
+                    calls[1],
+                    format!(
+                        "python3 skills/jira/scripts/jira_analysis_run.py record-research-no-launch {coords}"
+                    )
+                );
+            }
+            assert!(!temp.path().join("delegate_results").exists());
+        }
+    }
+
+    #[test]
+    fn research_dispatch_action_schema() {
+        let tool = DelegateTool::new(sample_agents(), None, test_security());
+        let schema = tool.parameters_schema();
+        let properties = &schema["properties"];
+        assert!(
+            properties["action"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("launch_research"))
+        );
+        assert_eq!(properties["run_id"]["type"], "string");
+        assert_eq!(properties["prepared_task_id"]["type"], "string");
+        assert_eq!(properties["attempt"]["minimum"], 1);
+        assert_eq!(properties["attempt"]["maximum"], 3);
     }
 
     #[test]

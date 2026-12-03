@@ -1324,6 +1324,12 @@ pub async fn run_tool_call_loop(mut p: ToolLoop<'_>) -> Result<String> {
         // tool executions concurrently for lower wall-clock latency.
         let allow_parallel_execution =
             parallel_tools && should_execute_tools_in_parallel(&tool_calls, approval);
+        let dispatch = ToolDispatchContext {
+            tools_registry,
+            activated_tools,
+            excluded_tools,
+            model_switch_callback: model_switch_callback.as_ref(),
+        };
         let PreparedToolCalls {
             mut ordered_results,
             executable_indices,
@@ -1331,8 +1337,7 @@ pub async fn run_tool_call_loop(mut p: ToolLoop<'_>) -> Result<String> {
             stream_calls,
         } = prepare_tool_calls(
             &ctx,
-            tools_registry,
-            activated_tools,
+            dispatch,
             &tool_calls,
             &mut seen_tool_signatures,
             &mut prompt_approval_tool_signatures,
@@ -1346,12 +1351,6 @@ pub async fn run_tool_call_loop(mut p: ToolLoop<'_>) -> Result<String> {
             crate::sop::executor::scope_live_action_queue(live_sop_queue.clone(), async {
                 if allow_parallel_execution && executable_calls.len() > 1 {
                     let meta = ctx.meta();
-                    let dispatch = ToolDispatchContext {
-                        tools_registry,
-                        activated_tools,
-                        excluded_tools,
-                        model_switch_callback: model_switch_callback.as_ref(),
-                    };
                     execute_tools_parallel(
                         &executable_calls,
                         dispatch,
@@ -1364,12 +1363,6 @@ pub async fn run_tool_call_loop(mut p: ToolLoop<'_>) -> Result<String> {
                     .await
                 } else {
                     let meta = ctx.meta();
-                    let dispatch = ToolDispatchContext {
-                        tools_registry,
-                        activated_tools,
-                        excluded_tools,
-                        model_switch_callback: model_switch_callback.as_ref(),
-                    };
                     execute_tools_sequential(
                         &executable_calls,
                         dispatch,

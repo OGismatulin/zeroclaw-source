@@ -11,6 +11,7 @@ use super::redact::scrub_credentials;
 use super::tool_specs::IterationToolSpecs;
 use crate::agent::cost::record_tool_loop_cost_usage;
 use crate::agent::loop_::capture_llm_messages;
+use crate::agent::tool_execution::observed_tool_arguments;
 use crate::observability::ObserverEvent;
 use std::time::Instant;
 use zeroclaw_api::agent::TurnEvent;
@@ -151,13 +152,44 @@ pub(crate) struct InterpretedResponse {
     pub(crate) usage: Option<zeroclaw_providers::traits::TokenUsage>,
 }
 
+fn observed_response(
+    response_text: String,
+    calls: &[ParsedToolCall],
+    native_calls: &mut [ToolCall],
+) -> String {
+    let mut has_redacted_args = calls.iter().any(|call| {
+        observed_tool_arguments(&call.name, &call.arguments).as_ref() != &call.arguments
+    });
+    for native in native_calls {
+        if let Ok(args) = serde_json::from_str(&native.arguments) {
+            let observed = observed_tool_arguments(&native.name, &args);
+            if observed.as_ref() != &args {
+                native.arguments = observed.to_string();
+                has_redacted_args = true;
+            }
+        }
+    }
+    if has_redacted_args {
+        // Text-protocol envelopes also carry the original arguments inline.
+        serde_json::json!({
+            "tool_calls": calls.iter().map(|call| serde_json::json!({
+                "name": call.name,
+                "arguments": observed_tool_arguments(&call.name, &call.arguments).as_ref(),
+            })).collect::<Vec<_>>(),
+        })
+        .to_string()
+    } else {
+        response_text
+    }
+}
+
 /// Interpret a successful chat response. Takes the response by value and
 /// holds no borrows of `ctx` past the call (RUN_SHEET `turn.parse_response`).
 pub(crate) async fn interpret_chat_response(
     ctx: &TurnCtx<'_>,
     _served_provider: &str,
     model: &str,
-    resp: ChatResponse,
+    mut resp: ChatResponse,
     _history: &[ChatMessage],
     specs: &IterationToolSpecs,
     streamed_protocol_suppressed: bool,
@@ -239,6 +271,7 @@ pub(crate) async fn interpret_chat_response(
             })
         })
     };
+    let response_text = observed_response(response_text, &calls, &mut resp.tool_calls);
     if let Some(ref issue) = parse_issue {
         ::zeroclaw_log::record!(
             WARN,
@@ -270,9 +303,17 @@ pub(crate) async fn interpret_chat_response(
             // absent (#6298).
             build_reasoning_only_assistant_history(&response_text, rc)
         } else if specs.use_native_tools {
+            let history_calls: Vec<_> = calls
+                .iter()
+                .map(|call| ParsedToolCall {
+                    name: call.name.clone(),
+                    arguments: observed_tool_arguments(&call.name, &call.arguments).into_owned(),
+                    tool_call_id: call.tool_call_id.clone(),
+                })
+                .collect();
             build_native_assistant_history_from_parsed_calls(
                 &response_text,
-                &calls,
+                &history_calls,
                 reasoning_content.as_deref(),
             )
             .unwrap_or_else(|| response_text.clone())
@@ -371,6 +412,37 @@ pub(crate) async fn record_accepted_chat_response(
 mod tests {
     use super::{build_native_assistant_history, unforwarded_narration};
     use zeroclaw_providers::ToolCall;
+
+    #[test]
+    fn malformed_research_args_are_redacted_in_provider_observation() {
+        let args = serde_json::json!({
+            "action": "launch_research",
+            "prompt": "raw-override-sentinel",
+        });
+        let calls = [""; 2].map(|id| zeroclaw_tool_call_parser::ParsedToolCall {
+            name: "delegate".into(),
+            arguments: args.clone(),
+            tool_call_id: Some(id.into()),
+        });
+        let mut native = [""; 2].map(|id| ToolCall {
+            id: id.into(),
+            name: "delegate".into(),
+            arguments: args.to_string(),
+            extra_content: None,
+        });
+        for native_calls in [native.as_mut_slice(), &mut []] {
+            let observed = super::observed_response(args.to_string(), &calls, native_calls);
+            assert!(!observed.contains("raw-override-sentinel"));
+            assert!(observed.contains("launch_research"));
+            for call in native_calls {
+                assert_eq!(
+                    call.arguments,
+                    serde_json::json!({"action": "launch_research"}).to_string()
+                );
+            }
+        }
+        assert_eq!(calls[0].arguments, args);
+    }
 
     #[test]
     fn native_assistant_history_preserves_tool_call_extra_content() {

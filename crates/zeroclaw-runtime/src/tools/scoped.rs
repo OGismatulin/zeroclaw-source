@@ -43,6 +43,19 @@ impl std::ops::Deref for ScopedToolRegistry {
 }
 
 impl ScopedToolRegistry {
+    /// The research dispatcher requires the native shell left by the built-in
+    /// filter, including `caller_allowed`. Deferred tools and skill aliases
+    /// cannot satisfy this dependency.
+    pub(crate) fn has_native_shell(tools: &[Box<dyn Tool>]) -> bool {
+        crate::agent::tool_execution::find_tool(tools, "shell").is_some_and(|tool| {
+            tool.tool_provenance() == zeroclaw_api::attribution::ToolProvenance::Native
+                && tool.role()
+                    == zeroclaw_api::attribution::Role::Tool(
+                        zeroclaw_api::attribution::ToolKind::Shell,
+                    )
+        })
+    }
+
     /// Consume the assembled registry into the owned `Vec` for non-turn
     /// consumers such as the gateway's listing-only registry. Turn carriers
     /// accept only the sealed type.
@@ -1121,6 +1134,18 @@ mod tests {
         tools: Vec<Box<dyn Tool>>,
         caller_allowed: Option<&[String]>,
     ) -> Vec<String> {
+        assemble_test_registry(security, tools, caller_allowed)
+            .await
+            .iter()
+            .map(|t| t.name().to_string())
+            .collect()
+    }
+
+    async fn assemble_test_registry(
+        security: Arc<SecurityPolicy>,
+        tools: Vec<Box<dyn Tool>>,
+        caller_allowed: Option<&[String]>,
+    ) -> ScopedToolRegistry {
         let config = Config::default();
         let out = ScopedToolRegistry::assemble(ScopedAssembly {
             config: &config,
@@ -1139,7 +1164,7 @@ mod tests {
             mcp_registry: None,
         })
         .await;
-        out.registry.iter().map(|t| t.name().to_string()).collect()
+        out.registry
     }
 
     #[tokio::test]
@@ -1659,6 +1684,28 @@ mod tests {
             vec!["shell".to_string()],
             "caller_allowed narrows: {names:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn research_shell_uses_the_caller_scoped_native_builtin() {
+        let security = Arc::new(SecurityPolicy::default());
+        let shell = || {
+            Box::new(tools::ShellTool::new(
+                Arc::clone(&security),
+                Arc::new(crate::platform::NativeRuntime::new()),
+            )) as Box<dyn Tool>
+        };
+        let allowed = assemble_test_registry(security.clone(), vec![shell()], None).await;
+        assert!(ScopedToolRegistry::has_native_shell(&allowed));
+        let denied = assemble_test_registry(
+            security.clone(),
+            vec![shell(), Box::new(MockTool("delegate"))],
+            Some(&["delegate".into()]),
+        )
+        .await;
+        assert_eq!(denied.len(), 1);
+        assert_eq!(denied[0].name(), "delegate");
+        assert!(!ScopedToolRegistry::has_native_shell(&denied));
     }
 
     fn assembled_with_sections(deferred: &str, pinned: &str) -> ScopedAssembled {

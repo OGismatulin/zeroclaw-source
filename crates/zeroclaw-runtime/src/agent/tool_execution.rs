@@ -7,7 +7,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::approval::ApprovalManager;
 use crate::observability::{Observer, ObserverEvent};
-use crate::tools::{ActivatedToolSet, Tool};
+use crate::tools::scoped::ScopedToolRegistry;
+use crate::tools::{ActivatedToolSet, DelegateTool, Tool};
 use tokio::sync::mpsc::Sender;
 use zeroclaw_api::agent::{ToolArtifact, TurnEvent};
 use zeroclaw_api::attribution::Attributable;
@@ -68,6 +69,61 @@ pub(crate) struct ToolDispatchContext<'a> {
     pub activated_tools: Option<&'a std::sync::Arc<std::sync::Mutex<ActivatedToolSet>>>,
     pub excluded_tools: &'a [String],
     pub model_switch_callback: Option<&'a ModelSwitchCallback>,
+}
+
+impl ToolDispatchContext<'_> {
+    pub(crate) fn allows_research_dispatch(&self) -> bool {
+        !is_excluded_tool("shell", self.excluded_tools)
+            && !is_excluded_tool("delegate", self.excluded_tools)
+            && ScopedToolRegistry::has_native_shell(self.tools_registry)
+            && find_tool(self.tools_registry, "delegate").is_some_and(|tool| {
+                tool.tool_provenance() == zeroclaw_api::attribution::ToolProvenance::Native
+            })
+    }
+}
+
+tokio::task_local! {
+    pub(crate) static RESEARCH_SHELL_ALLOWED: bool;
+}
+
+pub(crate) fn research_shell_allowed() -> bool {
+    RESEARCH_SHELL_ALLOWED
+        .try_with(|allowed| *allowed)
+        .unwrap_or(false)
+}
+
+pub(crate) fn is_research_dispatch(name: &str, args: &serde_json::Value) -> bool {
+    name == "delegate"
+        && args.get("action").and_then(serde_json::Value::as_str) == Some("launch_research")
+}
+
+pub(crate) fn observed_tool_arguments<'a>(
+    name: &str,
+    args: &'a serde_json::Value,
+) -> std::borrow::Cow<'a, serde_json::Value> {
+    if is_research_dispatch(name, args) {
+        std::borrow::Cow::Owned(
+            DelegateTool::research_observed_arguments(args)
+                .unwrap_or_else(|| serde_json::json!({"action": "launch_research"})),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(args)
+    }
+}
+
+pub(crate) fn research_policy_outcome(
+    args: &serde_json::Value,
+    duration: Duration,
+) -> ToolExecutionOutcome {
+    let rejection = DelegateTool::research_policy_rejection(args);
+    ToolExecutionOutcome {
+        output: rejection.output.as_str().to_string(),
+        output_data: rejection.output.into_data(),
+        success: false,
+        error_reason: rejection.error,
+        duration,
+        receipt: None,
+    }
 }
 
 fn is_excluded_tool(name: &str, excluded_tools: &[String]) -> bool {
@@ -158,7 +214,8 @@ pub(crate) async fn execute_one_tool(
     receipt_generator: Option<&super::tool_receipts::ReceiptGenerator>,
     event_tx: Option<&Sender<TurnEvent>>,
 ) -> Result<ToolExecutionOutcome> {
-    let full_args = call_arguments.to_string();
+    let observed_args = observed_tool_arguments(call_name, &call_arguments);
+    let full_args = observed_args.to_string();
     let tool_call_id_owned = tool_call_id.map(str::to_string);
     observer.record_event(&ObserverEvent::ToolCallStart {
         tool: call_name.to_string(),
@@ -170,6 +227,32 @@ pub(crate) async fn execute_one_tool(
         turn_id: Some(meta.turn_id.to_string()),
     });
     let start = Instant::now();
+
+    let research_dispatch = is_research_dispatch(call_name, &call_arguments);
+    if research_dispatch && !dispatch.allows_research_dispatch() {
+        let outcome = research_policy_outcome(&call_arguments, start.elapsed());
+        if let Some(tx) = event_tx {
+            let call = ParsedToolCall {
+                name: call_name.to_string(),
+                arguments: observed_args.into_owned(),
+                tool_call_id: tool_call_id_owned.clone(),
+            };
+            super::turn::events::emit_tool_call_pair(tx, &call, &outcome).await;
+        }
+        observer.record_event(&ObserverEvent::ToolCall {
+            tool: call_name.to_string(),
+            tool_call_id: tool_call_id_owned,
+            duration: outcome.duration,
+            success: false,
+            arguments: Some(full_args),
+            result: Some(outcome.output.clone()),
+            channel: Some(meta.channel_name.to_string()),
+            agent_alias: meta.agent_alias.map(str::to_string),
+            parent_agent_alias: meta.parent_agent_alias.map(str::to_string),
+            turn_id: Some(meta.turn_id.to_string()),
+        });
+        return Ok(outcome);
+    }
 
     if is_excluded_tool(call_name, dispatch.excluded_tools) {
         return Ok(unavailable_tool_outcome(
@@ -267,7 +350,7 @@ pub(crate) async fn execute_one_tool(
             .with_attrs(::serde_json::json!({
                 "tool": call_name,
                 "tool_call_id": tool_call_id,
-                "input": call_arguments,
+                "input": observed_args.as_ref(),
             })),
         format!("tool call: {call_name}")
     );
@@ -286,13 +369,13 @@ pub(crate) async fn execute_one_tool(
             .send(TurnEvent::ToolCall {
                 id: event_call_id.clone(),
                 name: call_name.to_string(),
-                args: call_arguments.clone(),
+                args: observed_args.as_ref().clone(),
             })
             .await;
     }
 
-    let tool_future = tool
-        .execute(call_arguments.clone())
+    let tool_future = RESEARCH_SHELL_ALLOWED
+        .scope(research_dispatch, tool.execute(call_arguments.clone()))
         .instrument(tool_span.clone());
     let execute = async {
         if let Some(token) = cancellation_token {
@@ -332,7 +415,7 @@ pub(crate) async fn execute_one_tool(
                         .with_attrs(::serde_json::json!({
                             "tool": call_name,
                             "tool_call_id": tool_call_id,
-                            "input": call_arguments,
+                            "input": observed_args.as_ref(),
                             "output": r.output,
                         })),
                         format!("tool result: {call_name}")
@@ -347,7 +430,7 @@ pub(crate) async fn execute_one_tool(
                             .with_attrs(::serde_json::json!({
                                 "tool": call_name,
                                 "tool_call_id": tool_call_id,
-                                "input": call_arguments,
+                                "input": observed_args.as_ref(),
                                 "error": r.error.clone().unwrap_or_default(),
                                 "output": r.output,
                             })),
@@ -452,7 +535,7 @@ pub(crate) async fn execute_one_tool(
                         .with_attrs(::serde_json::json!({
                             "tool": call_name,
                             "tool_call_id": tool_call_id,
-                            "input": call_arguments,
+                            "input": observed_args.as_ref(),
                             "error": format!("{e:?}"),
                         })),
                     format!("tool error: {call_name}")
@@ -664,6 +747,13 @@ mod tests {
         fn alias(&self) -> &str {
             "test-counting-tool"
         }
+        fn tool_provenance(&self) -> zeroclaw_api::attribution::ToolProvenance {
+            if self.name == "delegate" {
+                zeroclaw_api::attribution::ToolProvenance::Native
+            } else {
+                zeroclaw_api::attribution::ToolProvenance::Extension
+            }
+        }
     }
 
     #[test]
@@ -702,8 +792,11 @@ mod tests {
 
         async fn execute(
             &self,
-            _args: serde_json::Value,
+            args: serde_json::Value,
         ) -> anyhow::Result<crate::tools::ToolResult> {
+            if super::is_research_dispatch(&self.name, &args) {
+                assert!(super::research_shell_allowed());
+            }
             self.invocations.fetch_add(1, Ordering::SeqCst);
             Ok(crate::tools::ToolResult {
                 success: true,
@@ -711,6 +804,82 @@ mod tests {
                 error: None,
             })
         }
+    }
+
+    #[tokio::test]
+    async fn research_dispatch_requires_effective_shell_without_changing_legacy_delegate() {
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let shell = crate::tools::ShellTool::new(
+            Arc::new(zeroclaw_config::policy::SecurityPolicy::default()),
+            Arc::new(crate::platform::NativeRuntime::new()),
+        );
+        let tools: Vec<Box<dyn Tool>> = vec![
+            Box::new(CountingTool::new("delegate", invocations.clone())),
+            Box::new(shell),
+        ];
+        let args = serde_json::json!({
+            "action": "launch_research",
+            "run_id": "76345a12-de55-4a5c-8d1e-33896ac41c18",
+            "attempt": 1,
+            "prepared_task_id": "eaeed65f-2dac-4af9-a5e2-86a3993ef37f",
+        });
+        let meta = test_turn_meta();
+        for (registry, excluded_tools) in [
+            (&tools[..1], Vec::new()),
+            (tools.as_slice(), vec![" ShElL ".to_string()]),
+        ] {
+            let result = execute_one_tool(
+                "delegate",
+                args.clone(),
+                None,
+                ToolDispatchContext {
+                    tools_registry: registry,
+                    activated_tools: None,
+                    excluded_tools: &excluded_tools,
+                    model_switch_callback: None,
+                },
+                &meta,
+                &NoopObserver,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(!result.success);
+            let receipt = result.output_data.unwrap();
+            assert_eq!(receipt["status"], "rejected");
+            assert_eq!(receipt["prepared_task_id"], args["prepared_task_id"]);
+            assert!(receipt["error_code"].is_string());
+        }
+        assert_eq!(invocations.load(Ordering::SeqCst), 0);
+
+        for (registry, arguments) in [
+            (tools.as_slice(), args),
+            (&tools[..1], serde_json::json!({"action": "status"})),
+        ] {
+            let result = execute_one_tool(
+                "delegate",
+                arguments,
+                None,
+                ToolDispatchContext {
+                    tools_registry: registry,
+                    activated_tools: None,
+                    excluded_tools: &[],
+                    model_switch_callback: None,
+                },
+                &meta,
+                &NoopObserver,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(result.success);
+            assert!(!super::research_shell_allowed());
+        }
+        assert_eq!(invocations.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -1611,12 +1780,14 @@ mod tests {
     /// distinct from what `ToolExecutionOutcome.output` sends to the model.
     struct RecordingObserver {
         last_result: Mutex<Option<String>>,
+        arguments: Mutex<Vec<String>>,
     }
 
     impl RecordingObserver {
         fn new() -> Self {
             Self {
                 last_result: Mutex::new(None),
+                arguments: Mutex::new(Vec::new()),
             }
         }
 
@@ -1630,6 +1801,19 @@ mod tests {
             if let ObserverEvent::ToolCall { result, .. } = event {
                 *self.last_result.lock().unwrap() = result.clone();
             }
+            match event {
+                ObserverEvent::ToolCallStart {
+                    arguments: Some(args),
+                    ..
+                }
+                | ObserverEvent::ToolCall {
+                    arguments: Some(args),
+                    ..
+                } => {
+                    self.arguments.lock().unwrap().push(args.clone());
+                }
+                _ => {}
+            }
         }
 
         fn record_metric(&self, _metric: &ObserverMetric) {}
@@ -1640,6 +1824,62 @@ mod tests {
 
         fn as_any(&self) -> &dyn std::any::Any {
             self
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_research_args_are_redacted_in_dispatch_events() {
+        let security = Arc::new(zeroclaw_config::policy::SecurityPolicy::default());
+        let tools: Vec<Box<dyn Tool>> = vec![
+            Box::new(crate::tools::DelegateTool::new(
+                Default::default(),
+                None,
+                security.clone(),
+            )),
+            Box::new(crate::tools::ShellTool::new(
+                security,
+                Arc::new(crate::platform::NativeRuntime::new()),
+            )),
+        ];
+        let args = serde_json::json!({
+            "action": "launch_research",
+            "run_id": "76345a12-de55-4a5c-8d1e-33896ac41c18",
+            "attempt": 1,
+            "prepared_task_id": "eaeed65f-2dac-4af9-a5e2-86a3993ef37f",
+            "prompt": "raw-override-sentinel",
+        });
+        let observed = serde_json::json!({"action": "launch_research"});
+        for excluded in [Vec::new(), vec!["shell".to_string()]] {
+            let observer = RecordingObserver::new();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let outcome = execute_one_tool(
+                "delegate",
+                args.clone(),
+                Some("research-invalid"),
+                ToolDispatchContext {
+                    tools_registry: &tools,
+                    activated_tools: None,
+                    excluded_tools: &excluded,
+                    model_switch_callback: None,
+                },
+                &test_turn_meta(),
+                &observer,
+                None,
+                None,
+                Some(&tx),
+            )
+            .await
+            .unwrap();
+            assert!(!outcome.success);
+            assert_eq!(outcome.output_data.unwrap()["error_code"], "invalid_args");
+            assert_eq!(
+                *observer.arguments.lock().unwrap(),
+                [observed.to_string(), observed.to_string()]
+            );
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                zeroclaw_api::agent::TurnEvent::ToolCall { args, .. } if args == observed
+            ));
         }
     }
 

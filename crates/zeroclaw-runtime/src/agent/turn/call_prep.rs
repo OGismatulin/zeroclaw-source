@@ -7,7 +7,11 @@ use super::context::TurnCtx;
 use super::delivery_defaults::maybe_inject_channel_delivery_defaults;
 use super::events::{ProgressEvent, StreamDelta, emit_tool_call_pair, send_progress};
 use super::redact::scrub_credentials;
-use crate::agent::tool_execution::ToolExecutionOutcome;
+use crate::agent::tool_execution::{
+    ToolDispatchContext, ToolExecutionOutcome, is_research_dispatch, observed_tool_arguments,
+    research_policy_outcome,
+};
+use crate::tools::DelegateTool;
 use crate::util::truncate_with_ellipsis;
 use anyhow::Result;
 use std::collections::HashSet;
@@ -84,12 +88,29 @@ async fn record_duplicate_tool_call(
     }
 }
 
+async fn reject_research_dispatch(
+    ctx: &TurnCtx<'_>,
+    name: &str,
+    args: &serde_json::Value,
+    tool_call_id: &Option<String>,
+) -> ToolExecutionOutcome {
+    let outcome = research_policy_outcome(args, Duration::ZERO);
+    if let Some(tx) = ctx.event_tx {
+        let call = ParsedToolCall {
+            name: name.to_string(),
+            arguments: observed_tool_arguments(name, args).into_owned(),
+            tool_call_id: tool_call_id.clone(),
+        };
+        emit_tool_call_pair(tx, &call, &outcome).await;
+    }
+    outcome
+}
+
 /// Run per-call preparation over this round's parsed tool calls (upstream
 /// loop body, per-call prep loop).
 pub(crate) async fn prepare_tool_calls(
     ctx: &TurnCtx<'_>,
-    tools_registry: &[Box<dyn crate::tools::Tool>],
-    activated_tools: Option<&Arc<std::sync::Mutex<crate::tools::ActivatedToolSet>>>,
+    dispatch: ToolDispatchContext<'_>,
     tool_calls: &[ParsedToolCall],
     seen_tool_signatures: &mut HashSet<(String, String)>,
     prompt_approval_tool_signatures: &mut HashSet<(String, String)>,
@@ -104,6 +125,16 @@ pub(crate) async fn prepare_tool_calls(
     let mut prompt_approval_tool_signatures_this_round: HashSet<(String, String)> = HashSet::new();
 
     for (idx, call) in tool_calls.iter().enumerate() {
+        if is_research_dispatch(&call.name, &call.arguments)
+            && DelegateTool::research_observed_arguments(&call.arguments).is_none()
+        {
+            let outcome =
+                reject_research_dispatch(ctx, &call.name, &call.arguments, &call.tool_call_id)
+                    .await;
+            ordered_results[idx] = Some((call.name.clone(), call.tool_call_id.clone(), outcome));
+            continue;
+        }
+
         // ── Hook: before_tool_call (modifying) ──────────
         let mut tool_name = call.name.clone();
         let mut tool_args = call.arguments.clone();
@@ -174,6 +205,17 @@ pub(crate) async fn prepare_tool_calls(
         );
 
         crate::agent::set_runtime_approved_arg(&tool_name, &mut tool_args, false);
+
+        if is_research_dispatch(&tool_name, &tool_args)
+            && (DelegateTool::research_observed_arguments(&tool_args).is_none()
+                || !dispatch.allows_research_dispatch()
+                || ctx.approval.is_some_and(|mgr| mgr.needs_approval("shell")))
+        {
+            let outcome =
+                reject_research_dispatch(ctx, &tool_name, &tool_args, &call.tool_call_id).await;
+            ordered_results[idx] = Some((tool_name, call.tool_call_id.clone(), outcome));
+            continue;
+        }
 
         let requires_prompt = ctx
             .approval
@@ -266,8 +308,8 @@ pub(crate) async fn prepare_tool_calls(
         let stream_call = ctx.on_delta.map(|_| StreamToolCall {
             arguments: Arc::new(tool_args.clone()),
             tool_provenance: crate::agent::tool_execution::resolved_tool_provenance(
-                tools_registry,
-                activated_tools,
+                dispatch.tools_registry,
+                dispatch.activated_tools,
                 &tool_name,
             ),
         });
@@ -317,7 +359,7 @@ pub(crate) async fn prepare_tool_calls(
 #[cfg(test)]
 mod tests {
     use super::{PreparedToolCalls, prepare_tool_calls};
-    use crate::agent::tool_execution::ToolExecutionOutcome;
+    use crate::agent::tool_execution::{ToolDispatchContext, ToolExecutionOutcome};
     use crate::agent::turn::context::TurnCtx;
     use crate::agent::turn::post_exec::record_executed_outcomes;
     use crate::agent::turn::{DraftEvent, StreamDelta};
@@ -404,6 +446,66 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn research_dispatch_rejects_shell_approval_before_delegate_preparation() {
+        let risk = zeroclaw_config::schema::RiskProfileConfig {
+            level: zeroclaw_config::autonomy::AutonomyLevel::Supervised,
+            auto_approve: vec!["delegate".into(), "shell".into()],
+            always_ask: vec!["shell".into()],
+            ..Default::default()
+        };
+        let approval = crate::approval::ApprovalManager::from_risk_profile(&risk);
+        let pacing = PacingConfig::default();
+        let (tx, _rx) = mpsc::channel(4);
+        let mut ctx = test_ctx(&NoopObserver, &pacing, &tx);
+        ctx.approval = Some(&approval);
+        let tools: Vec<Box<dyn Tool>> = vec![
+            Box::new(AttributedTool {
+                name: "delegate".into(),
+                provenance: ToolProvenance::Native,
+            }),
+            Box::new(crate::tools::ShellTool::new(
+                Arc::new(zeroclaw_config::policy::SecurityPolicy::default()),
+                Arc::new(crate::platform::NativeRuntime::new()),
+            )),
+        ];
+        let dispatch = ToolDispatchContext {
+            tools_registry: &tools,
+            activated_tools: None,
+            excluded_tools: &[],
+            model_switch_callback: None,
+        };
+        assert!(dispatch.allows_research_dispatch());
+        let arguments = serde_json::json!({
+            "action": "launch_research",
+            "run_id": "76345a12-de55-4a5c-8d1e-33896ac41c18",
+            "attempt": 1,
+            "prepared_task_id": "eaeed65f-2dac-4af9-a5e2-86a3993ef37f",
+        });
+        let prepared = prepare_tool_calls(
+            &ctx,
+            dispatch,
+            &[ParsedToolCall {
+                name: "delegate".into(),
+                arguments: arguments.clone(),
+                tool_call_id: None,
+            }],
+            &mut HashSet::new(),
+            &mut HashSet::new(),
+            0,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(prepared.executable_calls.is_empty());
+        let (_, _, outcome) = prepared.ordered_results[0].as_ref().unwrap();
+        assert!(!outcome.success);
+        let receipt = outcome.output_data.as_ref().unwrap();
+        assert_eq!(receipt["status"], "rejected");
+        assert_eq!(receipt["run_id"], arguments["run_id"]);
+        assert!(receipt["error_code"].is_string());
+    }
+
     async fn emitted_tool_provenance(
         tools_registry: Vec<Box<dyn Tool>>,
         tool_name: &str,
@@ -421,8 +523,12 @@ mod tests {
         let mut prompt_seen = HashSet::new();
         let mut prepared: PreparedToolCalls = prepare_tool_calls(
             &ctx,
-            &tools_registry,
-            None,
+            ToolDispatchContext {
+                tools_registry: &tools_registry,
+                activated_tools: None,
+                excluded_tools: &[],
+                model_switch_callback: None,
+            },
             &tool_calls,
             &mut seen,
             &mut prompt_seen,

@@ -10,6 +10,11 @@ use std::time::Duration;
 use zeroclaw_api::platform::is_android;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, with_ephemeral_workspace_warning};
 
+tokio::task_local! {
+    // Internal consumers can distinguish a typed CLI rejection (1) from a failed invocation.
+    pub(super) static NATIVE_EXIT_CODE: std::cell::Cell<Option<i32>>;
+}
+
 /// Maximum output size in bytes (1MB).
 const MAX_OUTPUT_BYTES: usize = 1_048_576;
 const POST_EXIT_DRAIN: Duration = Duration::from_millis(250);
@@ -412,7 +417,11 @@ impl Tool for ShellTool {
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
                     .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                    .with_attrs(if NATIVE_EXIT_CODE.try_with(|_| ()).is_ok() {
+                        ::serde_json::json!({})
+                    } else {
+                        ::serde_json::json!({"error": format!("{}", e)})
+                    }),
                 "shell tool: sandbox wrap_command failed"
             );
             anyhow::Error::msg(format!("Sandbox error: {e}"))
@@ -489,6 +498,7 @@ impl Tool for ShellTool {
         let mut result =
             match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await {
                 Ok(Ok(status)) => {
+                    let _ = NATIVE_EXIT_CODE.try_with(|code| code.set(status.code()));
                     #[cfg(unix)]
                     group_guard.disarm();
                     let (stdout_capture, stderr_capture) =
