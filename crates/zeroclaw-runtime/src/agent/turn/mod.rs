@@ -385,7 +385,25 @@ impl<'a> TurnState<'a> {
     }
 }
 
-pub async fn run_tool_call_loop(mut p: ToolLoop<'_>) -> Result<String> {
+pub async fn run_tool_call_loop(p: ToolLoop<'_>) -> Result<String> {
+    run_tool_call_loop_with_final_trace(p, None).await
+}
+
+pub(crate) fn record_turn_final_response(attrs: serde_json::Value) {
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Complete)
+            .with_category(::zeroclaw_log::EventCategory::Agent)
+            .with_outcome(::zeroclaw_log::EventOutcome::Success)
+            .with_attrs(attrs),
+        "turn_final_response"
+    );
+}
+
+pub(crate) async fn run_tool_call_loop_with_final_trace(
+    mut p: ToolLoop<'_>,
+    deferred_final: Option<&mut serde_json::Value>,
+) -> Result<String> {
     let model_switch_state = p
         .exec
         .model_switch_callback
@@ -1234,19 +1252,17 @@ pub async fn run_tool_call_loop(mut p: ToolLoop<'_>) -> Result<String> {
                 ));
                 continue;
             }
-            ::zeroclaw_log::record!(
-                INFO,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Complete)
-                    .with_category(::zeroclaw_log::EventCategory::Agent)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Success)
-                    .with_attrs(::serde_json::json!({
-                        "model": model,
-                        "iteration": iteration + 1,
-                        "text": scrub_credentials(&display_text),
-                        "trace_id": turn_id,
-                    })),
-                "turn_final_response"
-            );
+            let attrs = ::serde_json::json!({
+                "model": model,
+                "iteration": iteration + 1,
+                "text": scrub_credentials(&display_text),
+                "trace_id": turn_id,
+            });
+            if let Some(slot) = deferred_final {
+                *slot = attrs;
+            } else {
+                record_turn_final_response(attrs);
+            }
             // No tool calls — this is the final response.
             accumulated_display_text.push_str(&display_text);
 

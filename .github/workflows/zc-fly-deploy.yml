@@ -57,6 +57,7 @@ jobs:
   deploy:
     name: Deploy app
     runs-on: ubuntu-latest
+    environment: fly-production
     concurrency: zc-deploy-group
     if: >-
       github.event_name != 'workflow_run' ||

@@ -1,7 +1,7 @@
 use crate::agent::dispatcher::{ToolDispatcher, XmlToolDispatcher};
 use crate::agent::loop_::{
     LoopKnobs, ResolvedAgentExecution, ResolvedIo, ResolvedModelAccess, ResolvedRuntimeKnobs,
-    TOOL_LOOP_SESSION_KEY, ToolLoop, apply_text_tool_prompt_policy, run_tool_call_loop,
+    TOOL_LOOP_SESSION_KEY, ToolLoop, apply_text_tool_prompt_policy,
 };
 use crate::agent::prompt::{PromptContext, SystemPromptBuilder};
 use crate::approval::ApprovalManager;
@@ -3555,6 +3555,36 @@ impl DelegateTool {
         let receipt_generator = receipt_scope.as_ref().map(|s| &s.generator);
         let collected_receipts = receipt_scope.as_ref().map(|s| s.collector.as_ref());
         let turn_id = uuid::Uuid::new_v4().to_string();
+        let delegate_attr_span =
+            ::zeroclaw_log::attribution_span!(&crate::agent::AgentAttribution(agent_name));
+        let delegate_scope_span = {
+            let _attr_guard = delegate_attr_span.enter();
+            ::zeroclaw_log::info_span!(
+                target: "zeroclaw_log_internal_scope",
+                "zeroclaw_scope",
+                risk_profile = %agent_config.risk_profile,
+                runtime_profile = %agent_config.runtime_profile,
+            )
+        };
+        // Declared before the loop future so cancellation drops the live child first.
+        let mut unfinished = scopeguard::guard(
+            Some((::zeroclaw_log::Action::Cancel, "turn_cancelled")),
+            |terminal| {
+                delegate_scope_span.in_scope(|| {
+                    if let Some((action, message)) = terminal {
+                        ::zeroclaw_log::record!(
+                            INFO,
+                            ::zeroclaw_log::Event::new(module_path!(), action)
+                                .with_category(::zeroclaw_log::EventCategory::Agent)
+                                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                                .with_attrs(json!({"trace_id": turn_id})),
+                            message
+                        );
+                    }
+                })
+            },
+        );
+        let mut final_attrs = json!({"trace_id": turn_id, "model": model});
         // fork(#52): a receiver makes the turn stream, so compat providers hit the
         // idle timeout instead of the whole-response one; the drain ends with the sender.
         let stream_sink = model_provider.delegate_turns_should_stream().then(|| {
@@ -3578,7 +3608,7 @@ impl DelegateTool {
             loop_runtime.max_context_tokens,
             history_pruning_max_tokens,
         );
-        let loop_future = Box::pin(run_tool_call_loop(ToolLoop {
+        let tool_loop = ToolLoop {
             final_response_min_chars: loop_runtime.final_response_min_chars,
             sop_reassembly: None,
             exec: ResolvedAgentExecution::resolve(
@@ -3645,20 +3675,13 @@ impl DelegateTool {
             parent_agent_alias: None,
             turn_id: &turn_id,
             delegate_control: Some(delegate_control),
-        }));
-        let delegate_attr_span =
-            ::zeroclaw_log::attribution_span!(&crate::agent::AgentAttribution(agent_name));
-        let delegate_scope_span = {
-            let _attr_guard = delegate_attr_span.enter();
-            ::zeroclaw_log::info_span!(
-                target: "zeroclaw_log_internal_scope",
-                "zeroclaw_scope",
-                risk_profile = %agent_config.risk_profile,
-                runtime_profile = %agent_config.runtime_profile,
-            )
         };
+        let loop_future = Box::pin(crate::agent::turn::run_tool_call_loop_with_final_trace(
+            tool_loop,
+            Some(&mut final_attrs),
+        ));
         let loop_future = loop_future
-            .instrument(delegate_scope_span)
+            .instrument(delegate_scope_span.clone())
             .instrument(delegate_attr_span);
         let execution = async {
             if agentic_timeout_secs == 0 {
@@ -3676,6 +3699,15 @@ impl DelegateTool {
             None => execution.await,
         };
 
+        match &result {
+            Ok(Ok(response)) if !response.trim().is_empty() => {
+                *unfinished = None;
+                delegate_scope_span
+                    .in_scope(|| crate::agent::turn::record_turn_final_response(final_attrs));
+            }
+            Ok(Err(e)) if crate::agent::turn::is_tool_loop_cancelled(e) => {}
+            _ => *unfinished = Some((::zeroclaw_log::Action::Fail, "turn_error")),
+        }
         match result {
             Ok(Err(e))
                 if admission == DelegateAdmission::Prevalidated
@@ -13295,6 +13327,7 @@ command = "rm independent-delegate-marker"
             "non-OAuth target without api_key must fall back to global credential"
         );
     }
+    include!("delegate_terminal_tests.rs");
     include!("delegate_reasoning_tests.rs");
     include!("delegate_compaction_tests.rs");
 }

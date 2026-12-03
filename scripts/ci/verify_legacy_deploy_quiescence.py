@@ -592,7 +592,11 @@ def main(argv=None):
                 or not matches(r"[A-Za-z0-9-]+/[A-Za-z0-9_][A-Za-z0-9_.-]*", repo)
             ):
                 raise Hold("CONTROLLER_ERROR")
-        elif event != "workflow_dispatch" or args.upstream_sha:
+        elif (
+            event != "workflow_dispatch"
+            or env.get("GITHUB_REF") != MASTER_REF
+            or args.upstream_sha
+        ):
             raise Hold("CONTROLLER_ERROR")
         if args.mode == "deploy":
             if not matches(IMAGE_TAG, args.image_tag):

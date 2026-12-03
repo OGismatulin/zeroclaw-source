@@ -120,6 +120,7 @@ def require_contract(workflow):
         "deploy serialization changed",
     )
     require("  actions: read\n" in workflow, "artifact read permission missing")
+    require_environment_and_fly_order(workflow, "deploy")
     declarations = workflow.partition("    inputs:\n")[2].partition(
         "  workflow_run:\n"
     )[0]
@@ -344,7 +345,20 @@ def require_contract(workflow):
     )
 
 
+def require_environment_and_fly_order(workflow, job):
+    job_header = workflow.partition(f"\n  {job}:\n")[2].partition("    steps:\n")[0]
+    if "    environment: fly-production\n" not in job_header:
+        raise AssertionError("Fly job must run in the protected production environment")
+    named_steps = steps(workflow)
+    pinned = named_steps.index(step("Verify pinned integration code", workflow))
+    for index, block in enumerate(named_steps):
+        if "secrets.FLY_API_TOKEN" in block or "flyctl deploy" in block:
+            if index <= pinned:
+                raise AssertionError("Fly access before the pinned preflight is verified")
+
+
 def require_observation_contract(workflow):
+    require_environment_and_fly_order(workflow, "preflight")
     if "on:\n  workflow_dispatch:\n\n" not in workflow or "workflow_run:" in workflow:
         raise AssertionError("read-only probe must have exactly one manual trigger")
     if "    concurrency: zc-preflight-probe\n" not in workflow or "zc-deploy-group" in workflow:
@@ -435,6 +449,7 @@ class ZcFlyDeployContractTest(unittest.TestCase):
     def test_quiescence_workflow_mutations_are_rejected(self):
         for changed in (
             WORKFLOW.replace('--mode deploy', '--mode observe'),
+            WORKFLOW.replace('    environment: fly-production\n', ''),
             WORKFLOW.replace('      - name: Warm up per-user daemons\n', '      - name: Warm up per-user daemons\n        if: always()\n'),
         ):
             self.assertNotEqual(changed, WORKFLOW)
@@ -442,6 +457,13 @@ class ZcFlyDeployContractTest(unittest.TestCase):
                 require_contract(changed)
         for changed in (
             OBSERVATION.replace('zc-preflight-probe', 'zc-deploy-group'),
+            OBSERVATION.replace('    environment: fly-production\n', ''),
+            OBSERVATION.replace(
+                '      - name: Verify observation request\n',
+                '      - name: Verify observation request\n'
+                '        env:\n'
+                '          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}\n',
+            ),
             OBSERVATION.replace('--mode observe', '--mode deploy'),
         ):
             self.assertNotEqual(changed, OBSERVATION)
