@@ -4,14 +4,21 @@ mod delegate_terminal {
     struct Trace {
         session: String,
         events: tokio::sync::broadcast::Receiver<serde_json::Value>,
+        previous_hook: Option<zeroclaw_log::LogBroadcastSender>,
+        scoped: Vec<serde_json::Value>,
     }
 
     impl Trace {
         fn new() -> Self {
             zeroclaw_log::try_install_capture_subscriber();
+            let previous_hook = zeroclaw_log::current_broadcast_hook();
+            let (sender, events) = tokio::sync::broadcast::channel(65_536);
+            zeroclaw_log::set_broadcast_hook(sender);
             Self {
                 session: uuid::Uuid::new_v4().to_string(),
-                events: zeroclaw_log::subscribe_or_install(),
+                events,
+                previous_hook,
+                scoped: Vec::new(),
             }
         }
 
@@ -32,17 +39,67 @@ mod delegate_terminal {
                 .into()
         }
 
+        fn collect(&mut self, row: serde_json::Value) {
+            if row["zeroclaw"]["session_key"] == self.session {
+                self.scoped.push(row);
+            }
+        }
+
+        async fn observe<F: std::future::Future>(&mut self, future: F) -> F::Output {
+            tokio::pin!(future);
+            loop {
+                tokio::select! {
+                    result = &mut future => return result,
+                    row = self.events.recv() => self.collect(row.expect("trace capture failed")),
+                }
+            }
+        }
+
         fn drain(&mut self) -> Vec<serde_json::Value> {
-            let mut events = Vec::new();
             loop {
                 match self.events.try_recv() {
-                    Ok(row) if row["zeroclaw"]["session_key"] == self.session => events.push(row),
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => return events,
+                    Ok(row) => self.collect(row),
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                        return std::mem::take(&mut self.scoped);
+                    }
                     Err(e) => panic!("trace capture failed: {e}"),
                 }
             }
         }
+    }
+
+    impl Drop for Trace {
+        fn drop(&mut self) {
+            restore_hook(self.previous_hook.take());
+        }
+    }
+
+    fn restore_hook(prior: Option<zeroclaw_log::LogBroadcastSender>) {
+        match prior {
+            Some(sender) => zeroclaw_log::set_broadcast_hook(sender),
+            None => zeroclaw_log::clear_broadcast_hook(),
+        }
+    }
+
+    #[test]
+    fn background_cancel_capture_preserves_scoped_rows_under_log_pressure() {
+        let _guard = zeroclaw_log::__private_test_hook_lock();
+        let _restore = scopeguard::guard(zeroclaw_log::current_broadcast_hook(), restore_hook);
+        let (small, _receiver) = tokio::sync::broadcast::channel(2);
+        zeroclaw_log::set_broadcast_hook(small.clone());
+        let mut trace = Trace::new();
+        let sender = zeroclaw_log::current_broadcast_hook().unwrap();
+        let scoped = json!({"zeroclaw":{"session_key":trace.session}, "message":"turn_cancelled"});
+        sender.send(scoped.clone()).unwrap();
+        for _ in 0..4096 {
+            sender.send(serde_json::Value::Null).unwrap();
+        }
+        let mut second = scoped.clone();
+        second["sequence"] = json!(2);
+        sender.send(second.clone()).unwrap();
+        assert_eq!(trace.drain(), [scoped, second]);
+        drop(trace);
+        assert!(small.same_channel(&zeroclaw_log::current_broadcast_hook().unwrap()));
     }
 
     fn child_id(rows: &[serde_json::Value]) -> &str {
@@ -81,13 +138,14 @@ mod delegate_terminal {
         let (server, requests) = start_slow_chat_server(Duration::from_secs(10)).await;
         let fixture = delegate_memory_fixture(Some(server.uri.clone())).await;
         let id = trace.launch(&fixture.tool).await;
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while requests.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        trace
+            .observe(tokio::time::timeout(Duration::from_secs(3), async {
+                while requests.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }))
+            .await
+            .unwrap();
         let started = trace.drain();
         let turn = child_id(&started);
         assert!(terminals(&started).is_empty());
@@ -116,16 +174,17 @@ mod delegate_terminal {
             terminals(&trace.drain()).is_empty(),
             "cancel request prematurely closed a live future"
         );
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while DelegateTool::background_task_cancels()
-                .lock()
-                .contains_key(&id)
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        trace
+            .observe(tokio::time::timeout(Duration::from_secs(3), async {
+                while DelegateTool::background_task_cancels()
+                    .lock()
+                    .contains_key(&id)
+                {
+                    tokio::task::yield_now().await;
+                }
+            }))
+            .await
+            .unwrap();
         assert_eq!(terminals(&trace.drain()), [("turn_cancelled", Some(turn))]);
         server._task.abort();
     }
@@ -148,7 +207,12 @@ mod delegate_terminal {
             .with_runtime_profiles(config.runtime_profiles.clone())
             .with_root_config(Arc::new(config));
         let id = trace.launch(&tool).await;
-        let result = wait_for_terminal_background_result(&fixture.workspace_dir, &id).await;
+        let result = trace
+            .observe(wait_for_terminal_background_result(
+                &fixture.workspace_dir,
+                &id,
+            ))
+            .await;
         assert_eq!(result.status, state, "{result:?}");
         if timeout.is_some() {
             assert!(result.error.as_deref().unwrap().contains("timed out"));
