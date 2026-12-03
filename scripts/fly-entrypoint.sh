@@ -319,5 +319,10 @@ else
     echo "[fly-entrypoint] WARNING: Lightpanda (pid=$LIGHTPANDA_PID) /json/version not healthy — parsing falls back to Chrome"
 fi
 
+if [ -d /zeroclaw-data/whatsapp ]; then
+    python3 /usr/local/bin/whatsapp_bridge_supervisor.py &
+    echo "[fly-entrypoint] WhatsApp bridge supervisor started (pid=$!)"
+fi
+
 export ZEROCLAW_DATA_ROOT=/zeroclaw-data
 exec python3 /usr/local/bin/gateway_manager.py

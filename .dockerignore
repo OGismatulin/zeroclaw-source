@@ -107,3 +107,9 @@ scripts/
 !scripts/zeroclaw_error_report.py
 !scripts/zeroclaw_incidents.py
 !scripts/agent_browser_wrapper.sh
+
+!bridges/whatsapp-house/**
+!scripts/whatsapp_bridge_supervisor.py
+
+whatsapp-data/
+bridges/whatsapp-house/.build/
