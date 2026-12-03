@@ -8,6 +8,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,6 +28,11 @@ func (d *overflowDL) DownloadToFile(_ context.Context, _ whatsmeow.DownloadableM
 		return errors.New("unbounded preallocation")
 	}
 	switch d.op {
+	case "ioCopy":
+		if _, ok := f.(io.ReaderFrom); ok {
+			return errors.New("unexpected ReaderFrom")
+		}
+		_, _ = io.Copy(f, io.TeeReader(bytes.NewReader(make([]byte, d.size)), io.Discard))
 	case "write":
 		_, _ = f.Write(make([]byte, d.size))
 	case "writeat":
@@ -40,7 +46,7 @@ func (d *overflowDL) DownloadToFile(_ context.Context, _ whatsmeow.DownloadableM
 	return errors.New("download failed")
 }
 func TestMediaActualLimit(t *testing.T) {
-	for _, op := range []string{"write", "writeat", "truncate", "plain"} {
+	for _, op := range []string{"ioCopy", "write", "writeat", "truncate", "plain"} {
 		size := 4096
 		if op == "plain" {
 			size = 110
