@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import email.parser
 import email.policy
+import fcntl
 import functools
 import hashlib
 import html
@@ -29,6 +30,7 @@ import stat
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -1247,31 +1249,161 @@ class OperatorErrorNotifier:
 
 
 class WorkspaceBootstrapper:
+    _PREFLIGHT_INIT_MARKER = ".preflight-init-pending"
+
     def __init__(self, settings: ManagerSettings) -> None:
         self.settings = settings
+        self._workspace_locks: dict[str, threading.Lock] = {}
+        self._workspace_locks_guard = threading.Lock()
+
+    def _workspace_lock(self, user_key: str) -> threading.Lock:
+        with self._workspace_locks_guard:
+            if user_key not in self._workspace_locks:
+                self._workspace_locks[user_key] = threading.Lock()
+            return self._workspace_locks[user_key]
+
+    def _prepare_workspace(
+        self, user_key: str, *, template: Path | None = None
+    ) -> Path:
+        workspace_root = self.settings.workspaces_root / user_key
+        workspace_dir = workspace_root / "workspace"
+        marker = workspace_root / self._PREFLIGHT_INIT_MARKER
+        with self._workspace_lock(user_key):
+            existed = os.path.lexists(workspace_dir)
+            if not existed:
+                try:
+                    workspace_root.mkdir(parents=True)
+                except FileExistsError:
+                    pass
+                else:
+                    try:
+                        marker.touch(exist_ok=False)
+                    except OSError as exc:
+                        self._log_preflight_init_failure(user_key, exc)
+                if template is None:
+                    workspace_dir.mkdir()
+                else:
+                    shutil.copytree(
+                        template,
+                        workspace_dir,
+                        ignore=shutil.ignore_patterns(
+                            *self._RUNTIME_DIRS, "personas", "*.db", "*.db-shm",
+                            "*.db-wal", "MEMORY_SNAPSHOT.md",
+                        ),
+                    )
+            self._finish_preflight_init(user_key, workspace_dir, marker)
+        if existed and template is not None:
+            self._sync_missing_from_template(template, workspace_dir)
+        return workspace_dir
+
+    def ensure_upload_workspace(self, user_key: str) -> Path:
+        return self._prepare_workspace(user_key)
+
+    def retry_preflight_init(self, user_key: str, workspace_root: Path) -> None:
+        marker = workspace_root / self._PREFLIGHT_INIT_MARKER
+        if os.path.lexists(marker):
+            with self._workspace_lock(user_key):
+                self._finish_preflight_init(
+                    user_key, workspace_root / "workspace", marker
+                )
+
+    @staticmethod
+    def _log_preflight_init_failure(user_key: str, exc: OSError) -> None:
+        print(
+            f"[gateway-manager] preflight inventory initialization failed for "
+            f"{user_key}: {type(exc).__name__} (errno={exc.errno})",
+            flush=True,
+        )
+
+    @classmethod
+    def _finish_preflight_init(
+        cls, user_key: str, workspace_dir: Path, marker: Path
+    ) -> None:
+        try:
+            if not stat.S_ISREG(marker.lstat().st_mode):
+                return
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            cls._log_preflight_init_failure(user_key, exc)
+            return
+
+        try:
+            # A daemon may have created and lost sources since the first attempt.
+            for runtime_path in ("control_plane.db", "logs/runtime-trace.jsonl"):
+                try:
+                    (workspace_dir / runtime_path).lstat()
+                except FileNotFoundError:
+                    continue
+                cls._seal_preflight_init(marker).unlink()
+                return
+
+            state = workspace_dir / "state"
+            jira_watch = state / "jira_watch"
+            for path in (
+                workspace_dir, state, jira_watch, state / "jira_tasks",
+                workspace_dir / "delegate_results",
+            ):
+                path.mkdir(exist_ok=True)
+                if not stat.S_ISDIR(path.lstat().st_mode):
+                    raise NotADirectoryError(path)
+            cls._create_preflight_queue(jira_watch / "analysis_queue.json", marker)
+        except OSError as exc:
+            cls._log_preflight_init_failure(user_key, exc)
+
+    @staticmethod
+    def _seal_preflight_init(marker: Path) -> Path:
+        sealed = marker.with_name(".preflight-init-sealed")
+        marker.rename(sealed)
+        # Persist the end of retry eligibility before the queue becomes visible.
+        directory = os.open(marker.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        return sealed
+
+    @classmethod
+    def _create_preflight_queue(cls, path: Path, marker: Path) -> None:
+        lock_path = path.with_name(f"{path.name}.lock")
+        flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent) as pending:
+            json.dump({"_version": 2, "tickets": {}}, pending, indent=2)
+            pending.flush()
+            os.fsync(pending.fileno())
+            try:
+                lock_fd = os.open(lock_path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                lock_fd = os.open(lock_path, flags)
+                new_lock = False
+            else:
+                new_lock = True
+
+            with os.fdopen(lock_fd, "a") as lock_file:
+                if not stat.S_ISREG(os.fstat(lock_file.fileno()).st_mode):
+                    raise OSError("expected a regular analysis queue lock")
+                # An active Jira producer can complete its write before the next retry.
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                queue_exists = os.path.lexists(path)
+                if queue_exists and not stat.S_ISREG(path.lstat().st_mode):
+                    raise OSError("expected a regular analysis queue file")
+                sealed = cls._seal_preflight_init(marker)
+                # An existing lock can outlive a lost queue.
+                if not queue_exists and new_lock:
+                    os.link(pending.name, path)
+                sealed.unlink()
 
     def ensure_workspace(self, user_key: str, port: int) -> Path:
         workspace_root = self.settings.workspaces_root / user_key
         config_dir = workspace_root / ".zeroclaw"
-        workspace_dir = workspace_root / "workspace"
         template_config_dir = self.settings.template_root / ".zeroclaw"
         template_workspace_dir = self.settings.template_root / "workspace"
         shared_auth_dir = self.settings.shared_auth_root
 
-        config_dir.mkdir(parents=True, exist_ok=True)
-        workspace_root.mkdir(parents=True, exist_ok=True)
-
-        if not workspace_dir.exists():
-            shutil.copytree(
-                template_workspace_dir,
-                workspace_dir,
-                ignore=shutil.ignore_patterns(
-                    "memory", "state", "logs", "cron", "uploads", "personas",
-                    "*.db", "*.db-shm", "*.db-wal", "MEMORY_SNAPSHOT.md",
-                ),
-            )
-        else:
-            self._sync_missing_from_template(template_workspace_dir, workspace_dir)
+        workspace_dir = self._prepare_workspace(
+            user_key, template=template_workspace_dir
+        )
+        config_dir.mkdir(exist_ok=True)
 
         for runtime_dir in ("memory", "state", "logs", "cron", "uploads"):
             (workspace_dir / runtime_dir).mkdir(exist_ok=True)
@@ -1324,7 +1456,7 @@ class WorkspaceBootstrapper:
 
         return workspace_root
 
-    _RUNTIME_DIRS = {"memory", "state", "logs", "cron", "uploads"}
+    _RUNTIME_DIRS = {"memory", "state", "logs", "cron", "uploads", "delegate_results"}
     _RUNTIME_EXTS = {".db", ".db-shm", ".db-wal"}
     # Per-user runtime artifacts at workspace root that must never propagate
     # from template → user (one user's Core-memory "soul" is private).
@@ -1362,7 +1494,7 @@ class WorkspaceBootstrapper:
                     item,
                     target,
                     ignore=shutil.ignore_patterns(
-                        "memory", "state", "logs", "cron", "uploads",
+                        *cls._RUNTIME_DIRS,
                         "*.db", "*.db-shm", "*.db-wal", "__pycache__",
                         "MEMORY_SNAPSHOT.md", "personas",
                     ),
@@ -1567,6 +1699,7 @@ class GatewayRegistry:
         existing = self._instances.get(user_key)
         if existing is not None:
             if self._is_alive(existing):
+                self.bootstrapper.retry_preflight_init(user_key, existing.workspace_root)
                 existing.last_used_at = self.clock()
                 return existing
             print(
@@ -2204,6 +2337,11 @@ class GatewayManagerServer:
         self.settings = settings
         self.pairing_state = pairing_state
         self.registry = registry
+        self.bootstrapper = (
+            registry.bootstrapper
+            if isinstance(registry, GatewayRegistry)
+            else WorkspaceBootstrapper(settings)
+        )
         self.forward_webhook = forward_webhook
         self.operator_error_notifier = operator_error_notifier
         self.volume_janitor = volume_janitor
@@ -2790,14 +2928,9 @@ class GatewayManagerServer:
         original_name: str = parsed["filename"]  # type: ignore[assignment]
         mime_type: str = parsed["mime_type"]  # type: ignore[assignment]
 
-        # Create only the uploads directory — do NOT call ensure_workspace() here.
-        # ensure_workspace() writes config.toml with a port number, and passing a
-        # dummy port=0 would corrupt the config if upload arrives before first webhook.
-        uploads_dir = (
-            self.settings.workspaces_root / user_key / "workspace" / "uploads"
-        )
         try:
-            uploads_dir.mkdir(parents=True, exist_ok=True)
+            uploads_dir = self.bootstrapper.ensure_upload_workspace(user_key) / "uploads"
+            uploads_dir.mkdir(exist_ok=True)
 
             safe_name = sanitize_filename(original_name)
             stem = Path(safe_name).stem
