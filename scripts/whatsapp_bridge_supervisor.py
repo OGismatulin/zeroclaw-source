@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import fcntl
 import json
 import os
 import selectors
@@ -10,6 +11,7 @@ import time
 from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
+from queue import Full, Queue
 
 STOP = threading.Event()
 HEARTBEAT = 60
@@ -54,8 +56,34 @@ def append_log(path: Path, chunk: bytes) -> None:
         chunk = chunk[count:]
 
 
-def run_child(data: Path, binary: str, tick: float, publish) -> int:
-    log = data / "logs/bridge.log"
+def log_writer(path: Path, chunks: Queue[bytes]) -> None:
+    while True:
+        chunk = chunks.get()
+        try:
+            append_log(path, chunk)
+        except OSError:
+            pass
+
+
+def enqueue_log(chunks: Queue[bytes], chunk: bytes) -> None:
+    try:
+        chunks.put_nowait(chunk)
+    except Full:
+        pass
+
+
+def pairing_in_progress(lock_path: Path) -> bool:
+    try:
+        with lock_path.open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except BlockingIOError:
+        return True
+    return False
+
+
+def run_child(data: Path, binary: str, tick: float, publish, chunks: Queue[bytes]) -> int:
     try:
         child = subprocess.Popen(
             [binary, "run", "--data", str(data)],
@@ -63,7 +91,7 @@ def run_child(data: Path, binary: str, tick: float, publish) -> int:
             stderr=subprocess.PIPE,
         )
     except OSError:
-        append_log(log, b"[supervisor] failed to start bridge\n")
+        enqueue_log(chunks, b"[supervisor] failed to start bridge\n")
         return 1
     assert child.stderr is not None
     with child.stderr, selectors.DefaultSelector() as selector:
@@ -95,7 +123,7 @@ def run_child(data: Path, binary: str, tick: float, publish) -> int:
                 for key, _ in ready:
                     chunk = os.read(key.fd, 65536)
                     if chunk:
-                        append_log(log, chunk)
+                        enqueue_log(chunks, chunk)
                     else:
                         selector.unregister(key.fileobj)
         finally:
@@ -110,6 +138,10 @@ def loop(data: Path, binary: str, tick: float, base: float) -> None:
     code = None
     stop_file = data / "bridge/stop"
     session_file = data / "bridge/session.db"
+    chunks: Queue[bytes] = Queue(maxsize=128)
+    threading.Thread(
+        target=log_writer, args=(data / "logs/bridge.log", chunks), daemon=True
+    ).start()
 
     def publish(state: str, *, pid: int | None = None, retry_at: str | None = None):
         now = time.time()
@@ -129,13 +161,17 @@ def loop(data: Path, binary: str, tick: float, base: float) -> None:
             publish(reason if reason == "stream_replaced" else "logged_out")
             STOP.wait(min(tick, HEARTBEAT))
             continue
+        if pairing_in_progress(data / "bridge/lock"):
+            publish("pairing")
+            STOP.wait(min(tick, HEARTBEAT))
+            continue
         if not session_file.is_file() or not (data / "config.json").is_file():
             publish("not_paired")
             STOP.wait(min(tick, HEARTBEAT))
             continue
 
         started = time.monotonic()
-        code = run_child(data, binary, tick, publish)
+        code = run_child(data, binary, tick, publish, chunks)
         if code in TERMINAL:
             write_atomic(stop_file, {"reason": TERMINAL[code], "at": iso()})
             publish(TERMINAL[code])
