@@ -412,6 +412,37 @@ def verify_prior_dispatch(values, row, runner):
     )
 
 
+def active_after_cutoff(repo, row, cutoff, runner):
+    """Whether a completed run created before the cutoff did work after it.
+
+    GitHub bumps updated_at on old runs during housekeeping, so updated_at alone
+    does not prove activity; unknown evidence counts as activity."""
+    try:
+        started = timestamp(row.get("run_started_at"))
+    except Failure:
+        return True
+    if type(row.get("run_attempt")) is not int or row["run_attempt"] != 1:
+        return True
+    if started >= cutoff:
+        return True
+    jobs = paginated_rows(
+        repo, f"actions/runs/{row['id']}/jobs?filter=all&per_page=100", "jobs", runner
+    )
+    if not jobs:
+        return True
+    for job in jobs:
+        if not isinstance(job, dict) or job.get("status") != "completed":
+            return True
+        try:
+            started_job = timestamp(job.get("started_at"))
+            finished_job = timestamp(job.get("completed_at"))
+            if max(started_job, finished_job) >= cutoff:
+                return True
+        except Failure:
+            return True
+    return False
+
+
 def verify_runs(values, clock, runner):
     repo = values["GITHUB_REPOSITORY"]
     sha = values["EXPECTED_MASTER_SHA"]
@@ -450,6 +481,17 @@ def verify_runs(values, clock, runner):
                 or updated >= values["cutoff"]
                 or row["status"] != "completed"
             )
+            if (
+                relevant
+                and row["id"] not in expected
+                and row["status"] == "completed"
+                and created < values["cutoff"] <= updated
+                and not (
+                    workflow != WORKFLOWS[2]
+                    and row.get("event") in ("pull_request", "pull_request_target")
+                )
+            ):
+                relevant = active_after_cutoff(repo, row, values["cutoff"], runner)
             if not relevant and row["id"] not in expected:
                 continue
             identity = run_identity(row)

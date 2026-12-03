@@ -973,6 +973,102 @@ class ManualDigestReleaseTest(unittest.TestCase):
         )
         self.verify()
 
+    def test_housekeeping_touched_old_run_is_not_a_release_blocker(self):
+        for workflow in self.runs:
+            with self.subTest(workflow=workflow):
+                run = workflow_run(999, workflow)
+                run.update(
+                    created_at="2026-05-10T14:16:04Z",
+                    run_started_at="2026-05-10T14:16:04Z",
+                    updated_at="2026-10-31T11:30:00Z",
+                )
+                self.runs[workflow].append(run)
+                self.jobs[999] = [
+                    [
+                        {
+                            "status": "completed",
+                            "started_at": "2026-05-10T14:16:06Z",
+                            "completed_at": "2026-05-10T14:16:25Z",
+                        }
+                    ]
+                ]
+                self.verify()
+                self.jobs[999] = [self.jobs[999][0], self.jobs[999][0]]
+                self.verify()
+                self.runs[workflow].pop()
+
+    def test_touched_old_pr_run_is_skipped_without_jobs_lookup(self):
+        run = workflow_run(999, "ci.yml", "pull_request")
+        run.update(
+            created_at="2026-05-10T14:16:04Z",
+            run_started_at="2026-05-10T14:16:04Z",
+            updated_at="2026-10-31T11:30:00Z",
+        )
+        self.runs["ci.yml"].append(run)
+        self.verify()
+
+    def test_old_run_with_activity_after_cutoff_still_blocks(self):
+        job = {
+            "status": "completed",
+            "started_at": "2026-05-10T14:16:06Z",
+            "completed_at": "2026-05-10T14:16:25Z",
+        }
+        cases = {
+            "rerun": ({"run_attempt": 2}, [[job]]),
+            "started after cutoff": ({"run_started_at": "2026-10-31T11:05:00Z"}, [[job]]),
+            "no started_at": ({"run_started_at": None}, [[job]]),
+            "job finished after cutoff": (
+                {},
+                [[dict(job, completed_at="2026-10-31T11:10:00Z")]],
+            ),
+            "job still running": ({}, [[dict(job, status="in_progress")]]),
+            "bad job timestamp": ({}, [[dict(job, started_at="bad")]]),
+            "no jobs": ({}, [[]]),
+            "bool attempt": ({"run_attempt": True}, [[job]]),
+            "run started at cutoff": ({"run_started_at": "2026-10-31T11:00:00Z"}, [[job]]),
+            "job finished at cutoff": (
+                {},
+                [[dict(job, completed_at="2026-10-31T11:00:00Z")]],
+            ),
+            "second job after cutoff": (
+                {},
+                [[job, dict(job, completed_at="2026-10-31T11:10:00Z")]],
+            ),
+            "second page job after cutoff": (
+                {},
+                [[job], [dict(job, completed_at="2026-10-31T11:10:00Z")]],
+            ),
+            "skipped job started at cutoff": (
+                {},
+                [
+                    [
+                        dict(
+                            job,
+                            started_at="2026-10-31T11:00:00Z",
+                            completed_at="2026-10-31T10:59:00Z",
+                        )
+                    ]
+                ],
+            ),
+        }
+        for name, (fields, pages) in cases.items():
+            with self.subTest(case=name):
+                run = workflow_run(999, "zc-fly-deploy.yml", "workflow_dispatch")
+                run.update(
+                    created_at="2026-05-10T14:16:04Z",
+                    run_started_at="2026-05-10T14:16:04Z",
+                    updated_at="2026-10-31T11:30:00Z",
+                )
+                run.update(fields)
+                self.extra_page = run
+                self.jobs[999] = pages
+                with self.assertRaises(VERIFIER.Failure):
+                    self.verify()
+        self.jobs[999] = [[job]]
+        self.jobs_error = True
+        with self.assertRaises(VERIFIER.Failure):
+            self.verify()
+
     def test_expected_ids_never_whitelist_wrong_workflow_event_head_or_outcome(self):
         for path, index, key, value in (
             ("ci.yml", 0, "path", ".github/workflows/unrelated.yml"),
