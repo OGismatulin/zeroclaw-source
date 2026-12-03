@@ -11,7 +11,7 @@ import time
 from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
-from queue import Full, Queue
+from queue import Empty, Full, Queue
 
 STOP = threading.Event()
 HEARTBEAT = 60
@@ -56,9 +56,14 @@ def append_log(path: Path, chunk: bytes) -> None:
         chunk = chunk[count:]
 
 
-def log_writer(path: Path, chunks: Queue[bytes]) -> None:
+def log_writer(path: Path, chunks: Queue[bytes], done: threading.Event) -> None:
     while True:
-        chunk = chunks.get()
+        try:
+            chunk = chunks.get(timeout=0.05)
+        except Empty:
+            if done.is_set():
+                return
+            continue
         try:
             append_log(path, chunk)
         except OSError:
@@ -139,9 +144,11 @@ def loop(data: Path, binary: str, tick: float, base: float) -> None:
     stop_file = data / "bridge/stop"
     session_file = data / "bridge/session.db"
     chunks: Queue[bytes] = Queue(maxsize=128)
-    threading.Thread(
-        target=log_writer, args=(data / "logs/bridge.log", chunks), daemon=True
-    ).start()
+    done = threading.Event()
+    writer = threading.Thread(
+        target=log_writer, args=(data / "logs/bridge.log", chunks, done), daemon=True
+    )
+    writer.start()
 
     def publish(state: str, *, pid: int | None = None, retry_at: str | None = None):
         now = time.time()
@@ -197,6 +204,8 @@ def loop(data: Path, binary: str, tick: float, base: float) -> None:
             STOP.wait(HEARTBEAT)
         delay = min(delay * 2, base * 30)
     publish("stopping")
+    done.set()
+    writer.join(timeout=0.5)
 
 
 def main() -> None:
