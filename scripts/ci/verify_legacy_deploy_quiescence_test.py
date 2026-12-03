@@ -588,6 +588,19 @@ class QuiescenceTest(unittest.TestCase):
                 )
                 self.assertEqual(self.commands.calls, {})
 
+    def test_manual_legacy_requires_exact_master_ref(self):
+        base_env = {**ENV, "GITHUB_EVENT_NAME": "workflow_dispatch"}
+        for ref in (None, "refs/heads/feature", "refs/tags/master"):
+            with self.subTest(ref=ref):
+                self.commands = FakeCommands(self.checker)
+                env = base_env.copy()
+                if ref is None:
+                    del env["GITHUB_REF"]
+                else:
+                    env["GITHUB_REF"] = ref
+                self.check("CONTROLLER_ERROR", env=env, scans=0)
+                self.assertEqual(self.commands.calls, {})
+
     def test_manual_legacy_image_can_be_latest(self):
         receipt = self.check(
             "QUIET",

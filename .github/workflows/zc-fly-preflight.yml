@@ -11,6 +11,7 @@ permissions:
 jobs:
   preflight:
     runs-on: ubuntu-latest
+    environment: fly-production
     concurrency: zc-preflight-probe
     timeout-minutes: 5
     steps:
