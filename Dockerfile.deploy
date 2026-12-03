@@ -149,6 +149,21 @@ RUN --mount=type=cache,id=zeroclaw-cargo-registry,target=/usr/local/cargo/regist
     cp target/release/zeroclaw /app/zeroclaw && \
     strip /app/zeroclaw
 
+# Printing Press CLIs for last30days sources (Techmeme, arXiv, Yahoo Finance, Digg,
+# News RSS). Static Go binaries; the engine finds them on PATH. Pinned commits:
+# db12c8a = printing-press-library PR #2508 (drops the deleted enetx/http3 dep that
+# breaks digg on main, issue #2504); news-rss appeared later, in c511d15.
+FROM golang:1.27-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS ppcli
+ARG PP_REF=db12c8a070ca0ff62e5aec267dcc19f4ddb92790
+ARG PP_NEWS_RSS_REF=c511d152aa07135f3cbf100e9da6e2c7d1dc9ede
+RUN set -eu; P=github.com/mvanhorn/printing-press-library/library; \
+    for m in productivity/techmeme/cmd/techmeme-pp-cli other/arxiv/cmd/arxiv-pp-cli \
+             commerce/yahoo-finance/cmd/yahoo-finance-pp-cli media-and-entertainment/digg/cmd/digg-pp-cli; do \
+      CGO_ENABLED=0 GOBIN=/out go install -trimpath -ldflags='-s -w' "$P/$m@$PP_REF"; \
+    done; \
+    CGO_ENABLED=0 GOBIN=/out go install -trimpath -ldflags='-s -w' \
+      "$P/media-and-entertainment/news-rss/cmd/news-rss-pp-cli@$PP_NEWS_RSS_REF"
+
 FROM debian:trixie-slim@sha256:f6e2cfac5cf956ea044b4bd75e6397b4372ad88fe00908045e9a0d21712ae3ba
 
 USER root
@@ -267,6 +282,8 @@ RUN curl -fsSL "https://gitlab.com/gitlab-org/cli/-/releases/v${GLAB_VERSION}/do
  && install -m 0755 /tmp/bin/glab /usr/local/bin/glab \
  && rm -rf /tmp/glab.tgz /tmp/bin \
  && glab --version
+COPY --from=ppcli /out/ /usr/local/bin/
+RUN for b in techmeme arxiv yahoo-finance digg news-rss; do "$b-pp-cli" --version; done
 # git push to github.com uses gh as credential helper (token stays out of URLs/logs).
 RUN git config --system credential."https://github.com".helper "!gh auth git-credential"
 
