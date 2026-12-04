@@ -201,7 +201,7 @@ func execute(args []string) (result int) {
 	defer cancel()
 	logger := libraryLogger(os.Stderr)
 	store.DeviceProps.Os = proto.String("ZeroClaw · чат дома")
-	dsn := url.URL{Scheme: "file", Path: filepath.Join(o.dir, "bridge", "session.db"), RawQuery: "_pragma=foreign_keys(1)"}
+	dsn := sessionURL(o.dir)
 	_, sessionErr := os.Stat(dsn.Path)
 	hadSession := sessionErr == nil
 	if o.mode == "pair" && !hadSession && o.phone == "" && !o.qr {
@@ -530,4 +530,13 @@ func dispatch(b *bridge, event any, timer *time.Timer, settle time.Duration, pen
 		timer.Reset(settle)
 	}
 	return -1
+}
+
+func sessionURL(dir string) url.URL {
+	return url.URL{Scheme: "file", Path: filepath.Join(dir, "bridge", "session.db"), RawQuery: "_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)"}
+}
+
+func sessionDSN(dir string) string {
+	u := sessionURL(dir)
+	return u.String()
 }
