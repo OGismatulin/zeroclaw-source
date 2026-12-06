@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"go.mau.fi/whatsmeow"
 	w "go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
@@ -10,6 +11,17 @@ import (
 	"strings"
 	"time"
 )
+
+type secretDecrypter func(*events.Message) (*w.Message, error)
+
+func clientDecrypter(ctx context.Context, cli *whatsmeow.Client) secretDecrypter {
+	if cli == nil || cli.Store == nil {
+		return nil
+	}
+	return func(m *events.Message) (*w.Message, error) {
+		return cli.DecryptSecretEncryptedMessage(ctx, m)
+	}
+}
 
 type mediaMetadata interface {
 	GetMimetype() string
@@ -103,6 +115,9 @@ func (e *Event) mapBody(b *w.Message) {
 	}
 }
 func MessageEvent(m *events.Message, source string) (Event, bool) {
+	return messageEvent(m, source, nil)
+}
+func messageEvent(m *events.Message, source string, decrypt secretDecrypter) (Event, bool) {
 	if m == nil || m.Message == nil {
 		return Event{}, false
 	}
@@ -153,6 +168,38 @@ func MessageEvent(m *events.Message, source string) (Event, bool) {
 		}
 		return e, true
 	}
+	if secret := body.GetSecretEncryptedMessage(); secret != nil {
+		targetID := secret.GetTargetMessageKey().GetID()
+		if secret.GetSecretEncType() == w.SecretEncryptedMessage_MESSAGE_EDIT && targetID != "" && decrypt != nil {
+			evt := *m
+			evt.Message = body
+			decrypted, err := decrypt(&evt)
+			if err == nil && decrypted != nil {
+				inner := events.Message{RawMessage: decrypted}
+				inner.UnwrapRaw()
+				innerBody := inner.Message
+				if innerBody == nil {
+					innerBody = decrypted
+				}
+				if p := innerBody.GetProtocolMessage(); p != nil && p.GetType() == w.ProtocolMessage_MESSAGE_EDIT && p.GetEditedMessage() != nil {
+					innerBody = p.GetEditedMessage()
+				}
+				var edit Event
+				edit.mapBody(innerBody)
+				e.Kind = "edit"
+				e.TargetID = targetID
+				e.Text = edit.Text
+				e.MsgType = ""
+				return e, true
+			}
+			bridgeLog.Print("secret message edit decrypt failed")
+		}
+		e.Kind = "message"
+		e.MsgType = "other"
+		e.TargetID = ""
+		e.Text = ""
+		return e, true
+	}
 	e.mapBody(body)
 	if m.IsEdit || normalized.IsEdit {
 		e.Kind = "edit"
@@ -165,6 +212,9 @@ func MessageEvent(m *events.Message, source string) (Event, bool) {
 	return e, true
 }
 func HistoryEvents(cli *whatsmeow.Client, conv *waHistorySync.Conversation, group string) []Event {
+	return historyEvents(context.Background(), cli, conv, group, clientDecrypter(context.Background(), cli))
+}
+func historyEvents(ctx context.Context, cli *whatsmeow.Client, conv *waHistorySync.Conversation, group string, decrypt secretDecrypter) []Event {
 	if group == "" || conv.GetID() != group {
 		return nil
 	}
@@ -182,7 +232,7 @@ func HistoryEvents(cli *whatsmeow.Client, conv *waHistorySync.Conversation, grou
 		if err != nil {
 			continue
 		}
-		if e, ok := MessageEvent(m, "history"); ok {
+		if e, ok := messageEvent(m, "history", decrypt); ok {
 			result = append(result, e)
 		}
 	}

@@ -151,12 +151,15 @@ func (b *bridge) members() error {
 	}
 	return nil
 }
+func (b *bridge) secretDecrypter() secretDecrypter {
+	return clientDecrypter(b.ctx, b.client)
+}
 func (b *bridge) history(h *waHistorySync.HistorySync) {
 	for _, c := range h.GetConversations() {
 		if !b.filter.Accept(c.GetID()) {
 			continue
 		}
-		for _, e := range HistoryEvents(b.client, c, b.filter.Group) {
+		for _, e := range historyEvents(b.ctx, b.client, c, b.filter.Group, b.secretDecrypter()) {
 			b.record(e)
 		}
 	}
@@ -177,7 +180,7 @@ func (b *bridge) handle(event any) (history bool, exit int) {
 		if !b.filter.Accept(e.Info.Chat.String()) {
 			return false, 0
 		}
-		if v, ok := MessageEvent(e, "live"); ok {
+		if v, ok := messageEvent(e, "live", b.secretDecrypter()); ok {
 			b.record(v)
 		}
 	case *events.HistorySync:

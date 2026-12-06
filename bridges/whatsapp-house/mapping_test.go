@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	w "go.mau.fi/whatsmeow/proto/waE2E"
@@ -10,6 +13,7 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"strings"
 	"testing"
 	"time"
 )
@@ -93,5 +97,172 @@ func TestHistoryMessageSenderMatchesLive(t *testing.T) {
 	got = HistoryEvents(cli, conv, "1@g.us")
 	if len(got) != 1 || got[0].MsgID != "id" || got[0].Kind != "edit" || got[0].TargetID != "orig" || got[0].Text != "new" {
 		t.Fatal(got)
+	}
+}
+
+func secretEditEnvelope(typ w.SecretEncryptedMessage_SecretEncType, target string) *w.Message {
+	key := &waCommon.MessageKey{}
+	if target != "" {
+		key.ID = proto.String(target)
+	}
+	return &w.Message{SecretEncryptedMessage: &w.SecretEncryptedMessage{SecretEncType: typ.Enum(), TargetMessageKey: key, EncPayload: []byte("ciphertext"), EncIV: []byte("iv")}}
+}
+
+func secretEditEvent(t *testing.T, want Event, body *w.Message) Event {
+	t.Helper()
+	if want.Kind == "" {
+		want.Kind = "message"
+	}
+	want.ChatJID = "1@g.us"
+	want.SenderJID = "2@lid"
+	want.SenderPN = "3@s.whatsapp.net"
+	want.PushName = "Имя"
+	want.MsgID = "id"
+	want.SentAt = "1970-01-01T00:00:10Z"
+	raw, err := protojson.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want.RawJSON = string(raw)
+	return want
+}
+
+func TestSecretEncryptedMessageEdit(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		body      *w.Message
+		decrypted *w.Message
+		text      string
+	}{
+		{"conversation", nil, &w.Message{Conversation: proto.String("new")}, "new"},
+		{"caption", nil, &w.Message{ImageMessage: &w.ImageMessage{Caption: proto.String("new caption")}}, "new caption"},
+		{"extended", nil, &w.Message{ExtendedTextMessage: &w.ExtendedTextMessage{Text: proto.String("new text")}}, "new text"},
+		{"decrypted wrapper", nil, &w.Message{EphemeralMessage: &w.FutureProofMessage{Message: &w.Message{Conversation: proto.String("new")}}}, "new"},
+		{"decrypted edit protocol", nil, &w.Message{ProtocolMessage: &w.ProtocolMessage{Type: w.ProtocolMessage_MESSAGE_EDIT.Enum(), Key: &waCommon.MessageKey{ID: proto.String("orig")}, EditedMessage: &w.Message{Conversation: proto.String("new")}}}, "new"},
+		{"outer wrapper", &w.Message{EphemeralMessage: &w.FutureProofMessage{Message: secretEditEnvelope(w.SecretEncryptedMessage_MESSAGE_EDIT, "orig")}}, &w.Message{Conversation: proto.String("new")}, "new"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := tc.body
+			if body == nil {
+				body = secretEditEnvelope(w.SecretEncryptedMessage_MESSAGE_EDIT, "orig")
+			}
+			m := msg(body)
+			calls := 0
+			decrypt := func(evt *events.Message) (*w.Message, error) {
+				calls++
+				if evt.Message.GetSecretEncryptedMessage() == nil {
+					t.Fatal("decrypter received no secret envelope")
+				}
+				return tc.decrypted, nil
+			}
+			got, ok := messageEvent(m, "live", decrypt)
+			want := secretEditEvent(t, Event{Kind: "edit", TargetID: "orig", Text: tc.text, Source: "live"}, body)
+			if !ok || got != want || calls != 1 {
+				t.Fatalf("got %+v want %+v calls=%d", got, want, calls)
+			}
+		})
+	}
+}
+
+func TestSecretEncryptedMessageEditDecryptFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		msg  *w.Message
+		err  error
+	}{
+		{"error", nil, errors.New("decrypt failed")},
+		{"nil message", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := secretEditEnvelope(w.SecretEncryptedMessage_MESSAGE_EDIT, "orig")
+			m := msg(body)
+			var logs bytes.Buffer
+			orig := bridgeLog.Writer()
+			bridgeLog.SetOutput(&logs)
+			defer bridgeLog.SetOutput(orig)
+			decrypt := func(*events.Message) (*w.Message, error) { return tc.msg, tc.err }
+			got, ok := messageEvent(m, "live", decrypt)
+			want := secretEditEvent(t, Event{Source: "live", MsgType: "other"}, body)
+			if !ok || got != want {
+				t.Fatalf("got %+v want %+v", got, want)
+			}
+			if logs.String() != "[bridge] secret message edit decrypt failed\n" {
+				t.Fatalf("unsafe log %q", logs.String())
+			}
+		})
+	}
+}
+
+func TestSecretEncryptedMessageEditWithoutDecrypterOrTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body *w.Message
+	}{
+		{"nil decrypter", secretEditEnvelope(w.SecretEncryptedMessage_MESSAGE_EDIT, "orig")},
+		{"empty target", secretEditEnvelope(w.SecretEncryptedMessage_MESSAGE_EDIT, "")},
+		{"missing key", &w.Message{SecretEncryptedMessage: &w.SecretEncryptedMessage{SecretEncType: w.SecretEncryptedMessage_MESSAGE_EDIT.Enum()}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := msg(tc.body)
+			calls := 0
+			var decrypt secretDecrypter
+			if tc.name != "nil decrypter" {
+				decrypt = func(*events.Message) (*w.Message, error) {
+					calls++
+					return &w.Message{Conversation: proto.String("new")}, nil
+				}
+			}
+			got, ok := messageEvent(m, "live", decrypt)
+			want := secretEditEvent(t, Event{Source: "live", MsgType: "other"}, tc.body)
+			if !ok || got != want || calls != 0 {
+				t.Fatalf("got %+v want %+v calls=%d", got, want, calls)
+			}
+		})
+	}
+}
+
+func TestSecretEncryptedMessageUnsupportedTypes(t *testing.T) {
+	for _, typ := range []w.SecretEncryptedMessage_SecretEncType{
+		w.SecretEncryptedMessage_UNKNOWN,
+		w.SecretEncryptedMessage_EVENT_EDIT,
+		w.SecretEncryptedMessage_POLL_EDIT,
+		w.SecretEncryptedMessage_POLL_ADD_OPTION,
+		w.SecretEncryptedMessage_MESSAGE_SCHEDULE,
+	} {
+		t.Run(typ.String(), func(t *testing.T) {
+			body := secretEditEnvelope(typ, "orig")
+			m := msg(body)
+			calls := 0
+			decrypt := func(*events.Message) (*w.Message, error) {
+				calls++
+				return &w.Message{Conversation: proto.String("new")}, nil
+			}
+			got, ok := messageEvent(m, "live", decrypt)
+			want := secretEditEvent(t, Event{Source: "live", MsgType: "other"}, body)
+			if !ok || got != want || calls != 0 {
+				t.Fatalf("got %+v want %+v calls=%d", got, want, calls)
+			}
+		})
+	}
+}
+
+func TestHistorySecretEncryptedMessageEdit(t *testing.T) {
+	body := secretEditEnvelope(w.SecretEncryptedMessage_MESSAGE_EDIT, "orig")
+	web := &waWeb.WebMessageInfo{Participant: proto.String("2@lid"), Key: &waCommon.MessageKey{ID: proto.String("id")}, MessageTimestamp: proto.Uint64(10), Message: body}
+	conv := &waHistorySync.Conversation{ID: proto.String("1@g.us"), Messages: []*waHistorySync.HistorySyncMsg{{Message: web}}}
+	calls := 0
+	decrypt := func(evt *events.Message) (*w.Message, error) {
+		calls++
+		if evt.Message.GetSecretEncryptedMessage() == nil {
+			t.Fatal("decrypter received no secret envelope")
+		}
+		return &w.Message{Conversation: proto.String("new")}, nil
+	}
+	got := historyEvents(context.Background(), &whatsmeow.Client{}, conv, "1@g.us", decrypt)
+	if len(got) != 1 || got[0].Kind != "edit" || got[0].TargetID != "orig" || got[0].Text != "new" || got[0].MsgType != "" || got[0].Source != "history" || calls != 1 {
+		t.Fatalf("got %+v calls=%d", got, calls)
+	}
+	if !strings.Contains(got[0].RawJSON, `"secretEncType":"MESSAGE_EDIT"`) {
+		t.Fatal(got[0].RawJSON)
 	}
 }
