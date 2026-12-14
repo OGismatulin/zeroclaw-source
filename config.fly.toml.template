@@ -17,30 +17,11 @@ schema_version = 3
 # its model_provider here. Model lives on the entry, NOT in ZEROCLAW_MODEL (V3
 # ignores that env override).
 
-# Chat default = codex gpt-6-luna at reasoning_effort=high (2026-09-23).
-# The previous GPT-5.6 Luna/high slot was selected after a measured bench.
-# ZEROCLAW_PROVIDER=openai-codex hard-maps to
-# [providers.models.openai.codex] (normalize_provider_type -> openai.codex) and the
-# webhook default path reads THAT boot slot, not agents.default, so the chat default
-# can only be set there.
-#   * Why off the Go router: every 503 "Endpoint is unavailable" and every 401
-#     CreditsError in the prod log arrives on OPENCODE_GO_API_KEY, which ALL Go
-#     channels share (chat, worker/jira_worker, coordinator, analyst_glm_flash, cron). Chat
-#     on codex OAuth means an exhausted Go key no longer takes the chat down with the
-#     delegates. NOTE (2026-09-15): [reliability.model_fallbacks] does NOT cover this
-#     slot -- a dotted boot ref builds through the alias branch of the provider
-#     factory, which reads neither that table nor fallback_providers. The chat
-#     fallback is the per-alias `fallback` on the slot itself, below.
-#   * `high` is retained from the GPT-5.6 Luna bench; GPT-6 Luna needs its
-#     own latency and reliability observation before any effort change. Prior bench:
-#     docs/analysis/2026-08-25-chat-default-model-bench.md.
-#   * Delegates keep their own slots and have NO fallback by design (invariant D2), so
-#     they stay on proven models: [providers.models.opencode.flash] = deepseek-v4.1-flash.
-# Watch: grep -h Endpoint /zeroclaw-data/workspaces/tg_*/workspace/logs/daemon-stderr.log \
-#          | grep -oE "model=[a-z0-9.-]+" | sort | uniq -c
-# Go rollback slot: no longer the chat default (see the header), kept on a proven
-# model so flipping ZEROCLAW_PROVIDER back to opencode-go lands on deepseek-v4.1-flash,
-# not on a flaky slot (ox-alpha-free had 54 x 503 and is now off the router entirely).
+# Chat default = opencode.go deepseek-v4.1-flash/high (owner decision 2026-12-14).
+# ZEROCLAW_PROVIDER=opencode-go resolves to this slot (normalize_provider_type). A dotted
+# boot ref ignores [reliability.model_fallbacks]/fallback_providers, so the chat fallback
+# is the per-alias `fallback` on the slot: openai.codex sits outside the shared
+# OPENCODE_GO_API_KEY. vision = true: deepseek-v4.1-flash takes images (probe 2026-10-07).
 [providers.models.opencode.go]
 model = "deepseek-v4.1-flash"
 uri = "https://opencode.ai/zen/go/v1"
@@ -50,6 +31,8 @@ api_key = ""
 # body top-level). Separate knob from codex — config.runtime.reasoning_effort
 # stays unset (codex default xhigh). Only low/medium/high/xhigh/max — NOT minimal (400).
 provider_extra = { reasoning_effort = "high" }
+vision = true
+fallback = ["openai.codex"]
 
 # Background/delegate alias: deepseek-v4.1-flash, the model with zero 503s over the
 # observation window. [agents.worker] and [agents.jira_worker] point here because
@@ -79,10 +62,10 @@ provider_extra = { reasoning_effort = "max" }
 # (wire_api = "responses" + requires_openai_auth = true — what the V1→V3
 # migration applies to "openai-codex"). worker = gpt-6-luna, coder = gpt-6.2-sol.
 # The codex_cli_rs identity patch #22 remains required for recent models.
-# CHAT BOOT SLOT. ZEROCLAW_PROVIDER=openai-codex resolves here
+# Chat rollback slot and fallback of opencode.go. ZEROCLAW_PROVIDER=openai-codex resolves here
 # (normalize_provider_type("openai-codex", ..) -> family "openai", alias "codex",
-# schema/v2.rs), and both the synthesized default agent and the gateway boot provider
-# read this entry -- the webhook default path answers with it. reasoning_effort must
+# schema/v2.rs). On rollback the synthesized default agent and the gateway boot provider
+# read this entry; as the chat fallback it answers when the Go slot fails. reasoning_effort must
 # live on the alias: a bare family override gets provider_extra = None and silently
 # falls back to the codex default xhigh (providers/src/lib.rs:812-820).
 # GPT-6 Luna supports high effort on the Responses API.
@@ -91,6 +74,7 @@ model = "gpt-6-luna"
 api_key = ""
 wire_api = "responses"
 requires_openai_auth = true
+vision = true
 provider_extra = { reasoning_effort = "high" }
 # 2026-09-15: chat fallback for the DEFAULT webhook path. A dotted boot ref builds
 # through create_resilient_model_provider_for_alias_with_model_override(), which
@@ -99,8 +83,8 @@ provider_extra = { reasoning_effort = "high" }
 # of degrading (incident zc-a9d83baac91846c8, 2026-09-15). A per-alias ref is the
 # alias branch's own mechanism and adds a real second provider entry; a model-chain
 # step would not, because this candidate is model-pinned and effective_model() sends
-# the pin back to codex. Failure domains stay split: the shared Go key is reached
-# only after codex itself has failed. Requires fork patch #45 in the running image
+# the pin back to codex. Failure domains stay split: since 2026-12-14 the shared Go key
+# is the chat primary and codex is its fallback, outside that key. Requires fork patch #45 in the running image
 # (the pre-#45 credential gate rejects api_key = "" and fails the whole build).
 fallback = ["opencode.flash"]
 
@@ -297,7 +281,7 @@ fallback_providers = ["opencode-go"]
 # each). deepseek-v4.1-flash is the fallback target, so it is never a key.
 # Codex family
 "gpt-6.2-sol"        = ["deepseek-v4.1-flash"]
-"gpt-6.2-astra"      = ["deepseek-v4.1-flash"]
+"gpt-6.3-astra"      = ["deepseek-v4.1-flash"]
 "gpt-6-luna"       = ["deepseek-v4.1-flash"]
 "gpt-6.1-terra"      = ["deepseek-v4.1-flash"]
 # Go-plan native opencode-go
@@ -738,7 +722,7 @@ protect_last_n = 10
 # GPT-6 publishes 1.05M, but 353K remains the conservative effective
 # window until this Codex OAuth path is measured with long prompts.
 "gpt-6.2-sol"             = 353_000
-"gpt-6.2-astra"           = 353_000
+"gpt-6.3-astra"           = 353_000
 "gpt-6-luna"            = 353_000
 # Catalog refresh 2026-08-27: ox-alpha-free / muse-spark-1.2-contributor dropped
 # (router answers 401 "Model is not supported" resp. 500 on every call, 3 probes
@@ -795,7 +779,7 @@ protect_last_n = 10
 "hy3"                     = 256_000
 "gpt-5.5"                 = 256_000
 "gpt-6.2-sol"             = 353_000
-"gpt-6.2-astra"           = 353_000
+"gpt-6.3-astra"           = 353_000
 "gpt-6-luna"            = 353_000
 "glm-5.3-flash"           = 200_000
 "longcat-2.0"             = 128_000
@@ -849,7 +833,7 @@ protect_last_n = 10
 # gpt-5.5 stays after leaving the chat catalog — it is still the image_gen codex model.
 "gpt-5.5"                 = 256_000
 "gpt-6.2-sol"             = 353_000
-"gpt-6.2-astra"           = 353_000
+"gpt-6.3-astra"           = 353_000
 "gpt-6-luna"            = 353_000
 # Catalog refresh 2026-08-27: ox-alpha-free / muse-spark-1.2-contributor dropped
 # (router answers 401 "Model is not supported" resp. 500 on every call, 3 probes
@@ -1000,7 +984,7 @@ protect_last_n = 10
 # delegate gate (caller+target same profile) passes.
 
 [agents.default]
-model_provider = "openai.codex"
+model_provider = "opencode.go"
 risk_profile = "default"
 runtime_profile = "default"
 mcp_bundles = ["all", "datahub"]

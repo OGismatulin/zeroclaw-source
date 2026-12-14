@@ -754,7 +754,8 @@ MAX_UPLOAD_SIZE = 20 * 1024 * 1024  # 20 MB — Telegram Bot API getFile limit
 #         (jira_worker / analyst_glm_flash were on the silent 1M fallback).
 # v3-73 = GPT-6.1 Sol replaces GPT-6 Sol (codex_coder, codex_sol, fallbacks, windows).
 # v3-95 = GPT-6.2 Sol replaces GPT-6.1 Sol; GPT-6.2 Astra added (fallback, default window).
-CURRENT_CONFIG_MARKER = "v3-96"
+# v3-97 = GPT-6.3 Astra replaces GPT-6.2 Astra; chat default -> opencode.go (fallback openai.codex).
+CURRENT_CONFIG_MARKER = "v3-97"
 
 
 def sanitize_filename(filename: str) -> str:
