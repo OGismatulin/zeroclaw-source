@@ -155,12 +155,12 @@ WORKDIR /src
 RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/whatsapp-bridge .
 
 # Printing Press CLIs for last30days sources (Techmeme, arXiv, Yahoo Finance, Digg,
-# News RSS). Static Go binaries; the engine finds them on PATH. Pinned commits:
-# db12c8a = printing-press-library PR #2508 (drops the deleted enetx/http3 dep that
-# breaks digg on main, issue #2504); news-rss appeared later, in c511d15.
+# News RSS). Static Go binaries; the engine finds them on PATH. The pinned commit
+# is printing-press-library main (f2ffaa1), which contains PR #2508's dead
+# enetx/http3 dependency removal and the news-rss CLI.
 FROM golang:1.27-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS ppcli
-ARG PP_REF=db12c8a070ca0ff62e5aec267dcc19f4ddb92790
-ARG PP_NEWS_RSS_REF=c511d152aa07135f3cbf100e9da6e2c7d1dc9ede
+ARG PP_REF=f2ffaa12c05788f5898f77da9a69b2bd1e12a743
+ARG PP_NEWS_RSS_REF=f2ffaa12c05788f5898f77da9a69b2bd1e12a743
 RUN set -eu; P=github.com/mvanhorn/printing-press-library/library; \
     for m in productivity/techmeme/cmd/techmeme-pp-cli other/arxiv/cmd/arxiv-pp-cli \
              commerce/yahoo-finance/cmd/yahoo-finance-pp-cli media-and-entertainment/digg/cmd/digg-pp-cli; do \
