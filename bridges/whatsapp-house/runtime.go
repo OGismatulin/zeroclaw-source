@@ -154,6 +154,28 @@ func (b *bridge) members() error {
 func (b *bridge) secretDecrypter() secretDecrypter {
 	return clientDecrypter(b.ctx, b.client)
 }
+
+type undecryptableDetails struct {
+	IsUnavailable   bool   `json:"is_unavailable"`
+	UnavailableType string `json:"unavailable_type"`
+	DecryptFailMode string `json:"decrypt_fail_mode"`
+}
+
+func undecryptableEvent(e *events.UndecryptableMessage) Event {
+	class := "decrypt_failed"
+	switch {
+	case e.UnavailableType == events.UnavailableTypeViewOnce:
+		class = "view_once"
+	case e.UnavailableType == events.UnavailableTypeSenderDrop:
+		class = "sender_drop"
+	case e.IsUnavailable:
+		class = "unavailable"
+	case e.DecryptFailMode == events.DecryptFailHide:
+		class = "hidden"
+	}
+	raw, _ := json.Marshal(undecryptableDetails{IsUnavailable: e.IsUnavailable, UnavailableType: string(e.UnavailableType), DecryptFailMode: string(e.DecryptFailMode)})
+	return Event{Kind: "undecryptable", ChatJID: e.Info.Chat.String(), MsgID: e.Info.ID, SentAt: e.Info.Timestamp.UTC().Format(time.RFC3339), SenderJID: e.Info.Sender.String(), Source: "live", MsgType: class, RawJSON: string(raw)}
+}
 func (b *bridge) history(h *waHistorySync.HistorySync) {
 	for _, c := range h.GetConversations() {
 		if !b.filter.Accept(c.GetID()) {
@@ -183,6 +205,11 @@ func (b *bridge) handle(event any) (history bool, exit int) {
 		if v, ok := messageEvent(e, "live", b.secretDecrypter()); ok {
 			b.record(v)
 		}
+	case *events.UndecryptableMessage:
+		if !b.filter.Accept(e.Info.Chat.String()) {
+			return false, 0
+		}
+		b.append(undecryptableEvent(e))
 	case *events.HistorySync:
 		b.history(e.Data)
 		return true, 0
