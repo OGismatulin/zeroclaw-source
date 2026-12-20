@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
@@ -160,6 +161,9 @@ def loop(data: Path, binary: str, tick: float, base: float) -> None:
     restarts: deque[float] = deque()
     delay = base
     code = None
+    supervisor_id = f"{os.getpid()}-{uuid.uuid4().hex}"
+    drain_incomplete = False
+    unflushed_chunks = 0
     stop_file = data / "bridge/stop"
     session_file = data / "bridge/session.db"
     chunks: Queue[bytes] = Queue(maxsize=LOG_QUEUE_SIZE)
@@ -180,6 +184,8 @@ def loop(data: Path, binary: str, tick: float, base: float) -> None:
         write_atomic(data / "supervisor.json", {
             "state": state, "child_pid": pid, "restarts_1h": len(restarts),
             "last_exit_code": code, "next_start_at": retry_at, "heartbeat_at": iso(now),
+            "supervisor_id": supervisor_id, "log_drain_incomplete": drain_incomplete,
+            "log_unflushed_chunks": unflushed_chunks,
             **counters.snapshot(),
         })
 
@@ -229,6 +235,8 @@ def loop(data: Path, binary: str, tick: float, base: float) -> None:
         delay = min(delay * 2, base * 30)
     done.set()
     writer.join(timeout=0.5)
+    unflushed_chunks = chunks.qsize()
+    drain_incomplete = writer.is_alive() or unflushed_chunks > 0
     publish("stopping")
 
 

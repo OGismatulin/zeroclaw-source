@@ -42,13 +42,20 @@ func (j *pendingHistory) capture(e any) (used bool, captureErr error) {
 		}
 	}()
 	if j.resolved {
+		historyEvent := false
 		switch v := e.(type) {
 		case *events.HistorySync:
-			j.outstanding++
+			historyEvent = true
 		case *events.Message:
-			if v.Info.IsFromMe && v.Message.GetProtocolMessage().GetHistorySyncNotification() != nil {
-				j.outstanding++
+			historyEvent = v.Info.IsFromMe && v.Message.GetProtocolMessage().GetHistorySyncNotification() != nil
+		}
+		if historyEvent {
+			if j.outstanding == 0 {
+				if _, err := j.db.Exec("UPDATE bridge_history_guard SET active='run_history' WHERE id=1 AND active=''"); err != nil {
+					return false, err
+				}
 			}
+			j.outstanding++
 		}
 		return false, nil
 	}
@@ -155,12 +162,46 @@ func (j *pendingHistory) beginAttempt(mode string) (bool, error) {
 	if active == "pair" || mode == "pair" && active != "" {
 		return false, errors.New("previous history capture incomplete; new session required")
 	}
-	unknown = unknown || active == "run"
-	if _, err = tx.Exec("UPDATE bridge_history_guard SET active=?,unknown=? WHERE id=1", mode, unknown); err != nil {
+	if mode == "pair" {
+		unknown = unknown || active == "run"
+		if _, err = tx.Exec("UPDATE bridge_history_guard SET active=?,unknown=? WHERE id=1", mode, unknown); err != nil {
+			return false, err
+		}
+		return unknown, tx.Commit()
+	}
+	var pendingCount int
+	if err = tx.QueryRow("SELECT COUNT(*) FROM bridge_pending_history").Scan(&pendingCount); err != nil {
+		return false, err
+	}
+	unknown = unknown || active == "run_history" || pendingCount > 0
+	nextActive := ""
+	if pendingCount > 0 {
+		nextActive = "run_history"
+	}
+	if _, err = tx.Exec("UPDATE bridge_history_guard SET active=?,unknown=? WHERE id=1", nextActive, unknown); err != nil {
 		return false, err
 	}
 	j.resolved = mode == "run"
 	return unknown, tx.Commit()
+}
+func (j *pendingHistory) completeHistoryFlight() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.outstanding > 0 {
+		j.outstanding--
+	}
+	if j.outstanding > 0 {
+		return nil
+	}
+	var pendingCount int
+	if err := j.db.QueryRow("SELECT COUNT(*) FROM bridge_pending_history").Scan(&pendingCount); err != nil {
+		return err
+	}
+	if pendingCount > 0 {
+		return nil
+	}
+	_, err := j.db.Exec("UPDATE bridge_history_guard SET active='' WHERE id=1 AND active='run_history'")
+	return err
 }
 func (j *pendingHistory) finishAttempt(mode string, code int, publish func() error) int {
 	j.mu.Lock()
@@ -178,6 +219,22 @@ func (j *pendingHistory) finishAttempt(mode string, code int, publish func() err
 		if err := publish(); err != nil {
 			return 1
 		}
+	}
+	if mode == "run" {
+		if code != 0 {
+			return code
+		}
+		var pendingCount int
+		if err := j.db.QueryRow("SELECT COUNT(*) FROM bridge_pending_history").Scan(&pendingCount); err != nil {
+			return 1
+		}
+		if pendingCount > 0 {
+			return code
+		}
+		if _, err := j.db.Exec("UPDATE bridge_history_guard SET active='' WHERE id=1 AND active IN ('run','run_history')"); err != nil {
+			return 1
+		}
+		return code
 	}
 	if _, err := j.db.Exec("UPDATE bridge_history_guard SET active='' WHERE id=1 AND active=?", mode); err != nil {
 		return 1

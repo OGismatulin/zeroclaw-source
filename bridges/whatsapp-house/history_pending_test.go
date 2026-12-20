@@ -189,3 +189,139 @@ func TestInterruptedRunRetainsUnknownHistory(t *testing.T) {
 		t.Fatal("history gap erased", unknown, err)
 	}
 }
+func TestInterruptedRunWithoutHistoryStaysClean(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "session.db")
+	j, err := openPendingHistory(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unknown, err := j.beginAttempt("run"); err != nil || unknown {
+		t.Fatal(unknown, err)
+	}
+	j.db.Close()
+	j, err = openPendingHistory(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.db.Close()
+	if unknown, err := j.beginAttempt("run"); err != nil || unknown {
+		t.Fatal("clean run marked unknown", unknown, err)
+	}
+}
+func TestInterruptedRunDuringHistoryFlightSetsUnknown(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "session.db")
+	j, err := openPendingHistory(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unknown, err := j.beginAttempt("run"); err != nil || unknown {
+		t.Fatal(unknown, err)
+	}
+	used, err := j.capture(historyNotice(&w.HistorySyncNotification{DirectPath: proto.String("/history")}))
+	if used || err != nil {
+		t.Fatal(used, err)
+	}
+	j.db.Close()
+	j, err = openPendingHistory(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.db.Close()
+	if unknown, err := j.beginAttempt("run"); err != nil || !unknown {
+		t.Fatal("interrupted history flight not marked unknown", unknown, err)
+	}
+}
+func TestCompletedHistoryDispatchClearsGuard(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "session.db")
+	j, err := openPendingHistory(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unknown, err := j.beginAttempt("run"); err != nil || unknown {
+		t.Fatal(unknown, err)
+	}
+	ev := &events.HistorySync{Data: &waHistorySync.HistorySync{}}
+	if used, err := j.capture(ev); used || err != nil {
+		t.Fatal(used, err)
+	}
+	b, _ := testBridge(t)
+	if code := dispatch(b, ev, nil, 0, j); code != -1 {
+		t.Fatal("history dispatch failed", code)
+	}
+	j.db.Close()
+	j, err = openPendingHistory(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.db.Close()
+	if unknown, err := j.beginAttempt("run"); err != nil || unknown {
+		t.Fatal("completed history marked unknown", unknown, err)
+	}
+}
+func TestFailedHistoryWriteRetainsGuard(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "session.db")
+	j, err := openPendingHistory(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unknown, err := j.beginAttempt("run"); err != nil || unknown {
+		t.Fatal(unknown, err)
+	}
+	ev := &events.HistorySync{Data: &waHistorySync.HistorySync{}}
+	if used, err := j.capture(ev); used || err != nil {
+		t.Fatal(used, err)
+	}
+	b, _ := testBridge(t)
+	b.store.Close()
+	if code := dispatch(b, ev, nil, 0, j); code != 1 {
+		t.Fatal("history write failure not reported", code)
+	}
+	var active string
+	if err := j.db.QueryRow("SELECT active FROM bridge_history_guard WHERE id=1").Scan(&active); err != nil || active != "run_history" {
+		t.Fatal("history guard cleared after write failure", active, err)
+	}
+	j.db.Close()
+	j, err = openPendingHistory(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.db.Close()
+	if unknown, err := j.beginAttempt("run"); err != nil || !unknown {
+		t.Fatal("failed history write not marked unknown", unknown, err)
+	}
+}
+func TestLegacyRunGuardRespectsPendingQueue(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		active  string
+		pending bool
+		unknown bool
+	}{
+		{"legacy run empty queue", "run", false, false},
+		{"legacy run pending queue", "run", true, true},
+		{"empty active pending queue", "", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "session.db")
+			j, err := openPendingHistory(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := j.beginAttempt("run"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := j.db.Exec("UPDATE bridge_history_guard SET active=?,unknown=0 WHERE id=1", tc.active); err != nil {
+				t.Fatal(err)
+			}
+			if tc.pending {
+				if _, err := j.db.Exec("INSERT INTO bridge_pending_history(download) VALUES(?)", []byte{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if unknown, err := j.beginAttempt("run"); err != nil || unknown != tc.unknown {
+				t.Fatal(unknown, err)
+			}
+			j.db.Close()
+		})
+	}
+}
