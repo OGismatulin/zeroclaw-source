@@ -516,11 +516,14 @@ func quietBoundary(ctx context.Context, b *bridge, input <-chan any) (any, int) 
 func dispatch(b *bridge, event any, timer *time.Timer, settle time.Duration, pending *pendingHistory) int {
 	history, code := b.handle(event)
 	if pending != nil && history && code == 0 {
-		pending.mu.Lock()
-		if pending.outstanding > 0 {
-			pending.outstanding--
+		select {
+		case <-b.failed:
+			return 1
+		default:
 		}
-		pending.mu.Unlock()
+		if err := pending.completeHistoryFlight(); err != nil {
+			return 1
+		}
 	}
 
 	if code != 0 {
