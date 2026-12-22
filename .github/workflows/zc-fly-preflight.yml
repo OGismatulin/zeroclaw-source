@@ -45,10 +45,10 @@ jobs:
               except (subprocess.CalledProcessError, ValueError, OSError):
                   raise SystemExit("Private integration access verification failed")
           repo = read("repos/OGismatulin/zeroclaw")
-          commit = read("repos/OGismatulin/zeroclaw/commits/f5728205bad6a4b19f1057e278b676b8a9ccd87b")
+          commit = read("repos/OGismatulin/zeroclaw/commits/8c0283ceb36e2919cee503222164b1ba0804c305")
           if not isinstance(repo, dict) or repo.get("private") is not True or repo.get("full_name", "").lower() != "ogismatulin/zeroclaw":
               raise SystemExit("Unexpected private integration repository")
-          if not isinstance(commit, dict) or commit.get("sha") != "f5728205bad6a4b19f1057e278b676b8a9ccd87b":
+          if not isinstance(commit, dict) or commit.get("sha") != "8c0283ceb36e2919cee503222164b1ba0804c305":
               raise SystemExit("Unexpected private integration commit")
           PY
 
@@ -56,7 +56,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: OGismatulin/zeroclaw
-          ref: f5728205bad6a4b19f1057e278b676b8a9ccd87b
+          ref: 8c0283ceb36e2919cee503222164b1ba0804c305
           token: ${{ secrets.GHCR_TOKEN }}
           path: .manual-digest-integration
           persist-credentials: false
@@ -72,11 +72,11 @@ jobs:
 
           root = Path(".manual-digest-integration")
           head = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
-          if head != "f5728205bad6a4b19f1057e278b676b8a9ccd87b":
+          if head != "8c0283ceb36e2919cee503222164b1ba0804c305":
               raise SystemExit("Pinned integration HEAD mismatch")
           hashes = {
-              "fly_preflight.py": "802bd1ae071544e57760e640dd4ec22d5dfc231c26cd7c022e5c0e66ccf1e1f5",
-              "common.py": "d468d29221dcf01333e67a5b2e47e6460669dd6a311244e923c3a14959d5c88e",
+              "fly_preflight.py": "e3bf844b01632bbd9c4b83ecc198e9af9217574de86540061502034c9bb6c654",
+              "common.py": "5a35ce5090da70f9a4808288fe9d57447baf79cac56d180bfd838a5bc39f4057",
           }
           for name, expected in hashes.items():
               path = root / ".claude/skills/fly-template-sync/scripts" / name
