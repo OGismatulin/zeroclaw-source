@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sqlite3
 import sys
 import tomllib
@@ -32,6 +33,12 @@ except ImportError:
 
 class TemplateLoadError(Exception):
     """Manifest validation error."""
+
+
+_RFC3339_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}"
+    r"(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:\d{2})?$"
+)
 
 
 REQUIRED_TEMPLATE_FIELDS = (
@@ -114,8 +121,12 @@ class CronTemplate:
 
     @staticmethod
     def _validate_schedule(expr: str, delete_after_run: bool) -> None:
+        if not isinstance(expr, str):
+            raise TemplateLoadError(
+                f"schedule must be a cron 5-field string, got {expr!r}"
+            )
         # Reject RFC3339 (at-schedule) — NG2 в spec'е
-        if "T" in expr or "Z" in expr:
+        if _RFC3339_RE.match(expr.strip()):
             raise TemplateLoadError(
                 f"at-schedule (RFC3339) not supported in templates, "
                 f"only cron 5-field expressions: got {expr!r}"

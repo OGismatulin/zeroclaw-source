@@ -9,7 +9,9 @@ Spec: docs/superpowers/specs/2026-09-25-m365-teams-read-mcp-design.md
 """
 from __future__ import annotations
 
+import argparse
 import contextlib
+import datetime as dt
 import fcntl
 import hashlib
 import json
@@ -351,6 +353,116 @@ def upstream_rpc(
         raise TransientError(f"upstream: {type(exc).__name__}") from None
 
 
+def _probe_search(key: str, after: str, before: str) -> tuple[dict[str, Any], int]:
+    started = time.monotonic()
+    report: dict[str, Any] = {"ok": False, "stage": "token", "tool": None}
+    try:
+        token = access_token(key)
+    except NeedsLogin:
+        report["code"] = "needs_login"
+        report["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+        return report, 1
+    except TransientError:
+        report["code"] = "token_unavailable"
+        report["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+        return report, 1
+    report["token_ms"] = round((time.monotonic() - started) * 1000)
+
+    for tool, arguments in (
+        ("get_me", {}),
+        ("chat_message_search", {"query": "*", "afterDateTime": after,
+                                 "beforeDateTime": before, "limit": 1, "offset": 0}),
+    ):
+        started = time.monotonic()
+        report["stage"], report["tool"] = "upstream", tool
+        report["rpc_error"], report["tool_error"] = False, False
+        try:
+            http, message = upstream_rpc(
+                token, "tools/call", {"name": tool, "arguments": arguments})
+        except TransientError:
+            report.update(code="upstream_unavailable", elapsed_ms=round((time.monotonic() - started) * 1000))
+            return report, 1
+        report.update(http_status=http, elapsed_ms=round((time.monotonic() - started) * 1000))
+        if http != 200 or not isinstance(message, dict):
+            report["code"] = "http_error" if http != 200 else "invalid_rpc"
+            return report, 1
+        if "error" in message:
+            report.update(rpc_error=True, code="rpc_error")
+            return report, 1
+        result = message.get("result")
+        if isinstance(result, dict) and result.get("isError") is True:
+            report.update(tool_error=True, code="tool_error")
+            return report, 1
+        if not isinstance(result, dict) or not isinstance(result.get("content"), list) \
+                or ("isError" in result and type(result["isError"]) is not bool):
+            report["code"] = "invalid_tool_result"
+            return report, 1
+        if tool == "get_me" and not _identity_result(result):
+            report["code"] = "invalid_identity"
+            return report, 1
+        if tool == "chat_message_search":
+            count = 0
+            more = False
+            for part in result["content"]:
+                if not isinstance(part, dict) or not isinstance(part.get("text"), str):
+                    report["code"] = "invalid_tool_result"
+                    return report, 1
+                try:
+                    item = json.loads(part["text"])
+                except ValueError:
+                    report["code"] = "invalid_tool_result"
+                    return report, 1
+                if not isinstance(item, dict):
+                    report["code"] = "invalid_tool_result"
+                    return report, 1
+                if "moreResults" in item:
+                    if type(item["moreResults"]) is not bool:
+                        report["code"] = "invalid_tool_result"
+                        return report, 1
+                    more = item["moreResults"]
+                    if more and (type(item.get("nextOffset")) is not int
+                                 or item["nextOffset"] <= 0):
+                        report["code"] = "invalid_tool_result"
+                        return report, 1
+                elif isinstance(item.get("id"), str) and item["id"] and (
+                        isinstance(item.get("chatId"), str) and item["chatId"]
+                        or isinstance(item.get("channelUri"), str) and item["channelUri"]):
+                    count += 1
+                else:
+                    report["code"] = "invalid_tool_result"
+                    return report, 1
+            report.update(code="ok", count=count, continuation=more,
+                          coverage="first_page_only")
+    report["ok"] = True
+    return report, 0
+
+
+def _identity_result(result: dict[str, Any]) -> bool:
+    for part in result["content"]:
+        text = part.get("text") if isinstance(part, dict) else None
+        if not isinstance(text, str):
+            continue
+        try:
+            identity = json.loads(text)
+        except ValueError:
+            identity = {}
+            for line in text.splitlines():
+                if ":" in line:
+                    name, value = line.split(":", 1)
+                    identity[name.strip()] = value.strip()
+        if isinstance(identity, dict) and isinstance(identity.get("id"), str) \
+                and identity["id"].strip():
+            return True
+    return False
+
+
+def _parse_zoned(value: str) -> dt.datetime:
+    moment = dt.datetime.fromisoformat(value)
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        raise argparse.ArgumentTypeError("must be ISO 8601 with a timezone")
+    return moment
+
+
 def _schema(tool: Mapping[str, Any]) -> str:
     return json.dumps(tool.get("inputSchema"), sort_keys=True)
 
@@ -381,11 +493,38 @@ def upstream_drift(snapshot_path: Path | None = None) -> list[str]:
     return []
 
 
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="M365 token diagnostics; probe-search may refresh stored credentials.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    fp = sub.add_parser("fingerprint", help="print a sanitized token rotation fingerprint")
+    fp.add_argument("user_key")
+    probe = sub.add_parser(
+        "probe-search",
+        help="probe one Teams search page; credential refresh may update token state",
+        description="Probe one Teams search page. Credential refresh may update token state.",
+    )
+    probe.add_argument("--user-key", required=True)
+    probe.add_argument("--after", required=True)
+    probe.add_argument("--before", required=True)
+    args = parser.parse_args(argv)
+    if args.command == "fingerprint":
+        if not _USER_KEY_RE.fullmatch(args.user_key):
+            parser.error("user_key must look like tg_123")
+        print(fingerprint(args.user_key))
+        return 0
+    if not _USER_KEY_RE.fullmatch(args.user_key):
+        parser.error("--user-key must look like tg_123")
+    try:
+        after, before = _parse_zoned(args.after), _parse_zoned(args.before)
+    except (ValueError, OverflowError, argparse.ArgumentTypeError) as exc:
+        parser.error(str(exc))
+    if before <= after or before - after > dt.timedelta(minutes=5):
+        parser.error("window must be positive and no longer than five minutes")
+    report, code = _probe_search(args.user_key, args.after, args.before)
+    print(json.dumps(report, separators=(",", ":")))
+    return code
+
+
 if __name__ == "__main__":
     import sys
-
-    if len(sys.argv) == 3 and sys.argv[1] == "fingerprint":
-        print(fingerprint(sys.argv[2]))
-        sys.exit(0)
-    print("usage: m365_tokens.py fingerprint <user_key>", file=sys.stderr)
-    sys.exit(2)
+    sys.exit(main())

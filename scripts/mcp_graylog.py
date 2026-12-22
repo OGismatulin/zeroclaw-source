@@ -10,6 +10,7 @@ import contextlib
 import csv as csv_module
 import fcntl
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -25,7 +26,13 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, AsyncIterator
-from urllib.parse import urlparse
+from urllib.parse import (
+    parse_qs,
+    urlencode,
+    urljoin,
+    urlparse,
+    urlunparse,
+)
 
 import httpx
 
@@ -46,6 +53,20 @@ GRAYLOG_SESSION_COOKIE_B64 = os.environ.get("GRAYLOG_SESSION_COOKIE", "")
 # of oauth2-proxy session cookie — both are required in this deployment because
 # oauth2-proxy gates the reverse-proxy and Graylog itself authenticates the API.
 GRAYLOG_API_TOKEN = os.environ.get("GRAYLOG_API_TOKEN", "")
+
+# Pomerium perimeter contract (mirrored in workspace perimeter_sso.py).
+MS_AUTHORIZE_HOSTS = frozenset({"login.microsoftonline.com"})
+POMERIUM_SSO_HOSTS = frozenset({
+    "sso.kube-four.yallasvc.net",
+    "sso.kube-two.yallasvc.net",
+})
+POMERIUM_COOKIE_NAME = "_pomerium"
+_MS_EXPIRED_OAUTH_ERRORS = frozenset({
+    "login_required",
+    "interaction_required",
+    "consent_required",
+    "account_selection_required",
+})
 
 
 def _api_token_header() -> dict[str, str]:
@@ -155,7 +176,7 @@ class CookieAuth:
             return False
 
     def absorb(self, set_cookie_headers: list[str]) -> bool:
-        """Parse Set-Cookie headers; persist any oauth2-proxy* refresh.
+        """Parse Set-Cookie headers; persist any perimeter cookie refresh.
 
         Last-write-wins under flock — no timestamp comparison (cookie body is
         opaque encrypted blob).
@@ -171,7 +192,7 @@ class CookieAuth:
             except Exception:
                 continue
             for name, morsel in jar.items():
-                if not name.startswith("_oauth2_proxy"):
+                if not _is_perimeter_cookie_name(name):
                     continue
                 if self._is_expired(morsel):
                     continue  # oauth2-proxy clearing — don't persist
@@ -196,17 +217,20 @@ class CookieAuth:
     def write_cookies(self, cookies: dict[str, str]) -> None:
         """Atomically write a full cookie dict from silent SSO refresh.
 
-        Unlike absorb(), which parses raw Set-Cookie headers from oauth2-proxy
+        Unlike absorb(), which parses raw Set-Cookie headers from perimeter
         callback responses, this method accepts an already-parsed cookie dict
-        (the harvest output of silent_sso_refresh). REPLACES all _oauth2_proxy*
-        shards with the new set — does not preserve stale shards from previous
-        session shape.
+        (the harvest output of silent_sso_refresh). REPLACES all perimeter
+        cookies (_oauth2_proxy* shards and _pomerium) with the new set — does
+        not preserve stale shards from a previous perimeter or session shape.
         """
         if not cookies:
             return
         current = self._cookies_snapshot()
-        # Drop any existing _oauth2_proxy* shards — silent SSO's harvest is authoritative
-        merged = {k: v for k, v in current.items() if not k.startswith("_oauth2_proxy")}
+        # Drop every old perimeter cookie; the new harvest is authoritative
+        merged = {
+            k: v for k, v in current.items()
+            if not _is_perimeter_cookie_name(k)
+        }
         merged.update(cookies)
         self._write_state_atomic(merged, source="silent_sso_write")
         self._cached = merged
@@ -444,6 +468,110 @@ class SilentSSOFailure(Exception):
     """Raised on network/protocol errors during silent SSO that are not session expiry."""
 
 
+class PerimeterUnsupported(SilentSSOFailure):
+    """Perimeter moved, unknown SSO/IdP host, or non-HTTPS boundary URL."""
+
+
+class PomeriumCallbackDenied(SilentSSOFailure):
+    """Pomerium callback returned HTTP 403 (edge/policy denial)."""
+
+
+def _is_perimeter_cookie_name(name: str) -> bool:
+    return (
+        name.startswith("_oauth2_proxy")
+        or name == POMERIUM_COOKIE_NAME
+    )
+
+
+def _header_get(headers: Any, name: str) -> str:
+    """Read a header case-insensitively from httpx or dict-like headers."""
+    if headers is None:
+        return ""
+    value = None
+    try:
+        value = headers.get(name)
+    except Exception:
+        value = None
+    if value is None:
+        target = name.lower()
+        try:
+            for key, raw in headers.items():
+                if str(key).lower() == target:
+                    value = raw
+                    break
+        except Exception:
+            value = None
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("latin-1")
+    return str(value)
+
+
+def _is_pomerium_signin_redirect(
+    status: int, headers: Any, loc: str
+) -> bool:
+    if status not in (301, 302, 303, 307, 308):
+        return False
+    if urlparse(loc or "").path.startswith("/.pomerium/sign_in"):
+        return True
+    return _header_get(
+        headers, "x-pomerium-intercepted-response").lower() == "true"
+
+
+def _is_pomerium_response(response: Any) -> bool:
+    headers = getattr(response, "headers", None)
+    if _header_get(
+        headers, "x-pomerium-intercepted-response").lower() == "true":
+        return True
+    status = getattr(response, "status_code", 0) or 0
+    loc = _header_get(headers, "location")
+    return _is_pomerium_signin_redirect(status, headers, loc)
+
+
+def _force_prompt_none(authorize_url: str) -> str:
+    """Rewrite prompt=select_account -> prompt=none so Entra answers silently."""
+    parsed = urlparse(authorize_url)
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    query["prompt"] = ["none"]
+    return urlunparse((
+        parsed.scheme, parsed.netloc, parsed.path, parsed.params,
+        urlencode(query, doseq=True), parsed.fragment,
+    ))
+
+
+def _redact_url(url: str) -> str:
+    """Strip query and fragment before putting a URL into an error text."""
+    return (url or "").split("#", 1)[0].split("?", 1)[0]
+
+
+def _harvest_pomerium_cookies(jar: Any, base_host: str) -> dict[str, str]:
+    """Collect strictly `_pomerium` cookies matching base_host."""
+    target = (base_host or "").lower()
+    if not target:
+        return {}
+    actual = getattr(jar, "jar", jar)
+    out: dict[str, str] = {}
+    try:
+        for cookie in actual:
+            if getattr(cookie, "name", "") != POMERIUM_COOKIE_NAME:
+                continue
+            dom = (getattr(cookie, "domain", "") or "").lstrip(".").lower()
+            if dom and (target == dom or target.endswith("." + dom)):
+                out[POMERIUM_COOKIE_NAME] = getattr(cookie, "value", "")
+    except Exception:
+        return {}
+    return out
+
+
+def _is_ip_host(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
 _SILENT_SSO_HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"),
@@ -480,32 +608,238 @@ def _diagnose_microsoft_html(text: str) -> str:
     return f"<title>{title}</title>  {hint}"
 
 
+async def _silent_pomerium_refresh(
+    *,
+    client: httpx.AsyncClient,
+    signin_url: str,
+    graylog_base: str,
+    ms_session: "MSSessionAuth",
+    cookie_auth: "CookieAuth",
+    allowed_sso_hosts: frozenset[str] | None = None,
+) -> dict:
+    """Pomerium steps 2-5: sign_in -> Entra (prompt=none) -> callback chain."""
+    base = graylog_base.rstrip("/")
+    base_host = urlparse(base).hostname or ""
+    allowed = (
+        POMERIUM_SSO_HOSTS if allowed_sso_hosts is None
+        else frozenset(allowed_sso_hosts)
+    )
+    ms_cookies = ms_session.cookies()
+
+    # Step 1: validate sign_in before any request or MS-cookie seeding.
+    p_in = urlparse(signin_url)
+    if p_in.scheme != "https":
+        raise PerimeterUnsupported(
+            "pomerium step1: non-HTTPS sign_in scheme "
+            f"{p_in.scheme!r} for {_redact_url(signin_url)}"
+        )
+    sso_host = p_in.hostname or ""
+    if sso_host not in allowed:
+        raise PerimeterUnsupported(
+            f"pomerium step1: untrusted SSO host {sso_host!r} "
+            f"(allowed: {sorted(allowed)}) for {_redact_url(signin_url)}"
+        )
+    if not p_in.path.startswith("/.pomerium/sign_in"):
+        raise PerimeterUnsupported(
+            f"pomerium step1: unexpected sign_in path {p_in.path!r} "
+            f"on {sso_host!r} for {_redact_url(signin_url)}"
+        )
+
+    # Step 2: Pomerium sign_in -> Entra authorize (jar has no MS cookies yet).
+    r = await client.get(signin_url)
+    if r.status_code != 302 or not r.headers.get("location"):
+        raise SilentSSOFailure(
+            f"pomerium step2: expected 302 with Location from {sso_host!r}, "
+            f"got {r.status_code}"
+        )
+    authorize_url = urljoin(signin_url, r.headers.get("location", ""))
+    p_auth = urlparse(authorize_url)
+    ms_host = p_auth.hostname or ""
+    if p_auth.scheme != "https" or ms_host not in MS_AUTHORIZE_HOSTS:
+        raise PerimeterUnsupported(
+            f"pomerium step2: unsupported IdP host {ms_host!r}: "
+            f"{_redact_url(authorize_url)}"
+        )
+
+    # Step 3: silent authorize with prompt=none; MS cookies only on MS hosts.
+    authorize_url = _force_prompt_none(authorize_url)
+    ms_host = urlparse(authorize_url).hostname or ""
+    for name, value in ms_cookies.items():
+        client.cookies.set(name, value, domain=ms_host)
+        if not _is_ip_host(ms_host):
+            client.cookies.set(
+                name, value, domain="." + ms_host.split(".", 1)[-1])
+    r = await client.get(
+        authorize_url,
+        headers={
+            **_SILENT_SSO_HEADERS,
+            "Referer": f"https://{sso_host}/",
+        },
+    )
+    if r.status_code != 302:
+        diagnosis = f"pomerium step3: status={r.status_code}"
+        ms_session.mark_expired(diagnosis)
+        raise MSSessionExpired(diagnosis)
+    callback_url = urljoin(authorize_url, r.headers.get("location", ""))
+    p_cb = urlparse(callback_url)
+    if p_cb.scheme != "https" or p_cb.hostname != sso_host:
+        raise SilentSSOFailure(
+            f"pomerium step3: callback left {sso_host!r} for "
+            f"{p_cb.hostname!r}: {_redact_url(callback_url)}"
+        )
+    q = parse_qs(p_cb.query, keep_blank_values=True)
+    if "error" in q:
+        err = (q["error"] or [""])[0]
+        if err in _MS_EXPIRED_OAUTH_ERRORS:
+            diagnosis = f"pomerium step3: MS OIDC error={err!r}"
+            ms_session.mark_expired(diagnosis)
+            raise MSSessionExpired(diagnosis)
+        raise SilentSSOFailure(
+            f"pomerium step3: MS OIDC error={err!r} "
+            f"({_redact_url(callback_url)})"
+        )
+    if "code" not in q:
+        raise SilentSSOFailure(
+            "pomerium step3: missing authorization grant in redirect: "
+            f"{_redact_url(callback_url)}"
+        )
+
+    # Collect refreshed MS cookies from the authorize response.
+    refreshed_ms: dict[str, str] = {}
+    for raw in r.headers.get_list("set-cookie"):
+        if "=" not in raw:
+            continue
+        name, _, rest = raw.partition("=")
+        name = name.strip()
+        value = rest.split(";", 1)[0].strip()
+        if name in _MS_REFRESHED_COOKIE_NAMES:
+            refreshed_ms[name] = value
+
+    # Step 4: callback chain, strictly between the SSO host and base host.
+    allowed_hop_hosts = {sso_host, base_host}
+    loc = callback_url
+    hops = 0
+    st = 0
+    harvested: dict[str, str] = {}
+    while hops < 10:
+        p_loc = urlparse(loc)
+        if p_loc.scheme != "https" or p_loc.hostname not in allowed_hop_hosts:
+            harvested = _harvest_pomerium_cookies(client.cookies, base_host)
+            if harvested:
+                break
+            raise SilentSSOFailure(
+                f"pomerium step4: unexpected redirect host "
+                f"{p_loc.hostname!r}: {_redact_url(loc)}"
+            )
+        r = await client.get(loc)
+        st = r.status_code
+        if st == 403:
+            raise PomeriumCallbackDenied(
+                f"pomerium step4: access denied (403) on "
+                f"{p_loc.hostname!r}: {_redact_url(loc)}"
+            )
+        harvested = _harvest_pomerium_cookies(client.cookies, base_host)
+        if harvested:
+            break
+        if st not in (301, 302, 303, 307, 308):
+            break
+        nxt = r.headers.get("location", "") or ""
+        if not nxt:
+            break
+        loc = urljoin(loc, nxt)
+        hops += 1
+
+    # Step 5: final harvest.
+    harvested = _harvest_pomerium_cookies(client.cookies, base_host)
+    if not harvested:
+        raise SilentSSOFailure(
+            f"pomerium step5: no _pomerium cookie for {base_host!r} "
+            f"(final status={st})"
+        )
+
+    if refreshed_ms:
+        ms_session.absorb(refreshed_ms)
+    if ms_session.status == MSSessionAuth.STATUS_EXPIRED:
+        ms_session.mark_healthy()
+    cookie_auth.write_cookies(harvested)
+    return {
+        "perimeter": "pomerium",
+        "pomerium_cookies": harvested,
+        "oauth2_proxy_cookies": {},
+        "refreshed_ms_count": len(refreshed_ms),
+    }
+
+
 async def silent_sso_refresh(
     *, graylog_base: str, ms_session: "MSSessionAuth", cookie_auth: "CookieAuth",
+    allowed_sso_hosts: frozenset[str] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict:
     """Perform 4-step silent SSO and persist results to ms_session + cookie_auth.
 
-    Returns: dict with keys ``oauth2_proxy_cookies`` (dict[str, str]),
-                            ``refreshed_ms_count`` (int).
+    Supports both legacy oauth2-proxy and Pomerium perimeters (auto-detected
+    from the first redirect). Returns a dict with perimeter results:
+    ``oauth2_proxy_cookies`` + ``refreshed_ms_count`` for oauth2-proxy, or
+    ``perimeter="pomerium"`` + ``pomerium_cookies`` for Pomerium.
 
     Raises:
         MSSessionExpired: Microsoft returned HTML instead of redirect at step 2.
                           Caller should NOT retry; ms_session.status is set to expired.
-        SilentSSOFailure: Protocol violation (no Location, no code=, no _oauth2_proxy,
+        PerimeterUnsupported: Perimeter moved / untrusted SSO or IdP host.
+        SilentSSOFailure: Protocol violation (no Location, no code=, no cookie,
                           MS session has no cookies).
     """
+    base = graylog_base.rstrip("/")
     ms_cookies = ms_session.cookies()
     if not ms_cookies:
         raise SilentSSOFailure("ms_session has no cookies — bootstrap required")
 
     async with httpx.AsyncClient(
         follow_redirects=False, timeout=30, headers=_SILENT_SSO_HEADERS,
+        transport=transport,
     ) as client:
-        # STEP 1: trigger oauth2-proxy login
-        r = await client.get(f"{graylog_base}/oauth2/start", params={"rd": "/"})
+        # STEP 1: trigger oauth2-proxy login, auto-detecting Pomerium.
+        r = await client.get(f"{base}/oauth2/start", params={"rd": "/"})
+        raw_loc = r.headers.get("location", "") or ""
+        loc = urljoin(f"{base}/oauth2/start?rd=/", raw_loc) if raw_loc else ""
+        if _is_pomerium_signin_redirect(r.status_code, r.headers, loc):
+            return await _silent_pomerium_refresh(
+                client=client,
+                signin_url=loc,
+                graylog_base=base,
+                ms_session=ms_session,
+                cookie_auth=cookie_auth,
+                allowed_sso_hosts=allowed_sso_hosts,
+            )
+        if r.status_code in (401, 404):
+            r_root = await client.get(f"{base}/")
+            raw_root_loc = r_root.headers.get("location", "") or ""
+            root_loc = (
+                urljoin(f"{base}/", raw_root_loc) if raw_root_loc else ""
+            )
+            if _is_pomerium_signin_redirect(
+                r_root.status_code, r_root.headers, root_loc
+            ):
+                return await _silent_pomerium_refresh(
+                    client=client,
+                    signin_url=root_loc,
+                    graylog_base=base,
+                    ms_session=ms_session,
+                    cookie_auth=cookie_auth,
+                    allowed_sso_hosts=allowed_sso_hosts,
+                )
+            if r_root.status_code in (301, 302, 303, 307, 308):
+                raise PerimeterUnsupported(
+                    "step1: unsupported perimeter redirect: "
+                    f"{_redact_url(root_loc)}"
+                )
+            raise SilentSSOFailure(
+                f"step1: expected 302, got {r_root.status_code} "
+                f"(oauth2/start returned {r.status_code})"
+            )
         if r.status_code != 302:
             raise SilentSSOFailure(f"step1: expected 302, got {r.status_code}")
-        authorize_url = r.headers.get("location", "")
+        authorize_url = loc
         if not authorize_url:
             raise SilentSSOFailure("step1: no Location header")
 
@@ -520,15 +854,18 @@ async def silent_sso_refresh(
                 client.cookies.set(name, value, domain="." + ms_host.split(".", 1)[-1])
 
         r = await client.get(authorize_url, headers={**_SILENT_SSO_HEADERS,
-                                                       "Referer": f"{graylog_base}/"})
+                                                       "Referer": f"{base}/"})
         if r.status_code != 302:
             diagnosis = _diagnose_microsoft_html(r.text) if r.text.startswith("<") else \
                         f"non-redirect status={r.status_code}"
             ms_session.mark_expired(diagnosis)
             raise MSSessionExpired(diagnosis)
-        callback_url = r.headers.get("location", "")
+        callback_url = urljoin(
+            authorize_url, r.headers.get("location", "") or "")
         if "code=" not in callback_url:
-            raise SilentSSOFailure(f"step2: no code= in redirect: {callback_url[:200]}")
+            raise SilentSSOFailure(
+                f"step2: no code= in redirect: {_redact_url(callback_url)[:200]}"
+            )
 
         # Harvest refreshed MS cookies from Set-Cookie headers on step 2 response.
         refreshed_ms: dict[str, str] = {}
@@ -545,13 +882,14 @@ async def silent_sso_refresh(
         loc = callback_url
         while hops < 10:
             if loc.startswith("/"):
-                loc = f"{graylog_base}{loc}"
+                loc = urljoin(f"{base}/", loc)
             r = await client.get(loc)
             if r.status_code not in (301, 302, 303, 307, 308):
                 break
-            loc = r.headers.get("location", "")
-            if not loc:
+            next_loc = r.headers.get("location", "")
+            if not next_loc:
                 break
+            loc = urljoin(loc, next_loc)
             hops += 1
 
         # STEP 4: harvest _oauth2_proxy* cookies
@@ -605,6 +943,7 @@ class SilentSSORefresh:
         self.last_error: str | None = None
         self.refresh_count: int = 0
         self._expiry_alert_sent: bool = False
+        self._callback_denied: bool = False
         self._stop_event: asyncio.Event | None = None
 
     async def refresh_now(self) -> None:
@@ -633,6 +972,24 @@ class SilentSSORefresh:
             self.status = "expired"
             self.last_error = str(exc)
             await self._maybe_alert(str(exc))
+            return
+        except PerimeterUnsupported as exc:
+            self.status = "perimeter_unsupported"
+            self.last_error = str(exc)
+            try:
+                get_audit().log_event(
+                    "silent_sso_perimeter_unsupported", error=str(exc))
+            except Exception:
+                pass
+            return
+        except PomeriumCallbackDenied as exc:
+            self.status = "network_error"
+            self.last_error = str(exc)
+            self._callback_denied = True
+            try:
+                get_audit().log_event("silent_sso_failure", error=str(exc))
+            except Exception:
+                pass
             return
         except SilentSSOFailure as exc:
             self.status = "network_error"
@@ -666,6 +1023,7 @@ class SilentSSORefresh:
         self.last_error = None
         self.refresh_count += 1
         self._expiry_alert_sent = False  # latch reset on recovery
+        self._callback_denied = False  # clear callback-denied on recovery
         try:
             get_audit().log_event(
                 "silent_sso_refresh", result="ok",
@@ -731,14 +1089,17 @@ class SilentSSORefresh:
 
 
 def _is_signin_redirect(response) -> bool:
-    """Detect oauth2-proxy sign-in HTML response (returns 200, not 401).
+    """Detect oauth2-proxy/Pomerium sign-in response (returns 200, not 401).
 
     Uses cumulative signal: not JSON + is HTML + at least one marker.
     Spec §5.5.
     """
-    ct = (response.headers.get("Content-Type", "") or "").lower()
+    ct = (_header_get(
+        getattr(response, "headers", None), "Content-Type")).lower()
     if ct.startswith("application/json"):
         return False
+    if _is_pomerium_response(response):
+        return True
     if not ct.startswith("text/html"):
         return False
     body = (response.content or b"")[:2048].lower()
@@ -748,6 +1109,7 @@ def _is_signin_redirect(response) -> bool:
         b"microsoftonline.com",
         b"login.microsoftonline",
         b"/oauth2/start",
+        b"/.pomerium/sign_in",
     )
     return any(m in body for m in markers)
 
@@ -890,13 +1252,27 @@ def health_status() -> dict:
     if ms_block["status"] == MSSessionAuth.STATUS_EXPIRED:
         base.update({"status": "expired", "reason": "ms_session_expired"})
         return base
+    silent_sso = get_silent_sso()
+    if silent_sso.status == "perimeter_unsupported":
+        base.update({
+            "status": "degraded",
+            "reason": "perimeter_unsupported",
+            "last_error": silent_sso.last_error,
+        })
+        return base
+    if silent_sso._callback_denied:
+        base.update({
+            "status": "degraded",
+            "reason": "pomerium_callback_denied",
+            "last_error": silent_sso.last_error,
+        })
+        return base
     if not auth._cookies_snapshot():
         # Silent SSO running but hasn't yet produced first cookie
         base.update({"status": "pending", "reason": "awaiting_first_refresh"})
         return base
     # The refresher can stop without flipping any status (dead thread, hung
     # iteration); a refresh older than 3 intervals means the cookie is aging out.
-    silent_sso = get_silent_sso()
     last = silent_sso.last_refresh_at
     if last is not None and (
         datetime.now(timezone.utc) - last
@@ -1591,9 +1967,10 @@ async def _stream_csv_to_tempfile(
         "GET", _SEARCH_UNIVERSAL_CSV, auth=auth, params=params,
         accept="text/csv", timeout=timeout_s,
     ) as response:
-        # If proxy fed us sign-in HTML on stream — detect on first chunk
+        # If proxy fed us sign-in HTML/Pomerium redirect on stream — detect
+        # before reading the body into the temp CSV.
         ct = (response.headers.get("Content-Type", "") or "").lower()
-        if ct.startswith("text/html"):
+        if ct.startswith("text/html") or _is_pomerium_response(response):
             raise SessionExpired(
                 "oauth2-proxy returned sign-in HTML — silent SSO refresh likely failed. "
                 "Check /health for ms_session.status; re-bootstrap via "

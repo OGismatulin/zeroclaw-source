@@ -36,8 +36,7 @@ NOT_CONNECTED = (
     "forward the link and code to the user verbatim."
 )
 UNAVAILABLE = (
-    "Microsoft 365 is temporarily unavailable ({detail}). This is the connector "
-    "server, not the user's account. Retry at most once."
+    "Microsoft 365 is temporarily unavailable. Retry at most once."
 )
 CHAT_READ_PAGE_SIZE = 25
 CHAT_READ_MAX_PAGES = 10
@@ -225,15 +224,21 @@ def _call_upstream(key: str, name: str, args: Mapping[str, Any],
                 tok.access_token(key, force_refresh=True), "tools/call", params, rid)
     except tok.NeedsLogin as exc:
         return _text(f"{NOT_CONNECTED} Reason: {exc}", True)
-    except tok.TransientError as exc:
-        _log("m365_upstream_unavailable", key, exc)
-        return _text(UNAVAILABLE.format(detail=str(exc)), True)
-    if code != 200 or message is None:
+    except (tok.TransientError, KeyError, TypeError, ValueError, OSError) as exc:
+        _log("m365_upstream_unavailable", key, type(exc).__name__)
+        return _text(UNAVAILABLE, True)
+    if code != 200 or not isinstance(message, dict):
         _log("m365_upstream_unavailable", key, code)
-        return _text(UNAVAILABLE.format(detail=f"HTTP {code}"), True)
+        return _text(UNAVAILABLE, True)
     if "error" in message:
-        return _text(f"Microsoft 365 error: {message['error'].get('message', '')}"[:2000], True)
-    result: dict[str, Any] = message["result"]
+        error = message["error"]
+        if not isinstance(error, Mapping):
+            return _text(UNAVAILABLE, True)
+        return _text(f"Microsoft 365 error: {error.get('message', '')}"[:2000], True)
+    result = message.get("result")
+    if not isinstance(result, dict):
+        _log("m365_upstream_unavailable", key, "invalid_result")
+        return _text(UNAVAILABLE, True)
     return result
 
 
@@ -288,7 +293,8 @@ def _iso(moment: datetime.datetime, *, up: bool = False) -> str:
 
 
 def _message(item: Mapping[str, Any], source: str) -> dict[str, Any]:
-    sender = item.get("from")
+    sender_raw = item.get("from")
+    sender = sender_raw
     email = None
     if isinstance(sender, dict):
         email = sender.get("email")
@@ -298,6 +304,20 @@ def _message(item: Mapping[str, Any], source: str) -> dict[str, Any]:
            "uri": item.get("uri"), "source": source}
     if email:
         out["email"] = email
+    web_url = item.get("webUrl")
+    if isinstance(web_url, str) and web_url:
+        out["webUrl"] = web_url
+    modified = item.get("lastModifiedDateTime")
+    if isinstance(modified, str) and modified:
+        out["lastModifiedDateTime"] = modified
+    if isinstance(sender_raw, dict):
+        nested = sender_raw.get("user")
+        candidates = [sender_raw.get("id"), sender_raw.get("userId"),
+                      nested.get("id") if isinstance(nested, dict) else None]
+        for candidate in candidates:
+            if isinstance(candidate, str) and candidate:
+                out["authorId"] = candidate
+                break
     return out
 
 

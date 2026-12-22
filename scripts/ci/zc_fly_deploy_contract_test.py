@@ -21,7 +21,7 @@ SHARED_PREPARATION = (
     "Prepare Fly CLI compatibility",
 )
 MARKER = "[manual-digest-deploy-20261031]"
-PIN = "f5728205bad6a4b19f1057e278b676b8a9ccd87b"
+PIN = "8c0283ceb36e2919cee503222164b1ba0804c305"
 DIGEST = "sha256:" + "a" * 64
 CHILD = "sha256:" + "b" * 64
 SHA = "c" * 40
@@ -197,8 +197,8 @@ def require_contract(workflow):
     pin = script("Verify pinned integration code", workflow)
     require(
         PIN in pin
-        and "802bd1ae071544e57760e640dd4ec22d5dfc231c26cd7c022e5c0e66ccf1e1f5" in pin
-        and "d468d29221dcf01333e67a5b2e47e6460669dd6a311244e923c3a14959d5c88e" in pin,
+        and "e3bf844b01632bbd9c4b83ecc198e9af9217574de86540061502034c9bb6c654" in pin
+        and "5a35ce5090da70f9a4808288fe9d57447baf79cac56d180bfd838a5bc39f4057" in pin,
         "preflight integrity checks changed",
     )
     artifact = step("Download exact build digest artifact", workflow)
