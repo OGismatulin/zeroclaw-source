@@ -5,7 +5,7 @@
 # hand-authored native-V3 config boots and resolves the boot-provider
 # deterministically from [providers.models.opencode.go].
 #
-# Secret placeholders __ZEROCLAW_BEARER_TOKEN__ / __ZEROCLAW_WEBHOOK_SECRET__
+# Secret placeholder tokens (bearer token / webhook secret)
 # are substituted by the entrypoint/init sed at deploy time. api_key = "" stays
 # empty everywhere (credentials resolve through env / Fly secrets), so a
 # provider-specific placeholder never leaks to another provider.
@@ -514,7 +514,7 @@ Authorization = "Bearer __CODEMAP_API_KEY__"
 
 # codemap: remote code-index MCP over the internet (Fly iad -> Hetzner EU).
 # graph of the Lalafo monorepa (graphify). Bearer secret is seeded from
-# CODEMAP_API_KEY via the __CODEMAP_API_KEY__ placeholder (no env-subst in
+# CODEMAP_API_KEY placeholder (no env-subst in
 # MCP headers — mcp_transport.rs). Design: docs/superpowers/specs/2026-07-06-*.
 [[mcp.servers]]
 name = "codemap"

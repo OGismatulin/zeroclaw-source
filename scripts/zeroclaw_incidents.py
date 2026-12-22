@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from collections import Counter
+from contextlib import closing
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -975,11 +976,13 @@ def command_head(command: object) -> str | None:
         return None
     first = _WORKSPACE_ABS_RE.sub("", parts[0])
     if first in ("python3", "python") and len(parts) > 1:
+        if parts[1] == "-c":
+            return _scrub(f"{first} -c")[:MAX_DETAIL_CHARS]
         head = _WORKSPACE_ABS_RE.sub("", parts[1])
         if len(parts) > 2 and len(parts[2]) <= 24 and _SUBCOMMAND_RE.match(parts[2]):
             head = f"{head} {parts[2]}"
-        return head[:MAX_DETAIL_CHARS]
-    return first[:MAX_DETAIL_CHARS]
+        return _scrub(head)[:MAX_DETAIL_CHARS]
+    return _scrub(first)[:MAX_DETAIL_CHARS]
 
 
 def _tool_arguments(attrs: dict) -> dict:
@@ -1089,7 +1092,7 @@ class EpisodeTracker:
                 "output_tokens": 0, "models": set(), "tools": Counter(), "skills": set(),
                 "commands": [], "adhoc_paths": set(), "adhoc_scripts": 0,
                 "failed_calls": [], "final": None, "legacy_final": None,
-                "legacy_final_chars": 0, "qa_answer": None, "qa_conflict": False, "cancelled": False,
+                "legacy_final_chars": None, "qa_answer": None, "qa_conflict": False, "cancelled": False,
                 "error": False, "drift": False, "legacy_webhook_request": False,
             }
         ep["first"] = min(ep["first"], stamp)
@@ -1155,7 +1158,7 @@ class EpisodeTracker:
             attrs = row.get("payload") or row.get("attributes") or {}
             text = attrs.get("text") if isinstance(attrs, dict) else None
             target["legacy_final"] = "answered"
-            target["legacy_final_chars"] = len(text.strip()) if isinstance(text, str) else 0
+            target["legacy_final_chars"] = len(text.strip()) if isinstance(text, str) else None
             if qa_unambiguous:
                 self._answer(target, text)
 
@@ -1247,7 +1250,11 @@ class EpisodeTracker:
             if pending["final"] is not None and (target["final"] is None or not target["final"]):
                 target["final"] = pending["final"]
             target["legacy_final"] = target["legacy_final"] or pending["legacy_final"]
-            target["legacy_final_chars"] = max(target["legacy_final_chars"], pending["legacy_final_chars"])
+            legacy_chars = [
+                value for value in (target["legacy_final_chars"], pending["legacy_final_chars"])
+                if value is not None
+            ]
+            target["legacy_final_chars"] = max(legacy_chars) if legacy_chars else None
             if pending["qa_conflict"] or (pending["qa_answer"] and target["qa_answer"]
                     and pending["qa_answer"] != target["qa_answer"]):
                 target["qa_answer"], target["qa_conflict"] = None, True
@@ -1301,6 +1308,9 @@ class EpisodeTracker:
             for call in calls
         ]
         gate_count = sum(gated)
+        non_gate = [(call, gate) for call, gate in zip(calls, gated) if not gate]
+        gate_only = [(call, gate) for call, gate in zip(calls, gated) if gate]
+        selected = (non_gate + gate_only)[:EPISODE_MAX_FAILURES]
         failures = [
             {
                 "tool": call["tool"], "error": call["error"], "near_skill": call["near_skill"],
@@ -1308,11 +1318,19 @@ class EpisodeTracker:
                 "policy_reason": call["policy_reason"], "blocked_command": call["blocked_command"],
                 "command": command_head(self._commands.get(call["call_id"] or "")),
             }
-            for call, gate in zip(calls[:EPISODE_MAX_FAILURES], gated)
+            for call, gate in selected
         ]
         evicted = self._earliest is not None and (
             ep["first"] - self._earliest
         ).total_seconds() <= EPISODE_EVICTION_SLACK_SECS
+        if ep["final"]:
+            final_chars = ep["final"]
+        elif ep["legacy_final_chars"]:
+            final_chars = ep["legacy_final_chars"]
+        elif ep["final"] is not None:
+            final_chars = ep["final"]
+        else:
+            final_chars = ep["legacy_final_chars"]
         return {
             "kind": "episode", "id": ep["id"], "user": self._user,
             "origin": origin, "origin_ref": ref, "session_key": ep["session_key"],
@@ -1324,7 +1342,7 @@ class EpisodeTracker:
             "commands": ep["commands"], "adhoc_scripts": ep["adhoc_scripts"],
             "failure_count": len(gated) - gate_count, "gate_count": gate_count,
             "failures": failures, "outcome": outcome,
-            "final_chars": ep["final"] or ep["legacy_final_chars"], "drift": ep["drift"],
+            "final_chars": final_chars, "drift": ep["drift"],
             "start_maybe_evicted": evicted,
         }
 
@@ -1351,7 +1369,7 @@ def _question_rows(db: Path, starts: list[datetime], exact: Mapping[str, str] | 
     deadline = time.monotonic() + QUESTION_READ_SECS
     for attempt in range(2):
         try:
-            with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.1) as conn:
+            with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as conn:
                 conn.execute("PRAGMA query_only=ON")
                 conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
                 rows = conn.execute(
@@ -1852,12 +1870,7 @@ def sweep(
                     errors.append(f"questions: {type(exc).__name__}")
             receipt["qa"] = {"users": sorted(question_users), "ok": qa_ok, "malformed": qa_malformed}
             out_dir.mkdir(parents=True, exist_ok=True)
-            day = now.astimezone(tz).date().isoformat()
-            try:
-                with (out_dir / f"{day}.jsonl").open("a", encoding="utf-8") as handle:
-                    handle.write(json.dumps(receipt, ensure_ascii=False, sort_keys=True) + "\n")
-            except OSError as exc:
-                errors.append(f"receipt: {type(exc).__name__}")
+            receipt_day = now.astimezone(tz).date().isoformat()
             cutoff = (now.astimezone(tz).date() - timedelta(days=retention_days)).isoformat()
             for path in out_dir.glob("*.jsonl"):
                 if path.stem < cutoff:
@@ -1875,14 +1888,20 @@ def sweep(
                     except OSError:
                         errors.append(f"prune {path.name}")
             today = now.astimezone(tz).date()
-            for day in (today - timedelta(days=1), today):
+            for coverage_day in (today - timedelta(days=1), today):
                 try:
-                    write_episode_coverage(data_root, day, now, timezone_name=timezone_name)
+                    write_episode_coverage(data_root, coverage_day, now, timezone_name=timezone_name,
+                                           extra_receipt=receipt)
                     if question_users:
-                        write_question_coverage(data_root, day, now, question_users,
-                                                timezone_name=timezone_name)
+                        write_question_coverage(data_root, coverage_day, now, question_users,
+                                                timezone_name=timezone_name, extra_receipt=receipt)
                 except Exception as exc:
-                    errors.append(f"coverage {day.isoformat()}: {type(exc).__name__}")
+                    errors.append(f"coverage {coverage_day.isoformat()}: {type(exc).__name__}")
+            try:
+                with (out_dir / f"{receipt_day}.jsonl").open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(receipt, ensure_ascii=False, sort_keys=True) + "\n")
+            except OSError as exc:
+                errors.append(f"receipt: {type(exc).__name__}")
         except OSError as exc:  # e.g. out_dir exists as a non-directory
             errors.append(f"mkdir: {type(exc).__name__}")
     return receipt
@@ -2041,6 +2060,42 @@ def resolve_test_users(env: Mapping[str, str] | None = None) -> frozenset[str]:
     if raw is None:
         return DEFAULT_TEST_USERS
     return frozenset(part.strip() for part in raw.split(",") if part.strip())
+
+
+def _completeness_for_window(
+    data_root: Path,
+    start_utc: datetime,
+    end_utc: datetime,
+    *,
+    timezone_name: str = DEFAULT_TIMEZONE,
+    sweep_interval_secs: float = DEFAULT_SWEEP_INTERVAL_SECS,
+    now: datetime | None = None,
+    test_users: frozenset[str] | None = None,
+    extra_receipt: dict | None = None,
+) -> tuple[str, list[str]]:
+    skip = test_users if test_users is not None else resolve_test_users()
+    tz = ZoneInfo(timezone_name)
+    first = start_utc.astimezone(tz).date()
+    last = end_utc.astimezone(tz).date()
+    receipts: list[tuple[datetime, dict]] = []
+    for offset in range((last - first).days + 1):
+        day = first + timedelta(days=offset)
+        path = snapshot_dir(data_root) / f"{day.isoformat()}.jsonl"
+        for row in _json_lines(path):
+            if row.get("kind") != "sweep":
+                continue
+            ts = _parse_ts(row.get("ts"))
+            if ts is None or ts < start_utc or ts > end_utc:
+                continue
+            receipts.append((ts, row))
+    if extra_receipt is not None:
+        extra_ts = _parse_ts(extra_receipt.get("ts"))
+        if extra_ts is not None and start_utc <= extra_ts <= end_utc:
+            receipts.append((extra_ts, extra_receipt))
+    observed_until = min(end_utc, now or datetime.now(timezone.utc))
+    return _completeness(
+        receipts, start_utc, observed_until, sweep_interval_secs, tz, skip_users=skip
+    )
 
 
 def _completeness(
@@ -2521,17 +2576,19 @@ def build_digest(
 
 
 def write_episode_coverage(
-    data_root: Path, day, now: datetime, *, timezone_name: str = DEFAULT_TIMEZONE
+    data_root: Path, day, now: datetime, *, timezone_name: str = DEFAULT_TIMEZONE,
+    extra_receipt: dict | None = None,
 ) -> dict:
     tz = ZoneInfo(timezone_name)
     start = datetime(day.year, day.month, day.day, tzinfo=tz).astimezone(timezone.utc)
-    digest = build_digest(
-        data_root, start, start + timedelta(days=1), timezone_name=timezone_name, now=now
+    state, reasons = _completeness_for_window(
+        data_root, start, start + timedelta(days=1), timezone_name=timezone_name,
+        now=now, extra_receipt=extra_receipt,
     )
     payload = {
         "day": day.isoformat(),
-        "state": digest.state,
-        "reasons": digest.reasons,
+        "state": state,
+        "reasons": reasons,
         "computed_at": _utc_iso(now),
     }
     out = episodes_dir(data_root)
@@ -2544,11 +2601,14 @@ def write_episode_coverage(
 
 
 def write_question_coverage(data_root: Path, day, now: datetime, users: frozenset[str],
-                            *, timezone_name: str = DEFAULT_TIMEZONE) -> dict:
+                            *, timezone_name: str = DEFAULT_TIMEZONE,
+                            extra_receipt: dict | None = None) -> dict:
     tz = ZoneInfo(timezone_name)
     start = datetime(day.year, day.month, day.day, tzinfo=tz).astimezone(timezone.utc)
     end = start + timedelta(days=1)
     receipt_rows = _json_lines(snapshot_dir(data_root) / f"{day.isoformat()}.jsonl")
+    if extra_receipt is not None:
+        receipt_rows.append(extra_receipt)
     receipts = []
     malformed_by_user: Counter[str] = Counter()
     for row in receipt_rows:

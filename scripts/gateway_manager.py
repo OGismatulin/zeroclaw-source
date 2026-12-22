@@ -544,6 +544,8 @@ class DaemonCapacityError(RuntimeError):
 REQUEST_CONTEXT_USER_ID_PATTERN = re.compile(r"(?m)^- user_id:\s*(\d+)\s*$")
 
 MAX_UPLOAD_SIZE = 20 * 1024 * 1024  # 20 MB — Telegram Bot API getFile limit
+MAX_UPLOAD_FRAMING_SIZE = 64 * 1024
+MAX_UPLOAD_REQUEST_SIZE = MAX_UPLOAD_SIZE + MAX_UPLOAD_FRAMING_SIZE
 
 # Bumped whenever the per-user config layout changes so existing on-disk
 # configs are cut over to the latest template on next spawn. v3-1 = native
@@ -755,7 +757,16 @@ MAX_UPLOAD_SIZE = 20 * 1024 * 1024  # 20 MB — Telegram Bot API getFile limit
 # v3-73 = GPT-6.1 Sol replaces GPT-6 Sol (codex_coder, codex_sol, fallbacks, windows).
 # v3-95 = GPT-6.2 Sol replaces GPT-6.1 Sol; GPT-6.2 Astra added (fallback, default window).
 # v3-97 = GPT-6.3 Astra replaces GPT-6.2 Astra; chat default -> opencode.go (fallback openai.codex).
-CURRENT_CONFIG_MARKER = "v3-97"
+# v3-98 = template comments no longer name secret placeholders (backlog 38).
+CURRENT_CONFIG_MARKER = "v3-98"
+
+MAX_HTTP_THREADS = 64
+BODY_READ_DEADLINE_SECS = 120.0
+_BODY_READ_CHUNK_SIZE = 64 * 1024
+
+
+class _BodyReadDeadlineError(TimeoutError):
+    """Request body read exceeded its overall deadline."""
 
 
 def sanitize_filename(filename: str) -> str:
@@ -833,12 +844,38 @@ class ManagerSettings:
     child_host: str = "127.0.0.1"
     request_timeout_secs: float = 30.0
     max_instances: int = 10
+    max_http_threads: int = MAX_HTTP_THREADS
+    body_read_deadline_secs: float = BODY_READ_DEADLINE_SECS
 
     @classmethod
     def from_env(cls) -> ManagerSettings:
         request_timeout = os.getenv("ZEROCLAW_MANAGER_REQUEST_TIMEOUT_SECS")
         if request_timeout is None:
             request_timeout = os.getenv("ZEROCLAW_GATEWAY_TIMEOUT_SECS", "30")
+        try:
+            max_http_threads = int(
+                os.getenv(
+                    "ZEROCLAW_MANAGER_MAX_HTTP_THREADS", str(MAX_HTTP_THREADS)
+                )
+            )
+        except ValueError:
+            max_http_threads = MAX_HTTP_THREADS
+        if max_http_threads <= 0:
+            max_http_threads = MAX_HTTP_THREADS
+        try:
+            body_read_deadline_secs = float(
+                os.getenv(
+                    "ZEROCLAW_MANAGER_BODY_READ_DEADLINE_SECS",
+                    str(BODY_READ_DEADLINE_SECS),
+                )
+            )
+        except ValueError:
+            body_read_deadline_secs = BODY_READ_DEADLINE_SECS
+        if (
+            not math.isfinite(body_read_deadline_secs)
+            or body_read_deadline_secs <= 0
+        ):
+            body_read_deadline_secs = BODY_READ_DEADLINE_SECS
         return cls(
             data_root=Path(os.getenv("ZEROCLAW_DATA_ROOT", "/zeroclaw-data")),
             webhook_secret=os.getenv("ZEROCLAW_WEBHOOK_SECRET"),
@@ -850,6 +887,8 @@ class ManagerSettings:
             max_instances=int(
                 os.getenv("ZEROCLAW_MANAGER_MAX_INSTANCES", "10")
             ),
+            max_http_threads=max_http_threads,
+            body_read_deadline_secs=body_read_deadline_secs,
         )
 
     @property
@@ -1658,6 +1697,20 @@ WaitUntilHealthy = Callable[[int, subprocess.Popen[str] | None], None]
 ForwardWebhook = Callable[[DaemonInstance], tuple[int, dict[str, object]]]
 
 
+def _process_definitely_dead(instance: DaemonInstance) -> bool:
+    if instance.process is not None:
+        return instance.process.poll() is not None
+    if instance.pid > 0:
+        try:
+            os.kill(instance.pid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        return False
+    return False
+
+
 class GatewayRegistry:
     def __init__(
         self,
@@ -1713,10 +1766,16 @@ class GatewayRegistry:
 
         if old_instance is None:
             with self._global_lock:
-                if len(self._instances) >= self.settings.max_instances:
-                    raise DaemonCapacityError(
-                        f"max instances reached ({self.settings.max_instances})"
-                    )
+                at_capacity = len(self._instances) >= self.settings.max_instances
+            if at_capacity:
+                self.prune_removed_dead_instances(
+                    exclude_user=user_key, fast_only=False
+                )
+                with self._global_lock:
+                    if len(self._instances) >= self.settings.max_instances:
+                        raise DaemonCapacityError(
+                            f"max instances reached ({self.settings.max_instances})"
+                        )
 
         # Port resolution: read from existing config, or allocate new
         existing_port = self._read_port_from_config(user_key)
@@ -2035,7 +2094,49 @@ class GatewayRegistry:
                 self._stop_instance_unlocked(user_key)
 
     def active_instances(self) -> int:
+        self.prune_removed_dead_instances(fast_only=True)
         return len(self._instances)
+
+    def prune_removed_dead_instances(
+        self, *, exclude_user: str | None = None, fast_only: bool = False
+    ) -> list[str]:
+        """Drop dead daemon entries whose user workspace directory is gone."""
+        with self._global_lock:
+            candidates = [
+                (user_key, instance)
+                for user_key, instance in self._instances.items()
+                if user_key != exclude_user
+                and not instance.workspace_root.exists()
+            ]
+        removed: list[str] = []
+        for user_key, instance in candidates:
+            user_lock = self._get_user_lock(user_key)
+            if not user_lock.acquire(blocking=False):
+                continue
+            try:
+                if instance.workspace_root.exists():
+                    continue
+                if instance.process is not None or instance.pid > 0:
+                    dead = _process_definitely_dead(instance)
+                elif fast_only:
+                    dead = False
+                else:
+                    dead = not self._probe_port_health(instance.port)
+                if not dead:
+                    continue
+                with self._global_lock:
+                    if self._instances.get(user_key) is instance:
+                        del self._instances[user_key]
+                        removed.append(user_key)
+            finally:
+                user_lock.release()
+        if removed:
+            print(
+                "[gateway-manager] pruned dead instance(s) for removed "
+                f"workspace(s): {', '.join(removed)}",
+                flush=True,
+            )
+        return removed
 
     @staticmethod
     def _is_alive(instance: DaemonInstance) -> bool:
@@ -2926,6 +3027,8 @@ class GatewayManagerServer:
             return self.handle_upload_rejection(status_code=400)
 
         file_data: bytes = parsed["file_data"]  # type: ignore[assignment]
+        if len(file_data) > MAX_UPLOAD_SIZE:
+            return self.handle_upload_rejection(status_code=413)
         original_name: str = parsed["filename"]  # type: ignore[assignment]
         mime_type: str = parsed["mime_type"]  # type: ignore[assignment]
 
@@ -3285,6 +3388,13 @@ def _consume_mcp_connect_failure(
     post_notify(int(operator_user_id), message)
 
 
+def _notifier_is_alive(notifier: Any) -> bool:
+    is_alive = getattr(notifier, "is_alive", None)
+    if not callable(is_alive):
+        return True
+    return bool(is_alive())
+
+
 class _SharedNotifiers:
     """One ProgressNotifier per daemon while any request of its user is in flight.
 
@@ -3294,33 +3404,72 @@ class _SharedNotifiers:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        # key -> [notifier, refs, stopped event or None while running]
+        # key -> [notifier, refs, stopped event, private_refs, group_refs]
         self._live: dict[str, list[Any]] = {}
 
+    @staticmethod
+    def _sync_active_sessions(entry: list[Any]) -> None:
+        setter = getattr(entry[0], "set_active_sessions", None)
+        if callable(setter):
+            setter(private_refs=entry[3], group_refs=entry[4])
+
     def acquire(
-        self, key: str, factory: Callable[[], "ProgressNotifier"]
+        self,
+        key: str,
+        factory: Callable[[], "ProgressNotifier"],
+        *,
+        is_private: bool | None = None,
     ) -> "ProgressNotifier":
         while True:
             with self._lock:
                 entry = self._live.get(key)
+                if (
+                    entry is not None
+                    and entry[2] is None
+                    and not _notifier_is_alive(entry[0])
+                ):
+                    entry[2] = threading.Event()
+                    entry[2].set()
+                    del self._live[key]
+                    entry = None
                 if entry is None:
                     notifier = factory()
                     notifier.start()
-                    entry = self._live[key] = [notifier, 0, None]
+                    entry = self._live[key] = [notifier, 0, None, 0, 0]
                 if entry[2] is None:
                     entry[1] += 1
+                    if is_private is True:
+                        entry[3] += 1
+                    elif is_private is False:
+                        entry[4] += 1
+                    if is_private is not None:
+                        self._sync_active_sessions(entry)
                     return entry[0]
                 stopping = entry[2]
             # A second reader would resend the events the draining one still reads.
             stopping.wait(5.0)
 
-    def release(self, key: str) -> None:
+    def release(
+        self,
+        key: str,
+        notifier: Any = None,
+        *,
+        is_private: bool | None = None,
+    ) -> None:
         with self._lock:
             entry = self._live.get(key)
             if entry is None or entry[2] is not None:
                 return
+            if notifier is not None and entry[0] is not notifier:
+                return
             entry[1] -= 1
+            if is_private is True:
+                entry[3] = max(0, entry[3] - 1)
+            elif is_private is False:
+                entry[4] = max(0, entry[4] - 1)
             if entry[1] > 0:
+                if is_private is not None:
+                    self._sync_active_sessions(entry)
                 return
             entry[2] = threading.Event()
         try:
@@ -3469,6 +3618,8 @@ class ProgressNotifier:
         private_session: bool = True,
     ) -> None:
         self.private_session = private_session
+        self._session_lock = threading.Lock()
+        self._shared_session_counts: tuple[int, int] | None = None
         self.trace_path = trace_path
         self.user_id = user_id
         self.notify_url = notify_url
@@ -3486,6 +3637,7 @@ class ProgressNotifier:
         # daemon has already appended the first events for the current turn.
         self._started_at = datetime.now(timezone.utc)
         self._stop = threading.Event()
+        self._exited = threading.Event()
         self._thread: threading.Thread | None = None
         # Track last send to enforce _MIN_SEND_INTERVAL_SECS. Initialize to
         # -inf so the first flush is never rate-limited.
@@ -3502,10 +3654,55 @@ class ProgressNotifier:
         self._thread = threading.Thread(target=self._monitor, daemon=True)
         self._thread.start()
 
+    def set_active_sessions(self, *, private_refs: int, group_refs: int) -> None:
+        with self._session_lock:
+            self._shared_session_counts = (private_refs, group_refs)
+            self.private_session = private_refs > 0 and group_refs == 0
+
+    @staticmethod
+    def _event_session_is_private(event: dict[str, object]) -> bool | None:
+        if not isinstance(event, dict):
+            return None
+        payload = event.get("payload")
+        sid = payload.get("session_id") if isinstance(payload, dict) else None
+        if not (isinstance(sid, str) and sid.strip()):
+            zeroclaw = event.get("zeroclaw")
+            sid = (
+                zeroclaw.get("session_key") if isinstance(zeroclaw, dict) else None
+            )
+        if not (isinstance(sid, str) and sid.strip()):
+            sid = event.get("session_id")
+        if isinstance(sid, str) and sid.strip():
+            return sid.strip().startswith("tg_user_")
+        return None
+
+    def _allow_private_ui(
+        self, event: dict[str, object] | None = None
+    ) -> tuple[bool, str]:
+        if event is not None:
+            explicit = self._event_session_is_private(event)
+            if explicit is not None:
+                return (True, "ok") if explicit else (False, "group")
+        with self._session_lock:
+            counts = self._shared_session_counts
+            if counts is not None:
+                private_refs, group_refs = counts
+                allowed = private_refs > 0 and group_refs == 0
+                return (True, "ok") if allowed else (False, "group")
+            private_session = self.private_session
+        return (True, "ok") if private_session else (False, "group")
+
     def stop(self) -> None:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=2.0)
+
+    def is_alive(self) -> bool:
+        return (
+            not self._exited.is_set()
+            and self._thread is not None
+            and self._thread.is_alive()
+        )
 
     def _reopen_if_rolled(
         self, f: TextIO, stats: dict[str, int]
@@ -3533,278 +3730,285 @@ class ProgressNotifier:
         return f, True
 
     def _monitor(self) -> None:
-        for _ in range(50):
-            if self._stop.is_set():
-                return
-            if self.trace_path.exists():
-                break
-            time.sleep(0.1)
+        try:
+            for _ in range(50):
+                if self._stop.is_set():
+                    return
+                if self.trace_path.exists():
+                    break
+                time.sleep(0.1)
 
-        if not self.trace_path.exists():
+            if not self.trace_path.exists():
+                print(
+                    f"[ProgressNotifier] monitor exit early: trace not found "
+                    f"user={self.user_id} path={self.trace_path}",
+                    flush=True,
+                )
+                return
+
+            f: TextIO = open(self.trace_path, encoding="utf-8")
+            # Dedup seen events by id across reopens. Rust rolling trim creates a
+            # new inode on every trim_to_last_entries(); we re-read the new file
+            # from offset 0 and skip events we've already processed. Bounded LRU
+            # (5000 > typical 500-entry cap × 10x).
+            seen_ids: deque[str] = deque(maxlen=5000)
+            seen_set: set[str] = set()
             print(
-                f"[ProgressNotifier] monitor exit early: trace not found "
-                f"user={self.user_id} path={self.trace_path}",
+                f"[ProgressNotifier] monitor started user={self.user_id} "
+                f"since={self._started_at.isoformat()} offset={f.tell()}",
                 flush=True,
             )
-            return
+            # FIFO queue per tool — parallel tool_call_starts and their
+            # tool_call_results arrive in matching order, so popleft() pairs
+            # the correct arguments with each result.
+            pending_starts: dict[str, deque[str]] = {}
+            buffer: list[_ToolEvent] = []
+            empty_reads = 0
+            state = {"last_activity": time.monotonic(), "watchdog_fired": False}
+            # Diagnostic counters — printed at monitor exit so we can correlate
+            # per-turn behaviour from fly logs.
+            stats = {
+                "events": 0,
+                "tool_results": 0,
+                "flush_sent": 0,
+                "flush_rate_limited": 0,
+                "reopens": 0,
+                "dedup_skips": 0,
+            }
 
-        f: TextIO = open(self.trace_path, encoding="utf-8")
-        # Dedup seen events by id across reopens. Rust rolling trim creates a
-        # new inode on every trim_to_last_entries(); we re-read the new file
-        # from offset 0 and skip events we've already processed. Bounded LRU
-        # (5000 > typical 500-entry cap × 10x).
-        seen_ids: deque[str] = deque(maxlen=5000)
-        seen_set: set[str] = set()
-        print(
-            f"[ProgressNotifier] monitor started user={self.user_id} "
-            f"since={self._started_at.isoformat()} offset={f.tell()}",
-            flush=True,
-        )
-        # FIFO queue per tool — parallel tool_call_starts and their
-        # tool_call_results arrive in matching order, so popleft() pairs
-        # the correct arguments with each result.
-        pending_starts: dict[str, deque[str]] = {}
-        buffer: list[_ToolEvent] = []
-        empty_reads = 0
-        state = {"last_activity": time.monotonic(), "watchdog_fired": False}
-        # Diagnostic counters — printed at monitor exit so we can correlate
-        # per-turn behaviour from fly logs.
-        stats = {
-            "events": 0,
-            "tool_results": 0,
-            "flush_sent": 0,
-            "flush_rate_limited": 0,
-            "reopens": 0,
-            "dedup_skips": 0,
-        }
+            def mark_activity() -> None:
+                state["last_activity"] = time.monotonic()
+                state["watchdog_fired"] = False
 
-        def mark_activity() -> None:
-            state["last_activity"] = time.monotonic()
-            state["watchdog_fired"] = False
+            try:
+                # stop() fires only after forward_webhook_to_child() returns,
+                # which means daemon already serialized the webhook response
+                # and every record_event for this turn has been fdatasync'd.
+                # So drain = one pass over current fd + one reopen if trim
+                # rolled the inode. No sleep, no retries.
+                drain_reopened = False
+                while True:
+                    stopping = self._stop.is_set()
+                    self._flush_pending_plan(
+                        now=time.monotonic(), force=False, log_deferred=False
+                    )
 
-        try:
-            # stop() fires only after forward_webhook_to_child() returns,
-            # which means daemon already serialized the webhook response
-            # and every record_event for this turn has been fdatasync'd.
-            # So drain = one pass over current fd + one reopen if trim
-            # rolled the inode. No sleep, no retries.
-            drain_reopened = False
-            while True:
-                stopping = self._stop.is_set()
-                self._flush_pending_plan(
-                    now=time.monotonic(), force=False, log_deferred=False
-                )
+                    line = f.readline()
+                    if not line:
+                        if stopping:
+                            if drain_reopened:
+                                break
+                            try:
+                                f, drain_reopened = self._reopen_if_rolled(
+                                    f, stats
+                                )
+                            except OSError:
+                                break
+                            if not drain_reopened:
+                                break
+                            continue
 
-                line = f.readline()
-                if not line:
-                    if stopping:
-                        if drain_reopened:
-                            break
-                        try:
-                            f, drain_reopened = self._reopen_if_rolled(
-                                f, stats
-                            )
-                        except OSError:
-                            break
-                        if not drain_reopened:
-                            break
+                        if (
+                            not state["watchdog_fired"]
+                            and (time.monotonic() - state["last_activity"])
+                            > self._WATCHDOG_THRESHOLD_SECS
+                        ):
+                            if buffer:
+                                self._flush_buffer(buffer)
+                                buffer = []
+                            self._send_notify("<b>Статус:</b> всё ещё думаю...")
+                            state["watchdog_fired"] = True
+
+                        empty_reads += 1
+                        if empty_reads % 3 == 0:
+                            try:
+                                f, _ = self._reopen_if_rolled(f, stats)
+                            except OSError:
+                                return
+                        self._stop.wait(0.2)
+                        continue
+                    empty_reads = 0
+
+                    line = line.strip()
+                    if not line:
                         continue
 
-                    if (
-                        not state["watchdog_fired"]
-                        and (time.monotonic() - state["last_activity"])
-                        > self._WATCHDOG_THRESHOLD_SECS
-                    ):
-                        if buffer:
-                            self._flush_buffer(buffer)
-                            buffer = []
-                        self._send_notify("<b>Статус:</b> всё ещё думаю...")
-                        state["watchdog_fired"] = True
-
-                    empty_reads += 1
-                    if empty_reads % 3 == 0:
-                        try:
-                            f, _ = self._reopen_if_rolled(f, stats)
-                        except OSError:
-                            return
-                    self._stop.wait(0.2)
-                    continue
-                empty_reads = 0
-
-                line = line.strip()
-                if not line:
-                    continue
-
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-
-                # Read the whole rolling trace from offset 0 and filter by the
-                # notifier start time instead of pre-seeding every line as
-                # "already seen". This preserves events that were appended for
-                # the current webhook before the monitor thread managed to open
-                # the file on Fly.
-                if not self._is_current_turn_event(event):
-                    continue
-
-                # Dedup across reopens: every rolling-trim gives us a new
-                # inode, and we re-read the new file from offset 0 to recover
-                # events written between reopens. Skip ones we've already
-                # processed.
-                eid = event.get("id")
-                if eid:
-                    if eid in seen_set:
-                        stats["dedup_skips"] += 1
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
                         continue
-                    seen_set.add(eid)
-                    if len(seen_ids) == seen_ids.maxlen:
-                        seen_set.discard(seen_ids[0])
-                    seen_ids.append(eid)
 
-                et = event.get("event_type", "")
-                payload = event.get("payload") or {}
-                stats["events"] += 1
+                    # Read the whole rolling trace from offset 0 and filter by the
+                    # notifier start time instead of pre-seeding every line as
+                    # "already seen". This preserves events that were appended for
+                    # the current webhook before the monitor thread managed to open
+                    # the file on Fly.
+                    if not self._is_current_turn_event(event):
+                        continue
 
-                if et == _EVENT_TURN_CANCELLED:
-                    # Skip user-facing notify on cancellation — the bot edits
-                    # M1's "Думаю..." placeholder via WebhookCancelled response,
-                    # so a separate progress notify here would be a duplicate.
-                    print(
-                        f"[ProgressNotifier] turn_cancelled "
-                        f"user={self.user_id} "
-                        f"session={payload.get('session_id', '')} "
-                        f"reason={payload.get('reason', '')}",
-                        flush=True,
-                    )
-                    pending_starts.clear()
-                    continue
+                    # Dedup across reopens: every rolling-trim gives us a new
+                    # inode, and we re-read the new file from offset 0 to recover
+                    # events written between reopens. Skip ones we've already
+                    # processed.
+                    eid = event.get("id")
+                    if eid:
+                        if eid in seen_set:
+                            stats["dedup_skips"] += 1
+                            continue
+                        seen_set.add(eid)
+                        if len(seen_ids) == seen_ids.maxlen:
+                            seen_set.discard(seen_ids[0])
+                        seen_ids.append(eid)
 
-                if et == _EVENT_CONTEXT_STATE:
-                    self._handle_context_state(event)
-                    continue
+                    et = event.get("event_type", "")
+                    payload = event.get("payload") or {}
+                    stats["events"] += 1
 
-                if et == _EVENT_PROVIDER_FALLBACK:
-                    self._handle_provider_fallback(event)
-                    continue
-
-                if et == _EVENT_MCP_CONNECT_FAILURE:
-                    self._handle_mcp_connect_failure(event)
-                    continue
-
-                if et == _EVENT_ASK_USER_QUESTION:
-                    self._handle_ask_question(
-                        event,
-                        start_args=_matching_ask_args(
-                            pending_starts.get("ask_user"), str(payload.get("text") or "")
-                        ),
-                    )
-                    # the agent now waits for a human, not for the model
-                    mark_activity()
-                    state["watchdog_fired"] = True
-                    continue
-
-                if et == _EVENT_TOOL_CALL_START:
-                    tool = payload.get("tool", "")
-                    args = payload.get("arguments", "")
-                    pending_starts.setdefault(tool, deque()).append(args)
-                    mark_activity()
-                    continue
-
-                if et == _EVENT_TOOL_CALL_RESULT:
-                    tool = str(payload.get("tool", ""))
-                    queue = pending_starts.get(tool)
-                    args_str = queue.popleft() if queue else ""
-
-                    if tool == "TodoWrite":
-                        self._handle_plan(
-                            args_str,
-                            success=bool(event.get("success", True)),
-                            now=time.monotonic(),
-                            lag_ms=self._event_lag_ms(event),
+                    if et == _EVENT_TURN_CANCELLED:
+                        # Skip user-facing notify on cancellation — the bot edits
+                        # M1's "Думаю..." placeholder via WebhookCancelled response,
+                        # so a separate progress notify here would be a duplicate.
+                        print(
+                            f"[ProgressNotifier] turn_cancelled "
+                            f"user={self.user_id} "
+                            f"session={payload.get('session_id', '')} "
+                            f"reason={payload.get('reason', '')}",
+                            flush=True,
                         )
+                        pending_starts.clear()
+                        continue
+
+                    if et == _EVENT_CONTEXT_STATE:
+                        self._handle_context_state(event)
+                        continue
+
+                    if et == _EVENT_PROVIDER_FALLBACK:
+                        self._handle_provider_fallback(event)
+                        continue
+
+                    if et == _EVENT_MCP_CONNECT_FAILURE:
+                        self._handle_mcp_connect_failure(event)
+                        continue
+
+                    if et == _EVENT_ASK_USER_QUESTION:
+                        self._handle_ask_question(
+                            event,
+                            start_args=_matching_ask_args(
+                                pending_starts.get("ask_user"), str(payload.get("text") or "")
+                            ),
+                        )
+                        # the agent now waits for a human, not for the model
+                        mark_activity()
+                        state["watchdog_fired"] = True
+                        continue
+
+                    if et == _EVENT_TOOL_CALL_START:
+                        tool = payload.get("tool", "")
+                        args = payload.get("arguments", "")
+                        pending_starts.setdefault(tool, deque()).append(args)
                         mark_activity()
                         continue
 
-                    # the question was already shown on ask_user_question
-                    if tool == "ask_user":
+                    if et == _EVENT_TOOL_CALL_RESULT:
+                        tool = str(payload.get("tool", ""))
+                        queue = pending_starts.get(tool)
+                        args_str = queue.popleft() if queue else ""
+
+                        if tool == "TodoWrite":
+                            self._handle_plan(
+                                args_str,
+                                success=bool(event.get("success", True)),
+                                now=time.monotonic(),
+                                lag_ms=self._event_lag_ms(event),
+                                event=event,
+                            )
+                            mark_activity()
+                            continue
+
+                        # the question was already shown on ask_user_question
+                        if tool == "ask_user":
+                            mark_activity()
+                            continue
+
+                        # Skip notify_telegram — our own progress mechanism.
+                        if tool == "shell" and "notify_telegram" in args_str:
+                            continue
+
+                        output = str(payload.get("output", ""))
+                        message = str(event.get("message", ""))
+                        if (
+                            "duplicate tool call" in output.lower()
+                            or "duplicate tool call" in message.lower()
+                        ):
+                            continue
+
+                        buffer.append(_ToolEvent(
+                            tool=tool,
+                            success=bool(event.get("success", True)),
+                            args=args_str[: self._ARGS_TRUNCATE],
+                        ))
+                        stats["tool_results"] += 1
                         mark_activity()
-                        continue
 
-                    # Skip notify_telegram — our own progress mechanism.
-                    if tool == "shell" and "notify_telegram" in args_str:
-                        continue
-
-                    output = str(payload.get("output", ""))
-                    message = str(event.get("message", ""))
-                    if (
-                        "duplicate tool call" in output.lower()
-                        or "duplicate tool call" in message.lower()
-                    ):
-                        continue
-
-                    buffer.append(_ToolEvent(
-                        tool=tool,
-                        success=bool(event.get("success", True)),
-                        args=args_str[: self._ARGS_TRUNCATE],
-                    ))
-                    stats["tool_results"] += 1
-                    mark_activity()
-
-                    # Cap runaway iterations: flush early so a single
-                    # iteration can't balloon LLM context unboundedly.
-                    # Buffer cap is a hard limit — bypass rate-limit.
-                    if len(buffer) >= self._BUFFER_MAX_EVENTS:
-                        self._flush_buffer(buffer, force=True)
-                        stats["flush_sent"] += 1
-                        buffer = []
-                    continue
-
-                if et == _EVENT_LLM_REQUEST:
-                    # Iteration boundary — flush only if min-interval passed.
-                    # Otherwise buffer keeps growing into next iteration.
-                    if buffer:
-                        if self._try_flush(buffer):
+                        # Cap runaway iterations: flush early so a single
+                        # iteration can't balloon LLM context unboundedly.
+                        # Buffer cap is a hard limit — bypass rate-limit.
+                        if len(buffer) >= self._BUFFER_MAX_EVENTS:
+                            self._flush_buffer(buffer, force=True)
                             stats["flush_sent"] += 1
                             buffer = []
-                        else:
-                            stats["flush_rate_limited"] += 1
-                    continue
+                        continue
 
-                if et == _EVENT_TURN_FINAL_RESPONSE:
-                    # Turn end — always flush regardless of rate-limit.
-                    if buffer:
+                    if et == _EVENT_LLM_REQUEST:
+                        # Iteration boundary — flush only if min-interval passed.
+                        # Otherwise buffer keeps growing into next iteration.
+                        if buffer:
+                            if self._try_flush(buffer):
+                                stats["flush_sent"] += 1
+                                buffer = []
+                            else:
+                                stats["flush_rate_limited"] += 1
+                        continue
+
+                    if et == _EVENT_TURN_FINAL_RESPONSE:
+                        # Turn end — always flush regardless of rate-limit.
+                        if buffer:
+                            self._flush_buffer(buffer, force=True)
+                            stats["flush_sent"] += 1
+                            buffer = []
+                        pending_starts.clear()
+                        continue
+
+            finally:
+                # Final flush safety net: drain phase above should have
+                # processed turn_final_response (which force-flushes), but if
+                # the daemon exited abnormally, drained mid-burst or left
+                # early on a rolling-trace error, rate-limited events still in
+                # buffer must not silently drop.
+                if buffer:
+                    with contextlib.suppress(Exception):
                         self._flush_buffer(buffer, force=True)
                         stats["flush_sent"] += 1
-                        buffer = []
-                    pending_starts.clear()
-                    continue
-
-            # Final flush safety net: drain phase above should have
-            # processed turn_final_response (which force-flushes), but if
-            # the daemon exited abnormally or drain timed out mid-burst,
-            # any rate-limited events still in buffer would silently drop.
-            if buffer:
-                self._flush_buffer(buffer, force=True)
-                stats["flush_sent"] += 1
+                        buffer.clear()
+                # also runs on the early returns above: a deferred plan must not be lost
+                with contextlib.suppress(Exception):
+                    self._flush_pending_plan(now=time.monotonic(), force=True)
+                try:
+                    f.close()
+                except Exception:
+                    pass
+                print(
+                    f"[ProgressNotifier] monitor stopped user={self.user_id} "
+                    f"events={stats['events']} "
+                    f"tool_results={stats['tool_results']} "
+                    f"flush_sent={stats['flush_sent']} "
+                    f"flush_rate_limited={stats['flush_rate_limited']} "
+                    f"reopens={stats['reopens']} "
+                    f"dedup_skips={stats['dedup_skips']}",
+                    flush=True,
+                )
         finally:
-            # also runs on the early returns above: a deferred plan must not be lost
-            with contextlib.suppress(Exception):
-                self._flush_pending_plan(now=time.monotonic(), force=True)
-            try:
-                f.close()
-            except Exception:
-                pass
-            print(
-                f"[ProgressNotifier] monitor stopped user={self.user_id} "
-                f"events={stats['events']} "
-                f"tool_results={stats['tool_results']} "
-                f"flush_sent={stats['flush_sent']} "
-                f"flush_rate_limited={stats['flush_rate_limited']} "
-                f"reopens={stats['reopens']} "
-                f"dedup_skips={stats['dedup_skips']}",
-                flush=True,
-            )
+            self._exited.set()
 
     @staticmethod
     def _parse_event_timestamp(event: dict[str, object]) -> datetime | None:
@@ -3846,10 +4050,17 @@ class ProgressNotifier:
         )
 
     def _handle_plan(
-        self, arguments: str, *, success: bool, now: float, lag_ms: int = -1
+        self,
+        arguments: str,
+        *,
+        success: bool,
+        now: float,
+        lag_ms: int = -1,
+        event: dict[str, object] | None = None,
     ) -> None:
-        if not self.private_session:
-            self._plan_log(None, "group", lag_ms)
+        allowed, reason = self._allow_private_ui(event)
+        if not allowed:
+            self._plan_log(None, reason, lag_ms)
             return
         if not success:
             self._plan_log(None, "tool_failed", lag_ms)
@@ -3898,6 +4109,14 @@ class ProgressNotifier:
 
     def _handle_ask_question(self, event: dict, *, start_args: str) -> None:
         lag = self._event_lag_ms(event)
+        allowed, reason = self._allow_private_ui(event)
+        if not allowed:
+            print(
+                f"[ProgressNotifier] ask user={self.user_id} "
+                f"outcome={reason} lag_ms={lag}",
+                flush=True,
+            )
+            return
         try:
             args = json.loads(start_args) if start_args else {}
         except ValueError:
@@ -5620,6 +5839,7 @@ class VpnFlapWatcher:
         interval_secs: float = 60.0,
         counter: Callable[..., int],
         alert: Callable[[int, float], bool] | None = None,
+        state_path: Path | None = None,
     ) -> None:
         self._log_path = log_path
         self._threshold = max(threshold, 1)
@@ -5627,9 +5847,53 @@ class VpnFlapWatcher:
         self._interval = max(interval_secs, 10.0)
         self._counter = counter
         self._alert = alert
-        self._flapping = False
+        self._state_path = state_path
+        self._flapping = self._load_state() if state_path is not None else False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+
+    def _load_state(self) -> bool:
+        if self._state_path is None:
+            return False
+        try:
+            data = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError) as exc:
+            print(
+                f"[gateway-manager] vpn-flap: state read failed: {type(exc).__name__}",
+                flush=True,
+            )
+            return False
+        if not isinstance(data, dict):
+            print("[gateway-manager] vpn-flap: state ignored: not an object", flush=True)
+            return False
+        flapping = data.get("flapping")
+        if type(flapping) is not bool:
+            print(
+                "[gateway-manager] vpn-flap: state ignored: invalid flapping flag",
+                flush=True,
+            )
+            return False
+        return flapping
+
+    def _save_state(self) -> None:
+        if self._state_path is None:
+            return
+        payload = {
+            "flapping": bool(self._flapping),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        tmp_path = self._state_path.with_name(self._state_path.name + ".tmp")
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp_path, self._state_path)
+        except OSError as exc:
+            print(
+                f"[gateway-manager] vpn-flap: state write failed: {type(exc).__name__}",
+                flush=True,
+            )
 
     def start(self) -> None:
         if self._thread is not None:
@@ -5661,7 +5925,8 @@ class VpnFlapWatcher:
         if count == 0:
             if self._flapping:
                 print("[gateway-manager] vpn-flap: recovered, 0 resets in window", flush=True)
-            self._flapping = False
+                self._flapping = False
+                self._save_state()
             return count
         print(
             f"[gateway-manager] vpn-flap: resets={count} in {int(self._window)}s"
@@ -5670,6 +5935,7 @@ class VpnFlapWatcher:
         )
         if count >= self._threshold and not self._flapping:
             self._flapping = True
+            self._save_state()
             sent = False
             if self._alert is not None:
                 try:
@@ -6046,6 +6312,7 @@ def build_default_server(settings: ManagerSettings) -> GatewayManagerServer:
         body: bytes,
     ) -> tuple[int, dict[str, object]]:
         notifier_key: str | None = None
+        notifier: ProgressNotifier | None = None
         user_id = instance.user_key.removeprefix("tg_")
         if notify_url and user_id.isdigit():
             trace_path = (
@@ -6053,7 +6320,7 @@ def build_default_server(settings: ManagerSettings) -> GatewayManagerServer:
             )
             private_session = (headers.get("X-Session-Id") or "").startswith("tg_user_")
             notifier_key = instance.user_key
-            shared_notifiers.acquire(
+            notifier = shared_notifiers.acquire(
                 notifier_key,
                 lambda: ProgressNotifier(
                     trace_path=trace_path,
@@ -6069,6 +6336,7 @@ def build_default_server(settings: ManagerSettings) -> GatewayManagerServer:
                     mcp_failure_tracker=mcp_failure_tracker,
                     private_session=private_session,
                 ),
+                is_private=private_session,
             )
         try:
             return forward_webhook_to_child(
@@ -6076,7 +6344,9 @@ def build_default_server(settings: ManagerSettings) -> GatewayManagerServer:
             )
         finally:
             if notifier_key is not None:
-                shared_notifiers.release(notifier_key)
+                shared_notifiers.release(
+                    notifier_key, notifier=notifier, is_private=private_session
+                )
 
     def _janitor_alert(code: str, error: str, hint: str) -> None:
         operator_error_notifier.notify(
@@ -6144,6 +6414,7 @@ def build_default_server(settings: ManagerSettings) -> GatewayManagerServer:
             interval_secs=_env_float("ZEROCLAW_VPN_FLAP_INTERVAL_SECS", 60.0),
             counter=openvpn_log.count_recent_resets,
             alert=_vpn_flap_alert,
+            state_path=settings.data_root / "state" / "manager" / "vpn_flap.json",
         )
         vpn_flap_watcher.start()
     else:
@@ -6357,9 +6628,78 @@ class _RuntimeHTTPServer(ThreadingHTTPServer):
         self,
         server_address: tuple[str, int],
         app: GatewayManagerServer,
+        *,
+        max_concurrent_requests: int | None = None,
+        body_read_deadline_secs: float | None = None,
     ) -> None:
         self.app = app
+        settings = getattr(app, "settings", None)
+        if max_concurrent_requests is None:
+            max_concurrent_requests = getattr(
+                settings, "max_http_threads", MAX_HTTP_THREADS
+            )
+        if body_read_deadline_secs is None:
+            body_read_deadline_secs = getattr(
+                settings, "body_read_deadline_secs", BODY_READ_DEADLINE_SECS
+            )
+        self._request_slots = threading.BoundedSemaphore(
+            max(1, int(max_concurrent_requests))
+        )
+        self.body_read_deadline_secs = float(body_read_deadline_secs)
         super().__init__(server_address, _RuntimeRequestHandler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._request_slots.acquire(blocking=False):
+            self._reject_concurrent_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._request_slots.release()
+            try:
+                self.shutdown_request(request)
+            except OSError:
+                pass
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._request_slots.release()
+
+    def _reject_concurrent_request(self, request: Any) -> None:
+        payload = build_error_payload(
+            code="daemon_capacity_exceeded",
+            component="manager",
+            retryable=True,
+            error="Too many concurrent requests",
+            hint="Retry shortly with the incident ID",
+        )
+        print(
+            "[gateway-manager] request rejected "
+            f"incident_id={payload['incident_id']} "
+            "error_code=daemon_capacity_exceeded reason=http_thread_limit",
+            flush=True,
+        )
+        body = json.dumps(payload).encode("utf-8")
+        response = (
+            b"HTTP/1.1 503 Service Unavailable\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: "
+            + str(len(body)).encode("ascii")
+            + b"\r\nConnection: close\r\n\r\n"
+            + body
+        )
+        try:
+            request.settimeout(1.0)
+            request.sendall(response)
+        except OSError:
+            pass
+        try:
+            self.shutdown_request(request)
+        except OSError:
+            pass
 
 
 class _RuntimeRequestHandler(BaseHTTPRequestHandler):
@@ -6523,6 +6863,58 @@ class _RuntimeRequestHandler(BaseHTTPRequestHandler):
             return None
         return body if len(body) == length else None
 
+    def _read_request_body(self, content_length: int) -> bytes:
+        deadline = time.monotonic() + float(
+            getattr(
+                self.server,
+                "body_read_deadline_secs",
+                BODY_READ_DEADLINE_SECS,
+            )
+        )
+        connection = getattr(self, "connection", None)
+        prev_timeout: float | None = None
+        if connection is not None:
+            try:
+                prev_timeout = connection.gettimeout()
+            except OSError:
+                prev_timeout = None
+        read1 = getattr(self.rfile, "read1", self.rfile.read)
+        chunks: list[bytes] = []
+        received = 0
+        try:
+            while received < content_length:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise _BodyReadDeadlineError()
+                timeout = (
+                    remaining
+                    if self.timeout is None
+                    else min(self.timeout, remaining)
+                )
+                if connection is not None:
+                    try:
+                        connection.settimeout(timeout)
+                    except OSError:
+                        pass
+                to_read = min(_BODY_READ_CHUNK_SIZE, content_length - received)
+                try:
+                    chunk = read1(to_read)
+                except TimeoutError as exc:
+                    if time.monotonic() >= deadline:
+                        raise _BodyReadDeadlineError() from exc
+                    raise
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                received += len(chunk)
+        finally:
+            if connection is not None:
+                try:
+                    connection.settimeout(prev_timeout)
+                except OSError:
+                    pass
+        return b"".join(chunks)
+
     def _dispatch_post(self) -> tuple[int, dict[str, object]]:
         raw_content_length = self.headers.get("Content-Length", "0")
         try:
@@ -6531,18 +6923,27 @@ class _RuntimeRequestHandler(BaseHTTPRequestHandler):
             return self._reject_content_length(status_code=400)
         if content_length < 0:
             return self._reject_content_length(status_code=400)
-        if content_length > MAX_UPLOAD_SIZE:
+        if content_length > (
+            MAX_UPLOAD_REQUEST_SIZE
+            if self.path == "/upload"
+            else MAX_UPLOAD_SIZE
+        ):
             status_code = 413 if self.path == "/upload" else 400
             return self._reject_content_length(status_code=status_code)
 
         try:
-            body = self.rfile.read(content_length) if content_length else b""
-        except OSError as exc:
-            reason = (
-                "body_read_timeout"
-                if isinstance(exc, TimeoutError)
-                else "body_read_error"
+            body = (
+                self._read_request_body(content_length)
+                if content_length
+                else b""
             )
+        except OSError as exc:
+            if isinstance(exc, _BodyReadDeadlineError):
+                reason = "body_read_deadline"
+            elif isinstance(exc, TimeoutError):
+                reason = "body_read_timeout"
+            else:
+                reason = "body_read_error"
             return self._reject_body(
                 reason, content_length, error_class=exc.__class__.__name__
             )
