@@ -11322,10 +11322,6 @@ path = "{trigger_path}"
     /// `gateway start requires at least one configured [agents.<alias>]
     /// entry`, which crashed the daemon supervisor before the reload
     /// channel could be exercised.
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "the lock serializes tests over process-wide state"
-    )]
     #[tokio::test]
     async fn run_gateway_starts_with_zero_agents() {
         // `run_gateway` binds the process-global pricing config handle.
@@ -11404,10 +11400,6 @@ path = "{trigger_path}"
     /// and `/quickstart` — the exact endpoints they need to fix the broken
     /// risk_profile reference. The fix degrades gracefully: warn,
     /// fall through to an empty tools registry, keep serving.
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "the lock serializes tests over process-wide state"
-    )]
     #[tokio::test]
     async fn run_gateway_starts_with_unresolved_agent_risk_profile() {
         // `run_gateway` binds the process-global pricing config handle.
@@ -13454,10 +13446,6 @@ path = "{trigger_path}"
             .expect("the gateway stops cleanly");
     }
 
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "the lock serializes tests over process-wide state"
-    )]
     #[tokio::test]
     async fn run_gateway_starts_with_mismatched_provider_api_key() {
         // `run_gateway` binds the process-global pricing config handle.
@@ -13519,10 +13507,6 @@ path = "{trigger_path}"
         handle.abort();
     }
 
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "the lock serializes tests over process-wide state"
-    )]
     #[tokio::test]
     async fn daemon_startup_gateway_reports_ready_and_uses_external_shutdown_sender() {
         // `run_gateway` binds the process-global pricing config handle.
@@ -21201,10 +21185,6 @@ data: [DONE]\n\n";
         assert!(!t_b.is_cancelled(), "B is freshly registered");
     }
 
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "the lock serializes tests over process-wide state"
-    )]
     #[tokio::test]
     async fn webhook_lock_timeout_returns_structured_503_with_one_primary_event() {
         // If the per-daemon webhook_session mutex is held past the configured

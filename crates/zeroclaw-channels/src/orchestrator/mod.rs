@@ -29658,93 +29658,6 @@ runtime_profile = "hinted"
         }
     }
 
-    /// Like `NarratingNativeToolProvider`, but the pre-tool narration embeds a
-    /// credential so a regression can prove leak detection runs before the
-    /// permanent intermediate send.
-    #[cfg(feature = "channel-telegram")]
-    struct LeakingNarratingToolProvider {
-        calls: AtomicUsize,
-    }
-
-    #[cfg(feature = "channel-telegram")]
-    pub(crate) const LEAKING_NARRATION_SECRET: &str = "AKIAABCDEFGHIJKLMNOP"; // gitleaks:allow
-
-    #[cfg(feature = "channel-telegram")]
-    #[async_trait::async_trait]
-    impl ModelProvider for LeakingNarratingToolProvider {
-        async fn chat_with_system(
-            &self,
-            _system_prompt: Option<&str>,
-            _message: &str,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<String> {
-            Ok("ok".to_string())
-        }
-
-        async fn chat_with_history(
-            &self,
-            _messages: &[ChatMessage],
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<String> {
-            Ok("ok".to_string())
-        }
-
-        fn capabilities(&self) -> zeroclaw_api::model_provider::ProviderCapabilities {
-            zeroclaw_api::model_provider::ProviderCapabilities {
-                native_tool_calling: true,
-                vision: false,
-                prompt_caching: false,
-                extended_thinking: false,
-            }
-        }
-
-        async fn chat(
-            &self,
-            _request: zeroclaw_providers::ChatRequest<'_>,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
-            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                Ok(zeroclaw_providers::ChatResponse {
-                    text: Some(format!(
-                        "Ключ {LEAKING_NARRATION_SECRET}, запускаю инструмент"
-                    )),
-                    tool_calls: vec![zeroclaw_providers::ToolCall {
-                        id: "call-1".to_string(),
-                        name: "mock_price".to_string(),
-                        arguments: r#"{"symbol":"BTC"}"#.to_string(),
-                        extra_content: None,
-                    }],
-                    usage: None,
-                    reasoning_content: None,
-                })
-            } else {
-                Ok(zeroclaw_providers::ChatResponse {
-                    text: Some("Инструмент отклонён, завершаю ход.".to_string()),
-                    tool_calls: Vec::new(),
-                    usage: None,
-                    reasoning_content: None,
-                })
-            }
-        }
-    }
-
-    #[cfg(feature = "channel-telegram")]
-    impl ::zeroclaw_api::attribution::Attributable for LeakingNarratingToolProvider {
-        fn role(&self) -> ::zeroclaw_api::attribution::Role {
-            ::zeroclaw_api::attribution::Role::Provider(
-                ::zeroclaw_api::attribution::ProviderKind::Model(
-                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
-        }
-        fn alias(&self) -> &str {
-            "LeakingNarratingToolProvider"
-        }
-    }
-
     /// Rewrites every outbound send via `on_message_sending`, so a regression can
     /// prove the hook's modification reaches the permanent narration send instead
     /// of the raw pre-hook text.
@@ -29774,35 +29687,6 @@ runtime_profile = "hinted"
                 recipient,
                 HOOK_REWRITTEN_NARRATION.to_string(),
             ))
-        }
-    }
-
-    /// Cancels the FIRST `on_message_sending` invocation and allows every later
-    /// one — a stateful hook that permits one turn and cancels another. Once a
-    /// narration flush is cancelled, a subsequent flush must never resurrect it.
-    #[cfg(feature = "channel-telegram")]
-    struct CancellingSendHook {
-        calls: AtomicUsize,
-    }
-
-    #[cfg(feature = "channel-telegram")]
-    #[async_trait::async_trait]
-    impl zeroclaw_runtime::hooks::HookHandler for CancellingSendHook {
-        fn name(&self) -> &str {
-            "cancelling-send"
-        }
-
-        async fn on_message_sending(
-            &self,
-            channel: String,
-            recipient: String,
-            content: String,
-        ) -> zeroclaw_runtime::hooks::HookResult<(String, String, String)> {
-            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                zeroclaw_runtime::hooks::HookResult::Cancel("suppress first narration".to_string())
-            } else {
-                zeroclaw_runtime::hooks::HookResult::Continue((channel, recipient, content))
-            }
         }
     }
 
