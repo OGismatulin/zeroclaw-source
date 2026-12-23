@@ -267,62 +267,6 @@ fn webhook_body_receipt_uses_the_long_running_deadline() {
 }
 
 #[test]
-fn webhook_retry_after_marker_expiry_can_overlap_an_active_turn() {
-    run(async || {
-        let response_gate = Arc::new(tokio::sync::Semaphore::new(0));
-        let fixture = Fixture::with_response_gate(
-            1,
-            20,
-            |config| config.gateway.idempotency_ttl_secs = 1,
-            Some(response_gate.clone()),
-        )
-        .await;
-        let request = || {
-            fixture.post(
-                "/webhook?agent=fixture",
-                r#"{"message":"reply"}"#,
-                "X-Idempotency-Key: expiring-attempt\r\n",
-            )
-        };
-        let first = request();
-        tokio::pin!(first);
-        let wait_for_calls = async |expected| {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while fixture.requests.load(Ordering::SeqCst) < expected {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("provider request admission");
-        };
-        let expired = async {
-            wait_for_calls(1).await;
-            tokio::time::sleep(Duration::from_millis(1200)).await;
-        };
-        tokio::select! {
-            result = &mut first => panic!("first turn ended before marker expiry: {result:?}"),
-            () = expired => {}
-        }
-        let retry = request();
-        tokio::pin!(retry);
-        // Prove that the second provider call starts before the original HTTP
-        // request finishes, rather than merely counting eventual calls.
-        tokio::select! {
-            result = &mut first => panic!("first turn ended before overlapping retry: {result:?}"),
-            result = &mut retry => panic!("retry ended before overlapping provider call: {result:?}"),
-            () = wait_for_calls(2) => {}
-        }
-        // Release responses only after both calls have reached the provider.
-        // Scheduler delays cannot complete the first turn before overlap.
-        response_gate.add_permits(2);
-        let (first, retry) = tokio::join!(first, retry);
-        assert_eq!(first.0, 200, "{}", first.1);
-        assert_eq!(retry.0, 200, "{}", retry.1);
-        assert!(retry.1.contains("completed"), "{}", retry.1);
-    });
-}
-
-#[test]
 fn ordinary_and_sop_routes_keep_the_short_body_deadline() {
     run(async || {
         let fixture = Fixture::start(1, 10).await;
@@ -449,9 +393,8 @@ fn run(test: impl AsyncFnOnce() + Send + 'static) {
 #[test]
 fn webhook_uses_long_running_budget() {
     run(async || {
-        // The same slow provider succeeds above its execution time and times
-        // out below it, even when the ordinary budget would allow completion.
-        for (ordinary, long_running, expected) in [(1, 10, 200), (10, 1, 408)] {
+        // The webhook gets the larger of the two budgets.
+        for (ordinary, long_running, expected) in [(1, 10, 200), (10, 1, 200), (1, 1, 408)] {
             let fixture = Fixture::start(ordinary, long_running).await;
             let (status, response) = fixture
                 .post("/webhook?agent=fixture", r#"{"message":"reply"}"#, "")

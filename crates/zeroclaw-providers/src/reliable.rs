@@ -3126,9 +3126,8 @@ impl ReliableModelProvider {
     const RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(10);
 
     /// Upper bound on a cooldown taken from a quota's stated reset time.
-    /// Long enough for a rolling five-hour subscription window, short
-    /// enough that a wrong or stale value cannot sideline a provider for days.
-    const STATED_RESET_COOLDOWN_CAP: Duration = Duration::from_secs(6 * 60 * 60);
+    /// Short, because a hot key rotation can restore the quota at any moment.
+    const STATED_RESET_COOLDOWN_CAP: Duration = Duration::from_secs(60);
 
     /// Minimum wait between attempts after an overload when no Retry-After
     /// is parsed. Overload sheds typically outlast one round trip.
@@ -11630,7 +11629,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stated_reset_sets_a_long_bounded_cooldown() {
+    fn a_stated_reset_sets_a_bounded_cooldown() {
         let model_provider = ReliableModelProvider::new(
             "test",
             vec![(
@@ -11649,7 +11648,7 @@ mod tests {
         let codex = anyhow::Error::msg(CODEX_USAGE_LIMIT_429);
         assert_eq!(
             model_provider.set_rate_limit_cooldown("primary", &codex),
-            Duration::from_secs(7144)
+            ReliableModelProvider::STATED_RESET_COOLDOWN_CAP
         );
 
         let days = anyhow::Error::msg("429: {\"resets_in_seconds\":999999}");

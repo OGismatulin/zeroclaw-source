@@ -530,7 +530,7 @@ fn a_relay_browser_cannot_present_the_webhook_secret() {
             ))
             .await;
         assert_eq!(direct.status, 400, "{}", direct.text);
-        assert!(direct.text.contains("Invalid JSON body"), "{}", direct.text);
+        assert!(direct.text.contains("invalid_request"), "{}", direct.text);
         let wrong = gateway
             .direct(&webhook(
                 "127.0.0.1",
@@ -538,7 +538,7 @@ fn a_relay_browser_cannot_present_the_webhook_secret() {
             ))
             .await;
         assert_eq!(wrong.status, 401, "{}", wrong.text);
-        assert!(wrong.text.contains("X-Webhook-Secret"), "{}", wrong.text);
+        assert!(wrong.text.contains("gateway_auth_failed"), "{}", wrong.text);
         gateway.stop().await;
     });
 }

@@ -11,6 +11,7 @@ fn run_zeroclaw(config_dir: &std::path::Path, args: &[&str], env: &[(&str, &str)
     let mut cmd = Command::new(bin);
     cmd.env("ZEROCLAW_CONFIG_DIR", config_dir)
         .env("RUST_LOG", "off")
+        .env("ZEROCLAW_STDERR_FLOOR", "off")
         .args(args);
     for (k, v) in env {
         cmd.env(k, v);

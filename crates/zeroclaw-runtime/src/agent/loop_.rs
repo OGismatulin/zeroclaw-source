@@ -26993,7 +26993,7 @@ Pin 13: LED
             )
             .unwrap();
         assert!(missing);
-        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+        assert_eq!(server.received_requests().await.unwrap().len(), 4);
         assert_eq!(memory.reindex().await.unwrap(), 0);
         let missing: bool = memory
             .connection()
@@ -27005,7 +27005,7 @@ Pin 13: LED
             )
             .unwrap();
         assert!(missing);
-        assert_eq!(server.received_requests().await.unwrap().len(), 4);
+        assert_eq!(server.received_requests().await.unwrap().len(), 5);
     }
 }
 

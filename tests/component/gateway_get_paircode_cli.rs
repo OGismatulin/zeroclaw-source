@@ -30,6 +30,7 @@ fn seed_config(dir: &Path) {
 fn run_get_paircode(dir: &Path, port: u16) -> Output {
     Command::new(env!("CARGO_BIN_EXE_zeroclaw"))
         .env("RUST_LOG", "off")
+        .env("ZEROCLAW_STDERR_FLOOR", "off")
         .args([
             "--config-dir",
             dir.to_str().expect("UTF-8 config path"),

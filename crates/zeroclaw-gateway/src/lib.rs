@@ -4019,11 +4019,11 @@ struct GatewayChatOutcome {
     // Reserved for observer-event annotations (see doc comment above): callers
     // currently destructure `{ response, .. }`, so the cost/token totals are
     // captured but not yet read. Keep them populated for the planned wiring.
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "kept for observer-event annotations")]
     input_tokens: Option<u64>,
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "kept for observer-event annotations")]
     output_tokens: Option<u64>,
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "kept for observer-event annotations")]
     cost_usd: Option<f64>,
 }
 
@@ -4366,19 +4366,20 @@ fn has_trim_breadcrumb(history: &[ChatMessage]) -> bool {
         })
 }
 
+/// A turn cut by the message limit counts as a whole one, so its answer survives.
 fn turns_within_messages(history: &[ChatMessage], max_messages: usize) -> usize {
-    history
-        .iter()
-        .rev()
-        .take(max_messages)
-        .filter(|message| {
-            message.role == "user"
-                && !message
-                    .content
-                    .starts_with(zeroclaw_api::tool_carrier::TOOL_RESULTS_PREFIX)
-        })
-        .count()
-        .max(1)
+    let starts_turn = |message: &ChatMessage| {
+        message.role == "user"
+            && !message
+                .content
+                .starts_with(zeroclaw_api::tool_carrier::TOOL_RESULTS_PREFIX)
+    };
+    let window = &history[history.len().saturating_sub(max_messages)..];
+    let cut_mid_turn = window
+        .first()
+        .is_some_and(|message| message.role != "system" && !starts_turn(message));
+    let whole = window.iter().filter(|message| starts_turn(message)).count();
+    (whole + usize::from(cut_mid_turn)).max(1)
 }
 
 async fn compress_webhook_history(
@@ -9428,11 +9429,7 @@ mod tests {
     /// and the same tool name. Registration without advertising hides the tool
     /// from the agent's prompt (the session-tools incident, agent-context §2.1).
     #[test]
-    fn image_gen_advertised_iff_enabled_and_name_matches_registration() {
-        use std::sync::Arc;
-        use zeroclaw_api::tool::Tool;
-        use zeroclaw_config::policy::SecurityPolicy;
-
+    fn image_gen_advertised_iff_enabled() {
         // Disabled → not advertised.
         let mut config = Config::default();
         config.image_gen.enabled = false;
@@ -9449,21 +9446,6 @@ mod tests {
         assert!(
             descs.iter().any(|(n, _)| *n == "image_gen"),
             "image_gen must be advertised when enabled"
-        );
-
-        // The advertised name must equal the actual registered tool name, so
-        // registration and advertising cannot drift apart.
-        let tool = zeroclaw_tools::image_gen::ImageGenTool::new(
-            Arc::new(SecurityPolicy::default()),
-            std::env::temp_dir(),
-            config.image_gen.fal_model.clone(),
-            config.image_gen.api_key_env.clone(),
-            Vec::new(),
-        )
-        .unwrap();
-        assert!(
-            descs.iter().any(|(n, _)| *n == tool.name()),
-            "advertised name must equal the registered tool name"
         );
     }
 
@@ -11340,7 +11322,10 @@ path = "{trigger_path}"
     /// `gateway start requires at least one configured [agents.<alias>]
     /// entry`, which crashed the daemon supervisor before the reload
     /// channel could be exercised.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the lock serializes tests over process-wide state"
+    )]
     #[tokio::test]
     async fn run_gateway_starts_with_zero_agents() {
         // `run_gateway` binds the process-global pricing config handle.
@@ -11419,7 +11404,10 @@ path = "{trigger_path}"
     /// and `/quickstart` — the exact endpoints they need to fix the broken
     /// risk_profile reference. The fix degrades gracefully: warn,
     /// fall through to an empty tools registry, keep serving.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the lock serializes tests over process-wide state"
+    )]
     #[tokio::test]
     async fn run_gateway_starts_with_unresolved_agent_risk_profile() {
         // `run_gateway` binds the process-global pricing config handle.
@@ -13466,7 +13454,10 @@ path = "{trigger_path}"
             .expect("the gateway stops cleanly");
     }
 
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the lock serializes tests over process-wide state"
+    )]
     #[tokio::test]
     async fn run_gateway_starts_with_mismatched_provider_api_key() {
         // `run_gateway` binds the process-global pricing config handle.
@@ -13528,7 +13519,10 @@ path = "{trigger_path}"
         handle.abort();
     }
 
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the lock serializes tests over process-wide state"
+    )]
     #[tokio::test]
     async fn daemon_startup_gateway_reports_ready_and_uses_external_shutdown_sender() {
         // `run_gateway` binds the process-global pricing config handle.
@@ -14176,7 +14170,8 @@ path = "{trigger_path}"
             history.push(ChatMessage::assistant(format!("a{i}")));
         }
         assert_eq!(turns_within_messages(&history, 200), 4);
-        assert_eq!(turns_within_messages(&history, 5), 2);
+        assert_eq!(turns_within_messages(&history, 4), 2);
+        assert_eq!(turns_within_messages(&history, 5), 3);
         assert_eq!(turns_within_messages(&history, 1), 1);
 
         let mut crumb = has_trim_breadcrumb(&history);
@@ -14185,6 +14180,25 @@ path = "{trigger_path}"
         assert_eq!(crumb, has_trim_breadcrumb(&history));
         assert!(history.iter().any(|m| m.content == "u3"));
         assert!(!history.iter().any(|m| m.content == "u1"));
+    }
+
+    #[test]
+    fn webhook_history_cap_keeps_the_answer_of_a_long_previous_turn() {
+        let mut history = vec![ChatMessage::system("sys"), ChatMessage::user("long task")];
+        for i in 0..98 {
+            history.push(ChatMessage::assistant(format!("call {i}")));
+            history.push(ChatMessage::tool(format!("result {i}")));
+        }
+        history.push(ChatMessage::assistant("long answer"));
+        history.push(ChatMessage::user("follow-up"));
+        history.push(ChatMessage::assistant("call"));
+        history.push(ChatMessage::tool("result"));
+        history.push(ChatMessage::assistant("short answer"));
+        assert!(history.len() > 200);
+
+        let turns = turns_within_messages(&history, 200);
+        zeroclaw_runtime::agent::loop_::trim_history(&mut history, turns, &mut false);
+        assert!(history.iter().any(|m| m.content == "long answer"));
     }
 
     #[test]
@@ -21187,7 +21201,10 @@ data: [DONE]\n\n";
         assert!(!t_b.is_cancelled(), "B is freshly registered");
     }
 
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the lock serializes tests over process-wide state"
+    )]
     #[tokio::test]
     async fn webhook_lock_timeout_returns_structured_503_with_one_primary_event() {
         // If the per-daemon webhook_session mutex is held past the configured

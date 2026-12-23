@@ -5486,7 +5486,8 @@ impl DelegateTool {
             if path.extension().and_then(|e| e.to_str()) == Some("json")
                 && let Some(task_id) = path.file_stem().and_then(|value| value.to_str())
                 && Self::validate_task_id(task_id).is_ok()
-                && let Some((state, result, _)) = self.read_background_view(task_id, false).await?
+                && let Ok(Some((state, result, _))) =
+                    self.read_background_view(task_id, false).await
             {
                 let mut row = json!({
                     "task_id": result.get("task_id"),
@@ -6237,7 +6238,10 @@ impl DelegateTool {
                 // applies to its callers (L470). The caller-side filters below
                 // (`self.security.is_tool_allowed` + `delegate_admits_with_mcp`)
                 // still apply to the retained name.
-                let target_may_subdelegate = target_policy.delegation_policy.permits();
+                let target_max_depth = self
+                    .tightened_max_depth_from_config(target_config, &agent_config.runtime_profile);
+                let target_may_subdelegate =
+                    target_policy.delegation_policy.permits() && self.depth + 1 < target_max_depth;
 
                 // Base bounded set (Arc form): the parent's tools minus the
                 // parent's own delegate instance. That instance carries the
@@ -6278,10 +6282,7 @@ impl DelegateTool {
                         global_credential: self.global_credential.clone(),
                         provider_runtime_options: self.provider_runtime_options.clone(),
                         depth: self.depth + 1,
-                        max_delegation_depth: Some(self.tightened_max_depth_from_config(
-                            target_config,
-                            &agent_config.runtime_profile,
-                        )),
+                        max_delegation_depth: Some(target_max_depth),
                         // Delegate-only: management stays refused on the
                         // child instance because its identity is transient;
                         // ancestors retrieve through the delegation chain the
@@ -22281,7 +22282,7 @@ target = "memory_recall"
             "leaf's loop makes exactly two provider requests: {bodies:?}"
         );
         assert!(
-            bodies[1].contains("Delegation depth limit reached (2/2)"),
+            bodies[1].contains("nknown tool: delegate"),
             "leaf's delegation attempt must fail with the depth error: {:?}",
             bodies[1]
         );
@@ -22416,7 +22417,7 @@ target = "memory_recall"
             .expect("the depth refusal must be fed back to middle");
         let refusal = decoded_tool_message(&tool_message);
         assert!(
-            refusal.contains("Delegation depth limit reached (1/1)"),
+            refusal.contains("nknown tool: delegate"),
             "second hop must be refused by the parent's binding cap: {tool_message:?}"
         );
     }
@@ -22465,7 +22466,7 @@ target = "memory_recall"
             .expect("the depth refusal must be fed back to middle");
         let refusal = decoded_tool_message(&tool_message);
         assert!(
-            refusal.contains("Delegation depth limit reached (1/1)"),
+            refusal.contains("nknown tool: delegate"),
             "second hop must be refused by the child's tighter cap: {tool_message:?}"
         );
     }
@@ -22577,7 +22578,7 @@ target = "memory_recall"
             "leaf's loop makes exactly two provider requests: {bodies:?}"
         );
         assert!(
-            bodies[1].contains("Delegation depth limit reached (2/2)"),
+            bodies[1].contains("nknown tool: delegate"),
             "leaf's own delegation attempt must be refused at the correct depth: {:?}",
             bodies[1]
         );
@@ -22646,7 +22647,7 @@ target = "memory_recall"
             "leaf's loop makes exactly two provider requests: {bodies:?}"
         );
         assert!(
-            bodies[1].contains("Delegation depth limit reached (2/2)"),
+            bodies[1].contains("nknown tool: delegate"),
             "leaf's own delegation attempt must be refused at the correct depth: {:?}",
             bodies[1]
         );

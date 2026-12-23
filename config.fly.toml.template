@@ -703,6 +703,7 @@ max_actions_per_hour = 1_000_000
 max_history_messages = 200
 max_context_tokens = 128_000
 parallel_tools = true
+max_delegation_depth = 1
 tool_dispatcher = "native"
 shell_timeout_secs = 600
 
@@ -769,6 +770,7 @@ max_actions_per_hour = 1_000_000
 max_history_messages = 200
 max_context_tokens = 128_000
 parallel_tools = true
+max_delegation_depth = 1
 tool_dispatcher = "native"
 shell_timeout_secs = 600
 
@@ -816,6 +818,7 @@ max_actions_per_hour = 1_000_000
 max_history_messages = 200
 max_context_tokens = 128_000
 parallel_tools = true
+max_delegation_depth = 1
 tool_dispatcher = "native"
 shell_timeout_secs = 600
 
@@ -883,6 +886,7 @@ max_history_messages = 200
 max_context_tokens = 1_048_576
 agentic_timeout_secs = 3600
 parallel_tools = true
+max_delegation_depth = 1
 tool_dispatcher = "native"
 shell_timeout_secs = 600
 
@@ -927,6 +931,7 @@ max_history_messages = 200
 max_context_tokens = 1_048_576
 agentic_timeout_secs = 5400
 parallel_tools = true
+max_delegation_depth = 1
 tool_dispatcher = "native"
 shell_timeout_secs = 600
 
@@ -960,6 +965,7 @@ max_history_messages = 200
 max_context_tokens = 1_048_576
 agentic_timeout_secs = 4800
 parallel_tools = true
+max_delegation_depth = 1
 tool_dispatcher = "native"
 shell_timeout_secs = 600
 

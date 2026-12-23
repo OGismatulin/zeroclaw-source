@@ -541,7 +541,7 @@ async fn characterize_channel_pacing_source() {
 
     let outcome: (String, String) = match h.last_delivered() {
         Some(Delivered::Final { to, text }) if text.contains(REPLY) => ("reply".into(), to),
-        Some(Delivered::Notice { to, text }) if text.contains("step_timeout_secs") => {
+        Some(Delivered::Notice { to, text }) if text.contains("kind=timeout") => {
             ("step timeout notice".into(), to)
         }
         other => (format!("{other:?}"), String::new()),

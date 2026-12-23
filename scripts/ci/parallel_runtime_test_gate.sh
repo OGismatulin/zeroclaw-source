@@ -2,6 +2,8 @@
 
 set -euo pipefail
 
+export RUST_MIN_STACK="${RUST_MIN_STACK:-8388608}"
+
 runs="${ZEROCLAW_PARALLEL_TEST_RUNS:-3}"
 threads="${ZEROCLAW_PARALLEL_TEST_THREADS:-16}"
 scope="${ZEROCLAW_PARALLEL_TEST_SCOPE:-all}"

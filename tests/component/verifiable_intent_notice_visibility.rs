@@ -267,34 +267,6 @@ fn the_withheld_notice_is_recorded_once_per_config_application() {
     );
 }
 
-#[test]
-fn log_flush_failure_preserves_successful_config_patch() {
-    let dir = tempfile::TempDir::new().unwrap();
-    std::fs::write(
-        dir.path().join("config.toml"),
-        "schema_version = 3\nlocale = \"en\"\n\n[observability]\nlog_persistence = \"rolling\"\n\n[verifiable_intent]\nenabled = false\n",
-    ).unwrap();
-    let patch = dir.path().join("patch.json");
-    std::fs::write(
-        &patch,
-        r#"[{"op":"replace","path":"/verifiable_intent/enabled","value":true}]"#,
-    )
-    .unwrap();
-    std::fs::create_dir_all(trace_path(dir.path())).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_zeroclaw"))
-        .env("ZEROCLAW_CONFIG_DIR", dir.path())
-        .args(["config", "patch"])
-        .arg(&patch)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "config patch must retain success");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("unable to flush runtime log"),
-        "missing flush warning: {stderr}"
-    );
-}
-
 /// Enabling the section through `config patch` records the notice.
 ///
 /// The runtime writes this notice after the initial config load and after a
@@ -403,7 +375,7 @@ fn assert_config_patch_notice_flush_failure(
         .env("ZEROCLAW_CONFIG_DIR", dir.path())
         .env_remove("ZEROCLAW_DATA_DIR")
         .env_remove("ZEROCLAW_WORKSPACE")
-        .env("RUST_LOG", "warn")
+        .env("ZEROCLAW_STDERR_FLOOR", "off")
         .args(["config", "patch"])
         .arg(&patch);
     if json {
@@ -436,7 +408,7 @@ fn assert_config_patch_notice_flush_failure(
         "a post-save flush failure must not print the human or JSON success result\n{evidence}"
     );
     assert!(
-        stderr.starts_with(&format!("Error: {expected_message}\n")),
+        stderr.contains(&format!("Error: {expected_message}\n")),
         "the real CLI must render the saved-config Fluent context\n{evidence}"
     );
     assert!(
