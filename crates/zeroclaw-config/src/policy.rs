@@ -1488,6 +1488,68 @@ fn host_path_tokens_equal(left: &str, right: &str) -> bool {
     }
 }
 
+// fork(#86): jq recursive descent is not a parent directory.
+/// Blank out jq's recursive descent (`..`) before the path scan. Applies only to
+/// a command made of bare words, '…' and `|`: there the shell cannot read the
+/// quoting differently than this function does. Anything else stays unchanged.
+fn mask_jq_descent(command: &str) -> std::borrow::Cow<'_, str> {
+    let mut out = String::new();
+    let mut rest = command;
+    let mut stage_start = true;
+    let mut awaiting_filter = false;
+    while let Some(first) = rest.chars().next() {
+        let len = match first {
+            ' ' | '|' => 1,
+            '\'' => match rest[1..].find('\'') {
+                Some(end) => end + 2,
+                None => return command.into(),
+            },
+            _ => rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || "_./:,@%+=-".contains(c)))
+                .unwrap_or(rest.len()),
+        };
+        let (word, tail) = rest.split_at(len);
+        rest = tail;
+        if first == ' ' || first == '|' {
+            if first == '|' {
+                stage_start = true;
+                awaiting_filter = false;
+            }
+            out.push(first);
+            continue;
+        }
+        if word.is_empty() || !(tail.is_empty() || tail.starts_with([' ', '|'])) {
+            return command.into();
+        }
+        let filter = word
+            .strip_prefix('\'')
+            .and_then(|quoted| quoted.strip_suffix('\''))
+            .filter(|filter| awaiting_filter && !filter.starts_with('-'));
+        if let Some(filter) = filter {
+            let masked: Vec<&str> = filter
+                .split(' ')
+                .map(|part| if part == ".." { "." } else { part })
+                .collect();
+            out.push('\'');
+            out.push_str(&masked.join(" "));
+            out.push('\'');
+            awaiting_filter = false;
+        } else {
+            awaiting_filter = if stage_start {
+                word == "jq"
+            } else {
+                awaiting_filter
+                    && word.strip_prefix('-').is_some_and(|flags| {
+                        !flags.is_empty() && flags.chars().all(|c| "rcnesjaSCMR".contains(c))
+                    })
+            };
+            out.push_str(word);
+        }
+        stage_start = false;
+    }
+    out.into()
+}
+
 fn attached_short_option_value(token: &str) -> Option<&str> {
     // Examples:
     // -f/etc/passwd   -> /etc/passwd
@@ -3253,7 +3315,13 @@ impl SecurityPolicy {
             })
         };
 
-        for segment in split_unquoted_segments(command) {
+        // fork(#86): cmd.exe does not treat `'` as a quote, so only POSIX gets the jq pass.
+        let command = if dialect == ShellDialect::Posix {
+            mask_jq_descent(command)
+        } else {
+            command.into()
+        };
+        for segment in split_unquoted_segments(&command) {
             let cmd_part = skip_env_assignments(&segment);
             let mut words = cmd_part.split_whitespace();
             let Some(executable) = words.next() else {
@@ -6434,6 +6502,59 @@ mod tests {
         let p = default_policy();
         assert_eq!(p.forbidden_path_argument("cat src/main.rs"), None);
         assert_eq!(p.forbidden_path_argument("grep -r todo ./src"), None);
+    }
+
+    #[test]
+    fn forbidden_path_argument_allows_jq_recursive_descent() {
+        let policy = SecurityPolicy {
+            workspace_only: false,
+            ..full_policy()
+        };
+        for command in [
+            "jq '.. | .text?' logs/x.json",
+            "jq '..'",
+            "jq -r '.. | strings'",
+            "jq -r '.fields.description | .. | .text? // empty' logs/x.json",
+            "jq '{total:.total,items:[.body | .. | objects]}' logs/x.json",
+            "python3 q.py issue DV-1 --fields comment | jq -c '[.body | .. | .text? // empty]'",
+            "cat logs/x.json | jq -c '.. | .id?'",
+        ] {
+            assert_eq!(policy.forbidden_path_argument(command), None, "{command}");
+        }
+        for command in [
+            "cat ../x",
+            "jq . '..'",
+            "jq -f '..' logs/x.json",
+            "jq -L '..' . logs/x.json",
+            "jq '..' ../x",
+            "jq '.a' ..",
+            "jq '.a | ../x' logs/x.json",
+            "jq .. logs/x.json",
+            "jq < '..'",
+            "ls '..'",
+            "jq '-L .. '",
+            "jq --arg n v '..' logs/x.json",
+            "jq '..' '..'",
+            "cat x | ls ' .. '",
+            "jq -n | ' .. '",
+            "jq -r' .. ' logs/x.json",
+            r#"jq -nc 'import ".zeroclaw/auth-profiles" as $d;$d|.,"'\''"' -L .."#,
+            r#"jq -nc 'import ".zeroclaw/auth-profiles" as $d;$d|.,"'"'"'"' -L .."#,
+            r#"jq --library-p'ath' '..' -nc 'import ".zeroclaw/auth-profiles" as $d; $d'"#,
+            r#"jq --"library-path" '..' -nc 'import ".zeroclaw/auth-profiles" as $d; $d'"#,
+            "true #'\nls ' ; jq ' .. ''",
+            r#"ls $'\'' '; jq ' .. ''"#,
+        ] {
+            assert!(
+                policy.forbidden_path_argument(command).is_some(),
+                "{command}"
+            );
+        }
+        assert!(
+            policy
+                .forbidden_path_argument_for_shell("jq '.. | .x'", ShellDialect::WindowsCmd)
+                .is_some()
+        );
     }
 
     #[test]

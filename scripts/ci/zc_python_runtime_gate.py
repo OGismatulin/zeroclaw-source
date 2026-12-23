@@ -13,6 +13,7 @@ Stdlib only, plus `prometheus-client` (the exporter's parser/encoder).
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
 from pathlib import Path
 import re
@@ -50,9 +51,18 @@ def check_error_catalog() -> None:
     emitted = set(re.findall(r'code="([a-z][a-z0-9_]*)"', source)) - {
         "invalid_pairing_code"
     }
-    canonical = set(
-        re.findall(r'^    "([a-z][a-z0-9_]*)": \(', source, flags=re.MULTILINE)
-    )
+    canonical: set[str] = set()
+    for node in ast.parse(source).body:
+        if (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "_CANONICAL_CHILD_ERRORS"
+            and isinstance(node.value, ast.Dict)
+        ):
+            canonical = {
+                key.value for key in node.value.keys if isinstance(key, ast.Constant)
+            }
+    check(bool(canonical), "_CANONICAL_CHILD_ERRORS dict not found in gateway_manager.py")
     missing = (emitted | canonical) - set(zm.ERROR_CATALOG)
     check(not missing, f"error codes missing from ERROR_CATALOG: {sorted(missing)}")
     check(

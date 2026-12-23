@@ -1475,6 +1475,18 @@ class WorkspaceBootstrapper:
                 host=self.settings.child_host,
             )
 
+        # Template-derived configs hold substituted secrets; the daemon saves them as 0600.
+        for path in config_dir.glob("config.toml*"):
+            if path.is_symlink():
+                continue
+            try:
+                path.chmod(0o600)
+            except OSError as exc:
+                print(
+                    f"[gateway-manager] chmod 600 failed: {path.name}: {type(exc).__name__}",
+                    flush=True,
+                )
+
         for name in ("auth-profiles.json", ".secret_key"):
             source = shared_auth_dir / name
             target = config_dir / name
@@ -5195,8 +5207,8 @@ _GO_KEY_TEMPLATES = dict(
         "🔁 **OpenCode Go: ключ переключён автоматически**\n\n"
         "- Было: слот {old_slot} (`{old_mask}`) — {old_reason}\n"
         "- Стало: слот {new_slot} (`{new_mask}`) — {new_windows}\n\n"
-        "Ходы, которые уже идут, и запасной кандидат чата по умолчанию (до респавна демона) "
-        "остаются на старом ключе. Резервных слотов, годных по окнам: {spare}.\n\n"
+        "Новые запросы идут с новым ключом; уже идущие ходы на Gemini, Haiku и Muse доживают "
+        "на старом. Резервных слотов, годных по окнам: {spare}.\n\n"
         "Выровнять `.env` и staged-секрет Fly: `make opencode-key-use SLOT={new_slot} CONFIRM=1`"
     ),
     would_switch=(
