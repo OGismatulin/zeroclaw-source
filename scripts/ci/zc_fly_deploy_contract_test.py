@@ -180,7 +180,7 @@ def require_contract(workflow):
     require("if: always() && steps.mode.outputs.mode == 'legacy'" in legacy_receipt
             and "          path: fly-preflight-evidence/result.json\n" in legacy_receipt,
             "legacy receipt is missing after HOLD or includes private data")
-    require("      - uses: docker/setup-buildx-action@v3\n\n" in workflow,
+    require(re.search(r"      - uses: docker/setup-buildx-action@[0-9a-f]{40}.*\n\n", workflow),
             "legacy registry inspection has no Buildx setup")
     checkout = step("Checkout pinned integration preflight", workflow)
     require(
@@ -203,7 +203,7 @@ def require_contract(workflow):
     )
     artifact = step("Download exact build digest artifact", workflow)
     require(
-        "uses: actions/download-artifact@v4" in artifact
+        re.search(r"uses: actions/download-artifact@[0-9a-f]{40}", artifact)
         and "name: zc-build-image-digest" in artifact
         and "run-id: ${{ inputs.build_run_id }}" in artifact
         and "github-token: ${{ github.token }}" in artifact,
@@ -277,7 +277,7 @@ def require_contract(workflow):
         "deploy does not consume validated digest",
     )
     require(
-        workflow.index("setup-flyctl@master")
+        workflow.index("flyctl-actions/setup-flyctl@")
         < workflow.index("      - name: Prepare Fly CLI compatibility")
         < workflow.index("      - name: Verify fresh digest release state")
         < workflow.index("      - name: Deploy validated immutable digest"),

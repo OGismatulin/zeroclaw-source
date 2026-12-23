@@ -218,7 +218,7 @@ class ZcBuildImageContractTest(unittest.TestCase):
     def test_receipt_uses_successful_build_digest_and_exact_run_context(self) -> None:
         self.assertRegex(
             self.build,
-            r"(?m)^      - uses: docker/build-push-action@v6\n        id: image$",
+            r"(?m)^      - uses: docker/build-push-action@[0-9a-f]{40}.*\n        id: image$",
         )
         step = receipt_step(self.build)
         self.assertIn("        shell: python\n", step)
@@ -246,7 +246,9 @@ class ZcBuildImageContractTest(unittest.TestCase):
         upload = self.build[
             self.build.index("      - name: Upload immutable image digest\n") :
         ]
-        self.assertIn("        uses: actions/upload-artifact@v4\n", upload)
+        self.assertRegex(
+            upload, r"(?m)^        uses: actions/upload-artifact@[0-9a-f]{40} "
+        )
         self.assertIn("          name: zc-build-image-digest\n", upload)
         self.assertIn("          path: image-digest.json\n", upload)
         self.assertIn("          if-no-files-found: error\n", upload)
@@ -344,6 +346,29 @@ class ZcBuildImageContractTest(unittest.TestCase):
             AssertionError, "bash ref classification step not found"
         ):
             ref_script("  classify-ref:\n    steps: []\n")
+
+
+class ActionPinContract(unittest.TestCase):
+    def test_external_actions_are_pinned_to_a_commit_with_version(self) -> None:
+        files = [
+            *ROOT.glob(".github/workflows/*.y*ml"),
+            *ROOT.glob(".github/actions/**/action.y*ml"),
+        ]
+        self.assertTrue(files)
+        loose = [
+            f"{path.relative_to(ROOT)}: {ref}{comment}"
+            for path in files
+            for ref, comment in re.findall(
+                r"(?m)^\s*(?:-\s+)?uses:[ \t]*(\S+)(.*)$",
+                path.read_text(encoding="utf-8"),
+            )
+            if not ref.startswith("./")
+            and not (
+                re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref)
+                and re.match(r"\s+#\s*\S", comment)
+            )
+        ]
+        self.assertEqual(loose, [])
 
 
 if __name__ == "__main__":
