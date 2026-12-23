@@ -3525,8 +3525,20 @@ mod tests {
         assert_eq!(result, DaemonExit::Reload);
     }
 
+    /// `run` installs the process-wide log hook; drop it while the lock is still held.
+    struct BroadcastHookGuard;
+
+    impl Drop for BroadcastHookGuard {
+        fn drop(&mut self) {
+            zeroclaw_log::clear_broadcast_hook();
+        }
+    }
+
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn registry_gateway_starter_can_trigger_daemon_reload() {
+        let _hook_lock = zeroclaw_log::__private_test_hook_lock();
+        let _hook_guard = BroadcastHookGuard;
         let tmp = TempDir::new().unwrap();
         let config = test_config(&tmp);
         let expected_data_dir = config.data_dir.clone();
@@ -3597,8 +3609,11 @@ mod tests {
         assert!(has_tui_registry);
     }
 
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn initial_socket_addr_in_use_fails_daemon_startup() {
+        let _hook_lock = zeroclaw_log::__private_test_hook_lock();
+        let _hook_guard = BroadcastHookGuard;
         use std::io;
 
         for startup_feedback_enabled in [false, true] {
@@ -3649,8 +3664,11 @@ mod tests {
         }
     }
 
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn socket_addr_in_use_after_readiness_stays_supervised() {
+        let _hook_lock = zeroclaw_log::__private_test_hook_lock();
+        let _hook_guard = BroadcastHookGuard;
         use std::io;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3705,8 +3723,11 @@ mod tests {
         );
     }
 
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn scheduler_cooperative_shutdown_observed_through_daemon_reload() {
+        let _hook_lock = zeroclaw_log::__private_test_hook_lock();
+        let _hook_guard = BroadcastHookGuard;
         use tokio::time::{Duration, timeout};
 
         let tmp = TempDir::new().unwrap();
