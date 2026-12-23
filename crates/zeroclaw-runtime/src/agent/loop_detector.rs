@@ -12,7 +12,8 @@
 //!    but identical result hash each time, counted across the window rather
 //!    than only consecutively, so interleaving other calls does not evade it.
 //!
-//! Detection triggers escalating responses: `Warning` -> `Block` -> `Break`.
+//! Detection triggers escalating responses: `Warning` -> `Block` -> `Break`;
+//! the no-progress pattern caps at `Block`.
 
 use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
@@ -31,7 +32,7 @@ pub struct LoopDetectorConfig {
     /// How many consecutive exact-repeat calls before escalation starts.
     pub max_repeats: usize,
     /// No-progress threshold (same tool, different args, identical result).
-    /// Warning@N, Block@N+1, Break@N+2. 0 disables this pattern.
+    /// Warning@N, Block@N+1, never Break. 0 disables this pattern.
     pub no_progress_min_calls: usize,
     /// Ping-pong threshold in full A->B cycles. Warning@N, Block@N+1, Break@N+2.
     /// 0 disables this pattern.
@@ -388,6 +389,13 @@ impl LoopDetector {
     /// each time but producing the exact same result hash every time, counted
     /// across the whole window so interleaved unrelated calls do not reset the
     /// streak.
+    ///
+    /// Unlike exact-repeat and ping-pong this pattern caps at `Block`: identical
+    /// bytes from *different* arguments is ambiguous (empty search results,
+    /// idempotent reads, batch membership checks all look like this), so the
+    /// turn keeps running under repeated block messages rather than being torn
+    /// down. A genuinely stuck agent still terminates at `max_tool_iterations`,
+    /// where the graceful summary runs.
     fn detect_no_progress(&self) -> Option<LoopDetectionResult> {
         let min_calls = self.config.no_progress_min_calls;
         if min_calls == 0 {
@@ -443,12 +451,7 @@ impl LoopDetector {
             return None;
         }
 
-        if count >= min_calls + 2 {
-            Some(LoopDetectionResult::Break(format!(
-                "Circuit breaker: tool '{}' called {} times with different arguments but identical results — no progress",
-                last.name, count
-            )))
-        } else if count > min_calls {
+        if count > min_calls {
             Some(LoopDetectionResult::Block(format!(
                 "Blocked: tool '{}' called {} times with different arguments but identical results",
                 last.name, count
@@ -656,7 +659,7 @@ mod tests {
     }
 
     #[test]
-    fn no_progress_escalates_to_block_and_break() {
+    fn no_progress_escalates_to_block_and_caps_there() {
         let mut det = LoopDetector::new(config_with_thresholds(5, 4));
 
         // 6 calls with different args, same result.
@@ -664,15 +667,66 @@ mod tests {
             let args = json!({"q": format!("v{i}")});
             det.record("web_fetch", &args, "timeout");
         }
-        // 7th call: count=7 which is >= MIN_CALLS(5)+2 -> Break.
+        // 7th call: count=7. Exact-repeat would break here; no-progress must not.
         let r7 = det.record("web_fetch", &json!({"q": "v6"}), "timeout");
         match r7 {
-            LoopDetectionResult::Break(msg) => {
+            LoopDetectionResult::Block(msg) => {
                 assert!(msg.contains("web_fetch"));
                 assert!(msg.contains("7 times"));
-                assert!(msg.contains("no progress"));
+                assert!(msg.contains("identical results"));
             }
-            other => panic!("expected Break at 7 calls, got {other:?}"),
+            other => panic!("expected Block at 7 calls, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_progress_never_breaks_at_high_call_counts() {
+        // Identical bytes across *different* arguments is ambiguous (empty
+        // search results, idempotent reads), so the detector must keep
+        // returning Block instead of tearing the turn down.
+        let mut det = LoopDetector::new(LoopDetectorConfig {
+            window_size: 40,
+            ..Default::default()
+        });
+
+        for i in 0..12 {
+            let args = json!({"id": format!("member_{i}")});
+            let r = det.record("search", &args, "[]");
+            assert!(
+                !matches!(r, LoopDetectionResult::Break(_)),
+                "no-progress must never Break (call {i}, got {r:?})"
+            );
+        }
+
+        match det.record("search", &json!({"id": "member_12"}), "[]") {
+            LoopDetectionResult::Block(msg) => {
+                assert!(msg.contains("13 times"), "got: {msg}");
+                assert!(msg.contains("identical results"), "got: {msg}");
+            }
+            other => panic!("expected Block at 13 calls, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_progress_min_calls_is_configurable() {
+        let mut det = LoopDetector::new(LoopDetectorConfig {
+            no_progress_min_calls: 3,
+            ..Default::default()
+        });
+
+        for i in 0..2 {
+            let args = json!({"q": format!("v{i}")});
+            assert_eq!(
+                det.record("search", &args, "none"),
+                LoopDetectionResult::Ok,
+                "iteration {i}"
+            );
+        }
+        match det.record("search", &json!({"q": "v2"}), "none") {
+            LoopDetectionResult::Warning(msg) => {
+                assert!(msg.contains("3 times"), "got: {msg}");
+            }
+            other => panic!("expected Warning at the configured threshold, got {other:?}"),
         }
     }
 
@@ -1118,17 +1172,17 @@ mod tests {
     // ── Raised defaults + 0-guard ────────────────────────────────
 
     #[test]
-    fn no_progress_breaks_at_default_min_calls_plus_two() {
+    fn no_progress_blocks_past_default_min_calls_without_breaking() {
         let mut det = LoopDetector::new(default_config()); // min_calls = 8
-        let mut broke_at = None;
+        let mut blocked_at = None;
         for i in 0..12 {
             let r = det.record("file_read", &json!({"path": format!("/x/{i}")}), "same");
-            if matches!(r, LoopDetectionResult::Break(_)) {
-                broke_at = Some(i + 1);
-                break;
+            assert!(!matches!(r, LoopDetectionResult::Break(_)));
+            if blocked_at.is_none() && matches!(r, LoopDetectionResult::Block(_)) {
+                blocked_at = Some(i + 1);
             }
         }
-        assert_eq!(broke_at, Some(10)); // Warning@8, Block@9, Break@10
+        assert_eq!(blocked_at, Some(9)); // Warning@8, Block@9
     }
 
     #[test]
@@ -1222,7 +1276,7 @@ mod tests {
     }
 
     #[test]
-    fn no_progress_still_breaks_other_tools_with_varying_args() {
+    fn no_progress_blocks_other_tools_with_varying_args() {
         let mut detector = LoopDetector::new(LoopDetectorConfig {
             window_size: 20,
             no_progress_min_calls: 15,
@@ -1232,7 +1286,7 @@ mod tests {
             let args = json!({"path": format!("file_{idx}.rs")});
             let res = detector.record("file_read", &args, "same");
             if idx == 16 {
-                assert!(matches!(res, LoopDetectionResult::Break(_)));
+                assert!(matches!(res, LoopDetectionResult::Block(_)));
             }
         }
     }

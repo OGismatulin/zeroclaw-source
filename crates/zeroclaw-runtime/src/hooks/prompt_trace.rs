@@ -154,6 +154,7 @@ mod tests {
                 input_tokens: Some(123),
                 output_tokens: Some(45),
                 cached_input_tokens: Some(7),
+                cache_creation_input_tokens: None,
             }),
             reasoning_content: None,
         };

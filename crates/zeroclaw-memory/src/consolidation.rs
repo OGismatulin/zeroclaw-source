@@ -13,6 +13,7 @@ use crate::traits::{
 use zeroclaw_api::model_provider::ModelProvider;
 use zeroclaw_config::schema::MemoryConfig;
 use zeroclaw_providers::ProviderDispatch;
+use zeroclaw_providers::multimodal::strip_media_markers;
 
 /// Output of consolidation extraction.
 #[derive(Debug, serde::Deserialize)]
@@ -60,15 +61,6 @@ Respond ONLY with valid JSON: {"history_entry": "...", "memory_update": "..." or
 Do not include any text outside the JSON object."#;
 
 const MAX_TYPED_FACTS_PER_TURN: usize = 5;
-
-fn strip_media_markers(text: &str) -> String {
-    // Matches [IMAGE:...], [DOCUMENT:...], [FILE:...], [VIDEO:...], [VOICE:...], [AUDIO:...]
-    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\[(?:IMAGE|DOCUMENT|FILE|VIDEO|VOICE|AUDIO):[^\]]*\]")
-            .expect("media-tag regex must compile")
-    });
-    RE.replace_all(text, "[media attachment]").into_owned()
-}
 
 pub async fn consolidate_turn(
     model_provider: &dyn ModelProvider,
@@ -275,9 +267,9 @@ pub async fn consolidate_turn(
 
         // Retire the older conflicting facts (fork #18): recall filters
         // `superseded_by IS NULL`, so marking supersede is what actually
-        // de-duplicates Core. The marker value is the new entry's key — only
-        // NULL-ness gates recall (no FK/JOIN reads the value), and the new row's
-        // internal id is not available here without an extra round-trip.
+        // de-duplicates Core. Goes through `supersede`, which every memory
+        // decorator forwards (retrieval, audit, scan, agent scope); the fork's
+        // `mark_superseded` stopped at the first decorator without a forward.
         // Gated by the upstream v0.8.3 `conflict_supersede_enabled` kill-switch
         // (default on): the judge is the detector, this flag is the operator
         // switch for whether its verdict is applied.
@@ -305,13 +297,13 @@ pub async fn consolidate_turn(
                 "judge superseded Core facts"
             );
 
-            let refs: Vec<&str> = superseded_ids.iter().map(|s| s.as_str()).collect();
-            if let Err(e) = memory.mark_superseded(&refs, &mem_key).await {
+            if let Err(e) = memory.supersede(&superseded_ids, &mem_key).await {
                 ::zeroclaw_log::record!(
-                    DEBUG,
+                    WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
                         .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                    "mark_superseded skipped"
+                    "memory supersede skipped"
                 );
             }
         }
@@ -470,6 +462,7 @@ fn fact_overlaps_primary_update(
     }
 
     let candidate = MemoryEntry {
+        principal_id: None,
         id: "primary_update_candidate".into(),
         key: "primary_update_candidate".into(),
         content: primary.to_string(),
@@ -1074,6 +1067,7 @@ mod tests {
         let provider = ScriptedProvider::new(FACT_RESPONSE);
         let memory = RecordingMemory::default();
         memory.recall_entries.lock().push(MemoryEntry {
+            principal_id: None,
             id: "survivor".into(),
             key: "core_survivor".into(),
             content: "Use staged rollout".into(),
@@ -1237,6 +1231,7 @@ mod tests {
         let provider = ScriptedProvider::new(TYPED_RESPONSE);
         let memory = RecordingMemory::default();
         memory.recall_entries.lock().push(MemoryEntry {
+            principal_id: None,
             id: "existing".into(),
             key: "core_existing".into(),
             // Exact duplicate of TYPED_RESPONSE's memory_update.
@@ -1314,24 +1309,6 @@ mod tests {
                 .is_char_boundary(result.history_entry.len())
         );
         assert!(result.history_entry.ends_with('…'));
-    }
-
-    #[test]
-    fn strip_media_markers_replaces_all_marker_kinds() {
-        let text = "see [IMAGE:/a.png] [DOCUMENT:/b.pdf] [FILE:/c.txt] \
-                    [VIDEO:/d.mp4] [VOICE:/e.ogg] [AUDIO:/f.mp3] done";
-        let stripped = strip_media_markers(text);
-        assert_eq!(
-            stripped,
-            "see [media attachment] [media attachment] [media attachment] \
-             [media attachment] [media attachment] [media attachment] done"
-        );
-    }
-
-    #[test]
-    fn strip_media_markers_leaves_other_text_unchanged() {
-        let text = "plain sentence with [NOTE:keep me] and no media tags";
-        assert_eq!(strip_media_markers(text), text);
     }
 }
 
@@ -1525,7 +1502,7 @@ mod consolidate_turn_tests {
         .unwrap();
 
         let prompt = provider.last_prompt().expect("model must be called");
-        assert!(prompt.contains("[media attachment]"));
+        assert!(prompt.contains(zeroclaw_providers::multimodal::MEDIA_PLACEHOLDER));
         assert!(
             !prompt.contains("/home/user/private/cat.png"),
             "local paths must not reach the model"
@@ -1885,6 +1862,55 @@ mod integration_tests {
             php.iter().any(|e| e.content.contains("PHP")),
             "adjacent non-conflicting PHP fact must be kept: {:?}",
             php.iter().map(|e| e.content.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    /// The production handle is a decorator stack (retrieval over agent scope
+    /// over scan); the judge's verdict must reach the backing row through it.
+    #[tokio::test]
+    async fn consolidate_supersedes_through_the_agent_memory_stack() {
+        let tmp = TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            agents: std::collections::HashMap::from([(
+                "ops".to_string(),
+                zeroclaw_config::schema::AliasedAgentConfig::default(),
+            )]),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        let mem = crate::create_memory_for_agent(&config, "ops", None)
+            .await
+            .unwrap();
+        mem.store(
+            "core_python",
+            "Основной язык программирования пользователя — Python.",
+            MemoryCategory::Core,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let provider = StubProvider {
+            extraction_reply: r#"{"history_entry": "Сменил основной язык.", "memory_update": "Основной язык программирования пользователя — Rust."}"#.to_string(),
+            judge_reply: "AUTO_PYTHON".into(),
+        };
+        consolidate_turn(
+            &provider,
+            "test-model",
+            None,
+            mem.as_ref(),
+            &zeroclaw_config::schema::MemoryConfig::default(),
+            "Теперь пишу на Rust",
+            "Понял, основной язык — Rust.",
+        )
+        .await
+        .unwrap();
+
+        let retired = mem.get("core_python").await.unwrap().unwrap();
+        assert!(
+            retired.superseded_by.is_some(),
+            "the judge verdict must reach the stored row"
         );
     }
 

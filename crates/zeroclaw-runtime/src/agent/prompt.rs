@@ -4,7 +4,7 @@ use crate::security::AutonomyLevel;
 use crate::skills::Skill;
 use crate::tools::Tool;
 use anyhow::Result;
-use chrono::{Datelike, Local};
+use chrono::{DateTime, Datelike, Local, TimeZone};
 use std::fmt::Write;
 use std::path::Path;
 use zeroclaw_config::schema::IdentityConfig;
@@ -93,10 +93,45 @@ pub struct InteractionContext {
     persistence: SessionPersistence,
 }
 
+/// Header both identity renderers (the direct `append_project_context` and the
+/// channel `IdentitySection`) emit at a section boundary — the single source
+/// for the identity-zone lookup in `system_prompt::project_context_zone`.
+pub(crate) const PROJECT_CONTEXT_HEADER: &str = "## Project Context\n\n";
+
 pub(crate) const TIMESTAMP_ORIENTATION: &str = "This is an interactive conversation with a user; a leading `[CURRENT DATE & TIME: ...]` line on their message is timestamp metadata added by the runtime, not log or API data — treat it as an ordinary conversational message and respond naturally and directly.\n\n";
 
 pub(crate) fn append_timestamp_orientation(prompt: &mut String) {
     prompt.push_str(TIMESTAMP_ORIENTATION);
+}
+
+const USER_TIMESTAMP_OPEN: &str = "[CURRENT DATE & TIME: ";
+const USER_TIMESTAMP_CLOSE: &str = "]\n\n";
+
+/// Prefixes a user message with a `[CURRENT DATE & TIME: ...]` line. This
+/// per-turn line, not the system prompt, is where the model gets the time of
+/// day; see `SystemPromptBuilder::with_defaults`.
+pub(crate) fn timestamp_user_message<Tz>(now: &DateTime<Tz>, message: &str) -> String
+where
+    Tz: TimeZone,
+    Tz::Offset: std::fmt::Display,
+{
+    format!(
+        "{USER_TIMESTAMP_OPEN}{}{USER_TIMESTAMP_CLOSE}{message}",
+        now.format("%Y-%m-%d %H:%M:%S %Z")
+    )
+}
+
+/// The message a user typed, without the timestamp line that
+/// `timestamp_user_message` put in front of it. Text that does not start
+/// with that line is returned unchanged.
+pub fn strip_user_message_timestamp(message: &str) -> &str {
+    message
+        .strip_prefix(USER_TIMESTAMP_OPEN)
+        .and_then(|rest| {
+            let (stamp, typed) = rest.split_once(USER_TIMESTAMP_CLOSE)?;
+            (!stamp.contains('\n')).then_some(typed)
+        })
+        .unwrap_or(message)
 }
 
 pub struct PromptContext<'a> {
@@ -104,6 +139,9 @@ pub struct PromptContext<'a> {
     pub agent_workspace_dir: &'a Path,
     pub model_name: &'a str,
     pub tools: &'a [Box<dyn Tool>],
+    /// Render-time projection of unselected built-in schemas. Execution still
+    /// resolves the complete policy-admitted registry.
+    pub hidden_builtin_names: Option<&'a std::collections::HashSet<String>>,
     pub skills: &'a [Skill],
     pub skills_prompt_mode: zeroclaw_config::schema::SkillsPromptInjectionMode,
     pub identity_config: Option<&'a IdentityConfig>,
@@ -115,22 +153,237 @@ pub struct PromptContext<'a> {
     /// Pre-rendered security policy summary for inclusion in the Safety
     /// prompt section.  When present, the LLM sees the concrete constraints
     /// (allowed commands, forbidden paths, autonomy level) so it can plan
-    /// tool calls without trial-and-error.  See
+    /// tool calls without trial-and-error.
     pub security_summary: Option<String>,
-    /// Autonomy level from config. Controls whether the safety section
-    /// includes "ask before acting" instructions. Full autonomy omits them
-    /// so the model executes tools directly without simulating approval.
+    /// Autonomy level the prompt describes. Full autonomy omits "ask before
+    /// acting" instructions so the model executes tools directly without
+    /// simulating approval. Policy-aware builders separately supply any
+    /// `always_ask` exceptions without expanding this public context struct.
     pub autonomy_level: AutonomyLevel,
+    /// False for isolated / ACP sessions created with `exclude_memory: true`.
+    /// Mirrors `system_prompt::build_system_prompt_with_mode_and_autonomy`'s
+    /// `inject_memory` flag so both prompt builders enforce one policy: when
+    /// it is false, `MEMORY.md` is not injected into the provider-visible
+    /// system prompt.
+    pub inject_memory: bool,
     /// The shell the runtime adapter will spawn, or `None` for a shell-less
     /// runtime (which omits the `Shell:` field and the dialect guidance).
     /// Resolved from `RuntimeAdapter::shell_profile` so the reported shell
     /// cannot drift from the executed one.
     pub shell_profile: Option<zeroclaw_api::runtime_traits::ShellProfile>,
+    /// Pre-rendered `IdentitySection` text. A long-lived session renders its
+    /// personality files once and passes the same text every turn, so an edit
+    /// to `AGENTS.md`/`SOUL.md`/... mid-session does not change the system
+    /// prompt (and with it every provider prompt-cache entry hashed behind
+    /// it) for each live session on its next turn. `None` reads the files
+    /// now. See [`render_identity_section`].
+    pub identity_snapshot: Option<&'a str>,
+}
+
+/// Render the `## Project Context` block from the agent workspace's
+/// personality files (or its AIEOS identity). This reads the files from disk
+/// on every call; callers that build a prompt repeatedly for one session
+/// should render once and pass the text through
+/// [`PromptContext::identity_snapshot`].
+pub fn render_identity_section(
+    identity_config: Option<&IdentityConfig>,
+    agent_workspace_dir: &Path,
+    inject_memory: bool,
+) -> String {
+    let profile = if inject_memory {
+        personality::load_personality(agent_workspace_dir)
+    } else {
+        personality::load_personality_files(
+            agent_workspace_dir,
+            &personality::personality_files_without_memory(),
+        )
+    };
+    render_identity_with_profile(identity_config, agent_workspace_dir, &profile).text
+}
+
+/// The text and source-file names belong to the same historical read. Disk
+/// remains canonical for new renders; this manifest describes the cached text.
+#[derive(Debug)]
+pub(crate) struct IdentitySnapshot {
+    pub text: String,
+    pub files: Vec<String>,
+    has_aieos: bool,
+}
+
+impl IdentitySnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && !self.has_aieos
+    }
+}
+
+/// Unlike the legacy renderer, session capture must not freeze read failures.
+pub(crate) fn render_identity_snapshot(
+    identity_config: Option<&IdentityConfig>,
+    agent_workspace_dir: &Path,
+    inject_memory: bool,
+) -> Result<IdentitySnapshot> {
+    let filenames = if inject_memory {
+        personality::PERSONALITY_FILES.to_vec()
+    } else {
+        personality::personality_files_without_memory()
+    };
+    let profile = capture_personality_profile(agent_workspace_dir, &filenames)?;
+    let aieos = if let Some(config) = identity_config
+        && identity::is_aieos_configured(config)
+    {
+        match identity::load_aieos_identity(config, agent_workspace_dir) {
+            Ok(Some(aieos)) => Some(aieos),
+            // The configuration guard excludes the loader's unconfigured case.
+            // A configured identity must load before a session can cache it.
+            Ok(None) => {
+                anyhow::bail!("Could not load AIEOS identity: no configured identity loaded")
+            }
+            Err(error) => anyhow::bail!("Could not load AIEOS identity: {error}"),
+        }
+    } else {
+        None
+    };
+    Ok(render_identity_with_aieos(&profile, aieos.as_ref()))
+}
+
+/// How many times a capture is retried when a skipped file turns out to
+/// have text on the recheck (an editor saving it mid-read).
+const PERSONALITY_CAPTURE_ATTEMPTS: usize = 3;
+
+/// The shared loader treats an unreadable or empty file like a missing one.
+/// Recheck only the files it skipped: one that exists but cannot be read
+/// fails the capture, and one that now has text means the file changed
+/// during the read, so the whole profile is read again rather than pinning
+/// a snapshot that lacks it.
+fn capture_personality_profile(
+    agent_workspace_dir: &Path,
+    filenames: &[&str],
+) -> Result<personality::PersonalityProfile> {
+    capture_personality_profile_with(agent_workspace_dir, || {
+        personality::load_personality_files(agent_workspace_dir, filenames)
+    })
+}
+
+fn capture_personality_profile_with(
+    agent_workspace_dir: &Path,
+    mut load: impl FnMut() -> personality::PersonalityProfile,
+) -> Result<personality::PersonalityProfile> {
+    let mut changed = None;
+    for _ in 0..PERSONALITY_CAPTURE_ATTEMPTS {
+        let profile = load();
+        changed = None;
+        for name in &profile.missing {
+            match std::fs::read_to_string(agent_workspace_dir.join(name)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    anyhow::bail!("Could not read personality file {name}: {error}");
+                }
+                Ok(raw) if !raw.trim().is_empty() => {
+                    changed = Some(name.clone());
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if changed.is_none() {
+            return Ok(profile);
+        }
+    }
+    let name = changed.unwrap_or_default();
+    anyhow::bail!("Personality file {name} kept changing while it was being read")
+}
+
+fn render_identity_with_profile(
+    identity_config: Option<&IdentityConfig>,
+    agent_workspace_dir: &Path,
+    profile: &personality::PersonalityProfile,
+) -> IdentitySnapshot {
+    let aieos = if let Some(config) = identity_config
+        && identity::is_aieos_configured(config)
+    {
+        identity::load_aieos_identity(config, agent_workspace_dir)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    render_identity_with_aieos(profile, aieos.as_ref())
+}
+
+fn render_identity_with_aieos(
+    profile: &personality::PersonalityProfile,
+    aieos: Option<&identity::AieosIdentity>,
+) -> IdentitySnapshot {
+    let mut prompt = String::from(PROJECT_CONTEXT_HEADER);
+    let mut has_aieos = false;
+    if let Some(aieos) = aieos {
+        let rendered = identity::aieos_to_system_prompt(aieos);
+        if !rendered.is_empty() {
+            prompt.push_str(&rendered);
+            prompt.push_str("\n\n");
+            has_aieos = true;
+        }
+    }
+
+    if !has_aieos {
+        prompt.push_str(
+            "The following workspace files define your identity, behavior, and context.\n\n",
+        );
+    }
+
+    prompt.push_str(&profile.render());
+    IdentitySnapshot {
+        text: prompt,
+        files: profile.files.iter().map(|file| file.name.clone()).collect(),
+        has_aieos,
+    }
+}
+
+/// Model-facing Full-autonomy approval contract used by [`SafetySection`].
+/// ReadOnly is not prompted. Uncovered Full tools are auto-approved.
+/// `always_ask` still prompts, or fails closed when no approver is present.
+fn full_autonomy_safety_lines(always_ask: &[String]) -> String {
+    let mut lines = String::from(
+        "- Full autonomy auto-approves tools that are not listed in `always_ask`.\n\
+         - Read-only mode is not prompted; execution is blocked elsewhere.\n",
+    );
+    if always_ask.iter().any(|tool| tool == "*") {
+        lines.push_str(
+            "- `always_ask` is set to `*`, so every tool still requires operator approval, or fails closed when no approver is present. Do not assume a tool can run without approval.\n",
+        );
+    } else if always_ask.is_empty() {
+        lines.push_str(
+            "- No tools are listed in `always_ask`.\n\
+             - Execute tools and actions directly — no extra approval needed.\n\
+             - You have full access to all configured tools. Use them confidently to accomplish tasks.\n",
+        );
+    } else {
+        lines.push_str(
+            "- These tools still require operator approval, or fail closed when no approver is present: ",
+        );
+        lines.push_str(&always_ask.join(", "));
+        lines.push_str(
+            ".\n- Execute uncovered tools directly — no extra approval needed for those.\n",
+        );
+    }
+    lines.push_str(
+        "- Only refuse an action if the runtime explicitly rejects it — do not preemptively decline.",
+    );
+    lines
 }
 
 pub trait PromptSection: Send + Sync {
     fn name(&self) -> &str;
     fn build(&self, ctx: &PromptContext<'_>) -> Result<String>;
+
+    /// Build with canonical approval-policy details when the caller has them.
+    /// The default preserves compatibility for third-party prompt sections.
+    fn build_with_approval_policy(
+        &self,
+        ctx: &PromptContext<'_>,
+        _always_ask: &[String],
+    ) -> Result<String> {
+        self.build(ctx)
+    }
 }
 
 #[derive(Default)]
@@ -139,10 +392,17 @@ pub struct SystemPromptBuilder {
 }
 
 impl SystemPromptBuilder {
+    /// Sections every long-lived agent session shares. `DateTimeSection` is
+    /// deliberately absent: it renders `Local::now()`, so the system block's
+    /// content (and with it every provider prompt-cache entry hashed behind
+    /// it) would change once a day per session. The per-turn
+    /// `[CURRENT DATE & TIME]` user-message prefix is the authoritative
+    /// clock, so the cached system prefix stays byte-stable. Builders that
+    /// also want the date in the system prompt opt in by adding the section
+    /// explicitly.
     pub fn with_defaults() -> Self {
         Self {
             sections: vec![
-                Box::new(DateTimeSection),
                 Box::new(InteractionSection),
                 Box::new(IdentitySection),
                 Box::new(ToolHonestySection),
@@ -163,9 +423,20 @@ impl SystemPromptBuilder {
     }
 
     pub fn build(&self, ctx: &PromptContext<'_>) -> Result<String> {
+        self.build_with_approval_policy(ctx, &[])
+    }
+
+    /// Render built-in policy-aware sections from the same `always_ask`
+    /// values that execution enforces, while leaving custom sections source
+    /// compatible through `PromptSection`'s default method.
+    pub fn build_with_approval_policy(
+        &self,
+        ctx: &PromptContext<'_>,
+        always_ask: &[String],
+    ) -> Result<String> {
         let mut output = String::new();
         for section in &self.sections {
-            let part = section.build(ctx)?;
+            let part = section.build_with_approval_policy(ctx, always_ask)?;
             if part.trim().is_empty() {
                 continue;
             }
@@ -185,6 +456,11 @@ pub struct SkillsSection;
 pub struct WorkspaceSection;
 pub struct RuntimeSection;
 pub struct ShellSection;
+/// Renders the current local date. Opt-in only: it re-reads the clock on
+/// every render, so including it in a cached system prompt invalidates the
+/// prompt-cache prefix for every session once a day. Long-lived sessions get
+/// the date from the per-turn user-message prefix instead; see
+/// `SystemPromptBuilder::with_defaults`.
 pub struct DateTimeSection;
 pub struct ChannelMediaSection;
 
@@ -248,30 +524,14 @@ impl PromptSection for IdentitySection {
     }
 
     fn build(&self, ctx: &PromptContext<'_>) -> Result<String> {
-        let mut prompt = String::from("## Project Context\n\n");
-        let mut has_aieos = false;
-        if let Some(config) = ctx.identity_config
-            && identity::is_aieos_configured(config)
-            && let Ok(Some(aieos)) = identity::load_aieos_identity(config, ctx.agent_workspace_dir)
-        {
-            let rendered = identity::aieos_to_system_prompt(&aieos);
-            if !rendered.is_empty() {
-                prompt.push_str(&rendered);
-                prompt.push_str("\n\n");
-                has_aieos = true;
-            }
+        if let Some(snapshot) = ctx.identity_snapshot {
+            return Ok(snapshot.to_string());
         }
-
-        if !has_aieos {
-            prompt.push_str(
-                "The following workspace files define your identity, behavior, and context.\n\n",
-            );
-        }
-
-        let profile = personality::load_personality(ctx.agent_workspace_dir);
-        prompt.push_str(&profile.render());
-
-        Ok(prompt)
+        Ok(render_identity_section(
+            ctx.identity_config,
+            ctx.agent_workspace_dir,
+            ctx.inject_memory,
+        ))
     }
 }
 
@@ -310,6 +570,12 @@ impl PromptSection for ToolsSection {
 
         let mut out = String::from("## Tools\n\n");
         for tool in ctx.tools {
+            if ctx
+                .hidden_builtin_names
+                .is_some_and(|names| names.contains(tool.name()))
+            {
+                continue;
+            }
             let i18n_description = crate::i18n::get_tool_description(tool.name());
             let desc = i18n_description.unwrap_or_else(|| tool.description());
             let _ = writeln!(
@@ -334,10 +600,19 @@ impl PromptSection for SafetySection {
     }
 
     fn build(&self, ctx: &PromptContext<'_>) -> Result<String> {
+        self.build_with_approval_policy(ctx, &[])
+    }
+
+    fn build_with_approval_policy(
+        &self,
+        ctx: &PromptContext<'_>,
+        always_ask: &[String],
+    ) -> Result<String> {
         let mut out = String::from("## Safety\n\n- Do not exfiltrate private data.\n");
 
-        // Omit "ask before acting" instructions when autonomy is Full —
-        // mirrors build_system_prompt_with_mode_and_autonomy.
+        // Omit generic "ask before acting" instructions when autonomy is Full —
+        // mirrors build_system_prompt_with_mode_and_autonomy. `always_ask`
+        // exceptions are spelled out in the Full branch below.
         if ctx.autonomy_level != AutonomyLevel::Full {
             out.push_str(
                 "- Do not run destructive commands without asking.\n\
@@ -354,22 +629,22 @@ impl PromptSection for SafetySection {
         {
             out.push_str(guidance);
         }
-        out.push_str(match ctx.autonomy_level {
-            AutonomyLevel::Full => {
-                "- Execute tools and actions directly — no extra approval needed.\n\
-                 - You have full access to all configured tools. Use them confidently to accomplish tasks.\n\
-                 - Only refuse an action if the runtime explicitly rejects it — do not preemptively decline."
-            }
+        match ctx.autonomy_level {
+            AutonomyLevel::Full => out.push_str(&full_autonomy_safety_lines(always_ask)),
             AutonomyLevel::ReadOnly => {
-                "- This runtime is read-only. Write operations will be rejected by the runtime if attempted.\n\
-                 - Use read-only tools freely and confidently."
+                out.push_str(
+                    "- This runtime is read-only. Write operations will be rejected by the runtime if attempted.\n\
+                     - Use read-only tools freely and confidently.",
+                );
             }
             AutonomyLevel::Supervised => {
-                "- Ask for approval when the runtime policy requires it for the specific action.\n\
-                 - Do not preemptively refuse actions — attempt them and let the runtime enforce restrictions.\n\
-                 - Use available tools confidently; the security policy will enforce boundaries."
+                out.push_str(
+                    "- Ask for approval when the runtime policy requires it for the specific action.\n\
+                     - Do not preemptively refuse actions — attempt them and let the runtime enforce restrictions.\n\
+                     - Use available tools confidently; the security policy will enforce boundaries.",
+                );
             }
-        });
+        }
 
         // Append concrete security policy constraints when available.
         // This tells the LLM exactly what commands are allowed, which paths
@@ -505,6 +780,54 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use zeroclaw_api::tool::Tool;
+
+    #[test]
+    fn personality_capture_rereads_a_file_that_gained_text_during_the_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("SOUL.md"), "be kind").unwrap();
+        let mut loads = 0;
+        let profile = capture_personality_profile_with(dir.path(), || {
+            loads += 1;
+            if loads == 1 {
+                // The first read saw the file mid-save, empty.
+                personality::PersonalityProfile {
+                    missing: vec!["SOUL.md".to_string()],
+                    ..Default::default()
+                }
+            } else {
+                personality::load_personality_files(dir.path(), &["SOUL.md"])
+            }
+        })
+        .unwrap();
+        assert_eq!(loads, 2);
+        assert!(profile.missing.is_empty());
+        assert_eq!(profile.files[0].content, "be kind");
+    }
+
+    #[test]
+    fn personality_capture_fails_when_a_file_keeps_changing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("SOUL.md"), "be kind").unwrap();
+        let mut loads = 0;
+        let error = capture_personality_profile_with(dir.path(), || {
+            loads += 1;
+            personality::PersonalityProfile {
+                missing: vec!["SOUL.md".to_string()],
+                ..Default::default()
+            }
+        })
+        .unwrap_err();
+        assert_eq!(loads, PERSONALITY_CAPTURE_ATTEMPTS);
+        assert!(error.to_string().contains("SOUL.md"), "{error}");
+    }
+
+    #[test]
+    fn personality_capture_accepts_files_that_are_really_missing_or_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("USER.md"), "  \n").unwrap();
+        let profile = capture_personality_profile(dir.path(), &["SOUL.md", "USER.md"]).unwrap();
+        assert_eq!(profile.missing, ["SOUL.md", "USER.md"]);
+    }
 
     zeroclaw_api::mock_tool_attribution!(TestTool);
     zeroclaw_api::mock_tool_attribution!(ReadSkillTestTool);
@@ -650,6 +973,83 @@ mod tests {
         }
     }
 
+    /// Builds an `IdentitySection` prompt over a temp workspace that contains
+    /// both a `MEMORY.md` sentinel and a `SOUL.md` control file, at the given
+    /// `inject_memory` setting. Returns the rendered section.
+    #[cfg(test)]
+    fn identity_section_with_memory_sentinel(inject_memory: bool) -> (String, std::path::PathBuf) {
+        let workspace =
+            std::env::temp_dir().join(format!("zeroclaw_prompt_mem_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("MEMORY.md"), "MEMORY_MD_SENTINEL_9341").unwrap();
+        std::fs::write(workspace.join("SOUL.md"), "SOUL_MD_CONTROL_9341").unwrap();
+
+        let tools: Vec<Box<dyn Tool>> = vec![];
+        let ctx = PromptContext {
+            workspace_dir: &workspace,
+            agent_workspace_dir: &workspace,
+            model_name: "test-model",
+            tools: &tools,
+            skills: &[],
+            skills_prompt_mode: zeroclaw_config::schema::SkillsPromptInjectionMode::Full,
+            identity_config: None,
+            interaction: None,
+            dispatcher_instructions: "",
+            hidden_builtin_names: None,
+            sends_native_tool_specs: false,
+            security_summary: None,
+            autonomy_level: AutonomyLevel::Supervised,
+            inject_memory,
+            shell_profile: None,
+            identity_snapshot: None,
+        };
+
+        let output = IdentitySection.build(&ctx).unwrap();
+        (output, workspace)
+    }
+
+    /// An isolated / ACP session (`exclude_memory: true` => `inject_memory:
+    /// false`) must not leak curated `MEMORY.md` content into the
+    /// provider-visible system prompt. The picker/Help copy promises
+    /// "persistent memory isolated"; this is the prompt-side half of that
+    /// guarantee.
+    #[test]
+    fn identity_section_omits_memory_md_when_inject_memory_false() {
+        let (output, workspace) = identity_section_with_memory_sentinel(false);
+
+        assert!(
+            !output.contains("MEMORY_MD_SENTINEL_9341"),
+            "MEMORY.md content must be absent when inject_memory is false, got:\n{output}"
+        );
+        // Positive control in the same direction: the section is not simply
+        // empty, so the assertion above cannot pass vacuously.
+        assert!(
+            output.contains("SOUL_MD_CONTROL_9341"),
+            "non-memory personality files must still load when inject_memory is false, got:\n{output}"
+        );
+
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    /// The Chat path (`exclude_memory: false`) is unchanged: curated memory
+    /// still reaches the prompt. Guards against "fix" the gate by always
+    /// dropping MEMORY.md.
+    #[test]
+    fn identity_section_includes_memory_md_when_inject_memory_true() {
+        let (output, workspace) = identity_section_with_memory_sentinel(true);
+
+        assert!(
+            output.contains("MEMORY_MD_SENTINEL_9341"),
+            "MEMORY.md content must still load when inject_memory is true, got:\n{output}"
+        );
+        assert!(
+            output.contains("SOUL_MD_CONTROL_9341"),
+            "SOUL.md must load when inject_memory is true, got:\n{output}"
+        );
+
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
     #[test]
     fn identity_section_with_aieos_includes_workspace_files() {
         let workspace =
@@ -678,11 +1078,14 @@ mod tests {
             identity_config: Some(&identity_config),
             interaction: None,
             dispatcher_instructions: "",
+            hidden_builtin_names: None,
             sends_native_tool_specs: false,
 
             security_summary: None,
             autonomy_level: AutonomyLevel::Supervised,
+            inject_memory: true,
             shell_profile: None,
+            identity_snapshot: None,
         };
 
         let section = IdentitySection;
@@ -701,6 +1104,33 @@ mod tests {
     }
 
     #[test]
+    fn legacy_identity_renderer_tolerates_aieos_load_failure() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let identity = workspace.path().join("identity.json");
+        std::fs::write(workspace.path().join("AGENTS.md"), "SURVIVING_MARKDOWN").unwrap();
+        let config = IdentityConfig {
+            format: "aieos".into(),
+            aieos_path: Some("identity.json".into()),
+            aieos_inline: None,
+        };
+
+        for failure in ["missing", "malformed", "directory"] {
+            match failure {
+                "missing" => {}
+                "malformed" => std::fs::write(&identity, "{invalid JSON").unwrap(),
+                "directory" => {
+                    std::fs::remove_file(&identity).unwrap();
+                    std::fs::create_dir(&identity).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let rendered = render_identity_section(Some(&config), workspace.path(), true);
+            assert!(rendered.contains("SURVIVING_MARKDOWN"));
+            assert!(rendered.contains("The following workspace files define your identity"));
+        }
+    }
+
+    #[test]
     fn prompt_builder_assembles_sections() {
         let tools: Vec<Box<dyn Tool>> = vec![Box::new(TestTool)];
         let ctx = PromptContext {
@@ -713,11 +1143,14 @@ mod tests {
             identity_config: None,
             interaction: None,
             dispatcher_instructions: "instr",
+            hidden_builtin_names: None,
             sends_native_tool_specs: false,
 
             security_summary: None,
             autonomy_level: AutonomyLevel::Supervised,
+            inject_memory: true,
             shell_profile: None,
+            identity_snapshot: None,
         };
         let prompt = SystemPromptBuilder::with_defaults().build(&ctx).unwrap();
         assert!(prompt.contains("## Tools"));
@@ -739,10 +1172,13 @@ mod tests {
             identity_config: None,
             interaction: Some(&interaction),
             dispatcher_instructions: "",
+            hidden_builtin_names: None,
             sends_native_tool_specs: false,
             security_summary: None,
             autonomy_level: AutonomyLevel::Supervised,
+            inject_memory: true,
             shell_profile: None,
+            identity_snapshot: None,
         };
 
         let output = InteractionSection.build(&ctx).unwrap();
@@ -776,10 +1212,13 @@ mod tests {
             identity_config: None,
             interaction: Some(&interaction),
             dispatcher_instructions: "",
+            hidden_builtin_names: None,
             sends_native_tool_specs: false,
             security_summary: None,
             autonomy_level: AutonomyLevel::Supervised,
+            inject_memory: true,
             shell_profile: None,
+            identity_snapshot: None,
         };
 
         let prompt = SystemPromptBuilder::with_defaults().build(&ctx).unwrap();
@@ -800,11 +1239,14 @@ mod tests {
             identity_config: None,
             interaction: None,
             dispatcher_instructions: "",
+            hidden_builtin_names: None,
             sends_native_tool_specs: true,
 
             security_summary: None,
             autonomy_level: AutonomyLevel::Supervised,
+            inject_memory: true,
             shell_profile: None,
+            identity_snapshot: None,
         };
         let prompt = SystemPromptBuilder::with_defaults().build(&ctx).unwrap();
         assert!(!prompt.contains("## Tools"));
@@ -825,11 +1267,14 @@ mod tests {
             identity_config: None,
             interaction: None,
             dispatcher_instructions: "",
+            hidden_builtin_names: None,
             sends_native_tool_specs: false,
 
             security_summary: None,
             autonomy_level: AutonomyLevel::Supervised,
+            inject_memory: true,
             shell_profile: None,
+            identity_snapshot: None,
         };
 
         let prompt = SystemPromptBuilder::with_defaults().build(&ctx).unwrap();
@@ -841,6 +1286,100 @@ mod tests {
         assert!(prompt.contains("## Project Context"));
         assert!(prompt.contains("## Workspace"));
         assert!(prompt.contains("## Runtime"));
+    }
+
+    #[test]
+    fn identity_precedes_tools_and_skills_in_channel_and_direct_builders() {
+        let workspace = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(workspace.path().join("AGENTS.md"), "PARITY_IDENTITY_MARKER")
+            .expect("write AGENTS.md");
+        let skills = vec![crate::skills::Skill {
+            name: "parity-skill".into(),
+            description: "Parity skill metadata".into(),
+            description_localizations: Default::default(),
+            version: "1.0.0".into(),
+            author: None,
+            tags: vec![],
+            tools: vec![],
+            prompts: vec![],
+            slash_options: Vec::new(),
+            always: false,
+            location: None,
+        }];
+
+        // Channel path: `SystemPromptBuilder::with_defaults` renders
+        // `IdentitySection` second, before ToolHonesty/Tools/Skills, so the
+        // identity zone survives head-retained budget truncation.
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(TestTool)];
+        let ctx = PromptContext {
+            workspace_dir: workspace.path(),
+            agent_workspace_dir: workspace.path(),
+            model_name: "test-model",
+            tools: &tools,
+            skills: &skills,
+            skills_prompt_mode: zeroclaw_config::schema::SkillsPromptInjectionMode::Full,
+            identity_config: None,
+            interaction: None,
+            dispatcher_instructions: "",
+            hidden_builtin_names: None,
+            sends_native_tool_specs: false,
+            security_summary: None,
+            autonomy_level: AutonomyLevel::Supervised,
+            inject_memory: true,
+            shell_profile: None,
+            identity_snapshot: None,
+        };
+        let channel_prompt = SystemPromptBuilder::with_defaults().build(&ctx).unwrap();
+        let channel_project = channel_prompt
+            .find("## Project Context")
+            .expect("channel project context");
+        let channel_tools = channel_prompt.find("## Tools").expect("channel tools");
+        let channel_skills = channel_prompt
+            .find("## Available Skills")
+            .expect("channel skills");
+        assert!(
+            channel_project < channel_tools,
+            "channel builder must render identity before tools"
+        );
+        assert!(
+            channel_project < channel_skills,
+            "channel builder must render identity before skills"
+        );
+
+        // Direct path (cron/CLI/headless turns): the assembled prompt builder
+        // must hold the same order — identity first, then tools/skills.
+        let direct_prompt = crate::agent::system_prompt::build_system_prompt_with_mode_and_autonomy(
+            workspace.path(),
+            "test-model",
+            &[("test_tool", "tool desc")],
+            &skills,
+            None,
+            Some(8_000),
+            None,
+            false,
+            zeroclaw_config::schema::SkillsPromptInjectionMode::Full,
+            false,
+            0,
+            true,
+            false,
+            None,
+            None,
+        );
+        let direct_project = direct_prompt
+            .find("## Project Context")
+            .expect("direct project context");
+        let direct_tools = direct_prompt.find("## Tools").expect("direct tools");
+        let direct_skills = direct_prompt
+            .find("## Available Skills")
+            .expect("direct skills");
+        assert!(
+            direct_project < direct_tools,
+            "direct builder must render identity before tools"
+        );
+        assert!(
+            direct_project < direct_skills,
+            "direct builder must render identity before skills"
+        );
     }
 
     #[test]
@@ -880,11 +1419,14 @@ mod tests {
             identity_config: None,
             interaction: None,
             dispatcher_instructions: "",
+            hidden_builtin_names: None,
             sends_native_tool_specs: false,
 
             security_summary: None,
             autonomy_level: AutonomyLevel::Supervised,
+            inject_memory: true,
             shell_profile: None,
+            identity_snapshot: None,
         };
 
         let output = SkillsSection.build(&ctx).unwrap();
@@ -935,11 +1477,14 @@ mod tests {
             identity_config: None,
             interaction: None,
             dispatcher_instructions: "",
+            hidden_builtin_names: None,
             sends_native_tool_specs: false,
 
             security_summary: None,
             autonomy_level: AutonomyLevel::Supervised,
+            inject_memory: true,
             shell_profile: None,
+            identity_snapshot: None,
         };
 
         let output = SkillsSection.build(&ctx).unwrap();
@@ -980,10 +1525,13 @@ mod tests {
             identity_config: None,
             interaction: None,
             dispatcher_instructions: "",
+            hidden_builtin_names: None,
             sends_native_tool_specs: false,
             security_summary: None,
             autonomy_level: AutonomyLevel::Supervised,
+            inject_memory: true,
             shell_profile: None,
+            identity_snapshot: None,
         };
 
         let output = SkillsSection.build(&ctx).unwrap();
@@ -1031,10 +1579,13 @@ mod tests {
             identity_config: None,
             interaction: None,
             dispatcher_instructions: "",
+            hidden_builtin_names: None,
             sends_native_tool_specs: false,
             security_summary: None,
             autonomy_level: AutonomyLevel::Supervised,
+            inject_memory: true,
             shell_profile: None,
+            identity_snapshot: None,
         };
 
         let output = SkillsSection.build(&ctx).unwrap();
@@ -1060,14 +1611,22 @@ mod tests {
             identity_config: None,
             interaction: None,
             dispatcher_instructions: "instr",
+            hidden_builtin_names: None,
             sends_native_tool_specs: false,
 
             security_summary: None,
             autonomy_level: AutonomyLevel::Supervised,
+            inject_memory: true,
             shell_profile: None,
+            identity_snapshot: None,
         };
 
-        let rendered = DateTimeSection.build(&ctx).unwrap();
+        // The section is opt-in: it must still render when a builder adds it
+        // explicitly (the delegate sub-agent path does exactly that).
+        let rendered = SystemPromptBuilder::default()
+            .add_section(Box::new(DateTimeSection))
+            .build(&ctx)
+            .unwrap();
         assert!(rendered.starts_with("## CRITICAL CONTEXT: CURRENT DATE\n\n"));
         assert!(!rendered.contains("CURRENT DATE & TIME"));
 
@@ -1077,6 +1636,85 @@ mod tests {
         assert!(payload.contains("UTC offset:"));
         assert!(!payload.contains("Time:"));
         assert!(!payload.contains("ISO 8601:"));
+    }
+
+    #[test]
+    fn timestamp_user_message_prefixes_time_of_day_and_utc_offset() {
+        let now = chrono::FixedOffset::west_opt(8 * 3600)
+            .unwrap()
+            .with_ymd_and_hms(2026, 3, 14, 21, 38, 5)
+            .unwrap();
+
+        assert_eq!(
+            timestamp_user_message(&now, "What time is it?"),
+            "[CURRENT DATE & TIME: 2026-03-14 21:38:05 -08:00]\n\nWhat time is it?"
+        );
+    }
+
+    #[test]
+    fn strip_user_message_timestamp_undoes_only_the_runtime_prefix() {
+        let now = chrono::FixedOffset::west_opt(8 * 3600)
+            .unwrap()
+            .with_ymd_and_hms(2026, 3, 14, 21, 38, 5)
+            .unwrap();
+        let typed = "Plan the Postgres migration\n\nwith two steps";
+        assert_eq!(
+            strip_user_message_timestamp(&timestamp_user_message(&now, typed)),
+            typed
+        );
+        // Text that merely mentions the label, or has no closing line, stays.
+        for untouched in [
+            "no prefix here",
+            "[CURRENT DATE & TIME: never closed",
+            "[CURRENT DATE & TIME: two\nlines]\n\nbody",
+            "quoted [CURRENT DATE & TIME: 2026-03-14 21:38:05 -08:00]\n\nlater",
+        ] {
+            assert_eq!(strip_user_message_timestamp(untouched), untouched);
+        }
+    }
+
+    #[test]
+    fn with_defaults_omits_current_date_for_prompt_cache_stability() {
+        let tools: Vec<Box<dyn Tool>> = vec![];
+        let ctx = PromptContext {
+            workspace_dir: Path::new("/tmp"),
+            agent_workspace_dir: Path::new("/tmp"),
+            model_name: "test-model",
+            tools: &tools,
+            skills: &[],
+            skills_prompt_mode: zeroclaw_config::schema::SkillsPromptInjectionMode::Full,
+            identity_config: None,
+            interaction: None,
+            dispatcher_instructions: "instr",
+            hidden_builtin_names: None,
+            sends_native_tool_specs: false,
+
+            security_summary: None,
+            autonomy_level: AutonomyLevel::Supervised,
+            inject_memory: true,
+            shell_profile: None,
+            identity_snapshot: None,
+        };
+
+        // The system prompt is the cached prefix of every long-lived session,
+        // so it must not embed the wall-clock date: the per-turn
+        // `[CURRENT DATE & TIME]` user-message prefix carries it instead. A
+        // date here would invalidate every session's prompt cache once a day.
+        // `PromptContext` has no clock seam, so byte-identity across days
+        // cannot be asserted directly; asserting the absence of today's
+        // rendered date is the available equivalent, and it cannot flake at
+        // a midnight rollover because the rendered prompt contains no date
+        // at all.
+        let rendered = SystemPromptBuilder::with_defaults().build(&ctx).unwrap();
+        assert!(
+            !rendered.contains("CRITICAL CONTEXT: CURRENT DATE"),
+            "with_defaults must not embed the datetime section header: {rendered}"
+        );
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        assert!(
+            !rendered.contains(&today),
+            "with_defaults must not embed today's date ({today}) for prompt-cache stability"
+        );
     }
 
     #[test]
@@ -1114,11 +1752,14 @@ mod tests {
             identity_config: None,
             interaction: None,
             dispatcher_instructions: "",
+            hidden_builtin_names: None,
             sends_native_tool_specs: false,
 
             security_summary: None,
             autonomy_level: AutonomyLevel::Supervised,
+            inject_memory: true,
             shell_profile: None,
+            identity_snapshot: None,
         };
 
         let prompt = SystemPromptBuilder::with_defaults().build(&ctx).unwrap();
@@ -1152,11 +1793,14 @@ mod tests {
             identity_config: None,
             interaction: None,
             dispatcher_instructions: "",
+            hidden_builtin_names: None,
             sends_native_tool_specs: false,
 
             security_summary: Some(summary.clone()),
             autonomy_level: AutonomyLevel::Supervised,
+            inject_memory: true,
             shell_profile: None,
+            identity_snapshot: None,
         };
 
         let output = SafetySection.build(&ctx).unwrap();
@@ -1191,11 +1835,14 @@ mod tests {
             identity_config: None,
             interaction: None,
             dispatcher_instructions: "",
+            hidden_builtin_names: None,
             sends_native_tool_specs: false,
 
             security_summary: None,
             autonomy_level: AutonomyLevel::Supervised,
+            inject_memory: true,
             shell_profile: None,
+            identity_snapshot: None,
         };
 
         let output = SafetySection.build(&ctx).unwrap();
@@ -1222,11 +1869,14 @@ mod tests {
             identity_config: None,
             interaction: None,
             dispatcher_instructions: "",
+            hidden_builtin_names: None,
             sends_native_tool_specs: false,
 
             security_summary: None,
             autonomy_level: AutonomyLevel::Full,
+            inject_memory: true,
             shell_profile: None,
+            identity_snapshot: None,
         };
 
         let output = SafetySection.build(&ctx).unwrap();
@@ -1246,6 +1896,91 @@ mod tests {
             output.contains("Do not exfiltrate"),
             "full autonomy should still include data exfiltration guard"
         );
+        assert!(
+            output.contains("always_ask"),
+            "full autonomy contract must mention always_ask even when none are configured"
+        );
+        assert!(
+            !output.contains("no extra approval needed.")
+                || output.contains("No tools are listed in `always_ask`"),
+            "empty always_ask must not claim unconditional extra-approval exemption"
+        );
+    }
+
+    #[test]
+    fn safety_section_full_autonomy_names_exact_always_ask() {
+        let tools: Vec<Box<dyn Tool>> = vec![];
+        let always_ask = ["shell".to_string()];
+        let ctx = PromptContext {
+            workspace_dir: Path::new("/tmp"),
+            agent_workspace_dir: Path::new("/tmp"),
+            model_name: "test-model",
+            tools: &tools,
+            skills: &[],
+            skills_prompt_mode: zeroclaw_config::schema::SkillsPromptInjectionMode::Full,
+            identity_config: None,
+            interaction: None,
+            dispatcher_instructions: "",
+            hidden_builtin_names: None,
+            sends_native_tool_specs: false,
+            security_summary: None,
+            autonomy_level: AutonomyLevel::Full,
+            inject_memory: true,
+            shell_profile: None,
+            identity_snapshot: None,
+        };
+
+        let output = SafetySection
+            .build_with_approval_policy(&ctx, &always_ask)
+            .unwrap();
+        assert!(
+            output.contains("shell"),
+            "exact always_ask tool must be named in the Full safety contract"
+        );
+        assert!(
+            output.contains("still require operator approval"),
+            "must say always_ask tools still prompt"
+        );
+        assert!(
+            !output.contains("No tools are listed in `always_ask`"),
+            "must not claim the always_ask list is empty"
+        );
+    }
+
+    #[test]
+    fn safety_section_full_autonomy_names_wildcard_always_ask() {
+        let tools: Vec<Box<dyn Tool>> = vec![];
+        let always_ask = ["*".to_string()];
+        let ctx = PromptContext {
+            workspace_dir: Path::new("/tmp"),
+            agent_workspace_dir: Path::new("/tmp"),
+            model_name: "test-model",
+            tools: &tools,
+            skills: &[],
+            skills_prompt_mode: zeroclaw_config::schema::SkillsPromptInjectionMode::Full,
+            identity_config: None,
+            interaction: None,
+            dispatcher_instructions: "",
+            hidden_builtin_names: None,
+            sends_native_tool_specs: false,
+            security_summary: None,
+            autonomy_level: AutonomyLevel::Full,
+            inject_memory: true,
+            shell_profile: None,
+            identity_snapshot: None,
+        };
+
+        let output = SafetySection
+            .build_with_approval_policy(&ctx, &always_ask)
+            .unwrap();
+        assert!(
+            output.contains("`always_ask` is set to `*`"),
+            "wildcard always_ask must cover every tool"
+        );
+        assert!(
+            output.contains("every tool still requires operator approval"),
+            "wildcard must not leave an uncovered auto-approve path"
+        );
     }
 
     #[test]
@@ -1261,11 +1996,14 @@ mod tests {
             identity_config: None,
             interaction: None,
             dispatcher_instructions: "",
+            hidden_builtin_names: None,
             sends_native_tool_specs: false,
 
             security_summary: None,
             autonomy_level: AutonomyLevel::Supervised,
+            inject_memory: true,
             shell_profile: None,
+            identity_snapshot: None,
         };
 
         let output = SafetySection.build(&ctx).unwrap();
@@ -1295,10 +2033,13 @@ mod tests {
             identity_config: None,
             interaction: None,
             dispatcher_instructions: "",
+            hidden_builtin_names: None,
             sends_native_tool_specs: false,
             security_summary: None,
             autonomy_level: AutonomyLevel::Supervised,
+            inject_memory: true,
             shell_profile,
+            identity_snapshot: None,
         }
     }
 

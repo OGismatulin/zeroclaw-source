@@ -8,6 +8,7 @@
 //! separate contradiction from mere relatedness.
 
 use super::traits::{Memory, MemoryCategory, MemoryEntry};
+use zeroclaw_api::attribution::{MemoryKind, Role};
 use zeroclaw_api::model_provider::ModelProvider;
 
 /// System prompt for the Core-dedup LLM judge (#18).
@@ -111,6 +112,14 @@ pub async fn check_and_resolve_conflicts(
         return Ok(Vec::new());
     }
 
+    // A named handle can explicitly retire its own rows. Its ordinary recall
+    // also includes read grants and ranking scores (e.g. BM25), not write
+    // authority or evidence of replacement. Keep automatic retirement disabled
+    // there until an owner-scoped conflict-evidence query is available.
+    if memory.role() == Role::Memory(MemoryKind::AgentScoped) {
+        return Ok(Vec::new());
+    }
+
     // Search for similar existing entries
     let candidates = memory.recall(content, 10, None, None, None).await?;
 
@@ -202,6 +211,7 @@ mod tests {
 
     fn core_entry(id: &str, content: &str) -> MemoryEntry {
         MemoryEntry {
+            principal_id: None,
             id: id.into(),
             key: id.into(),
             content: content.into(),
@@ -338,6 +348,7 @@ mod tests {
     fn find_text_conflicts_filters_correctly() {
         let entries = vec![
             MemoryEntry {
+                principal_id: None,
                 id: "1".into(),
                 key: "pref".into(),
                 content: "User prefers Rust for systems work".into(),
@@ -355,6 +366,7 @@ mod tests {
                 agent_id: None,
             },
             MemoryEntry {
+                principal_id: None,
                 id: "2".into(),
                 key: "daily1".into(),
                 content: "User prefers Rust for systems work".into(),
@@ -390,6 +402,7 @@ mod tests {
     #[test]
     fn find_text_conflicts_skips_superseded_and_identical() {
         let entry = |id: &str, content: &str, superseded: Option<String>| MemoryEntry {
+            principal_id: None,
             id: id.into(),
             key: "k".into(),
             content: content.into(),

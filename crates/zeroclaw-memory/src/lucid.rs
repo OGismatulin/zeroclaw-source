@@ -77,7 +77,6 @@ impl LucidMemory {
     }
 
     #[cfg(all(test, unix))]
-    #[allow(clippy::too_many_arguments)]
     fn with_options(
         alias: &str,
         workspace_dir: &Path,
@@ -212,6 +211,7 @@ impl LucidMemory {
 
             let rank = entries.len();
             entries.push(MemoryEntry {
+                principal_id: None,
                 id: format!("lucid:{rank}"),
                 key: format!("lucid_{rank}"),
                 content: content.to_string(),

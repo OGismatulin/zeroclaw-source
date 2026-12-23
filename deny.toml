@@ -7,7 +7,9 @@
 unmaintained = "all"
 # yanked: deny | warn | allow
 yanked = "deny"
-# Ignore known unmaintained transitive deps we cannot easily replace
+# Advisories we cannot act on from this repository: unmaintained transitive
+# deps we cannot easily replace, and vulnerabilities whose fix is published
+# but unreachable because an intermediate crate pins the vulnerable version.
 ignore = [
     # bincode -- unmaintained advisory (informational only, no CVE); team ceased
     # development after a doxxing/harassment incident; advisory affects all
@@ -45,44 +47,6 @@ ignore = [
     # rustls-pemfile -- unmaintained, functionality moved to rustls-pki-types;
     # transitive dep, upstream migration tracked
     { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile unmaintained; transitive dep awaiting upstream migration to rustls-pki-types" },
-    # rustls-webpki -- two versions in tree; direct dep bumped in #5786 but a
-    # second transitive copy via rumqttc v0.25.1 remains; all advisories below
-    # affect only the 0.102.x copy; the 0.103.x copy is patched.
-    # Revisit when rumqttc upgrades past rustls-webpki 0.102.x; tracking #5869 / #8519.
-    { id = "RUSTSEC-2026-0049", reason = "rustls-webpki CRL matching bug; 0.102.x copy via rumqttc v0.25.1; 0.103.x copy is patched; awaiting rumqttc upgrade; tracking #8519" },
-    { id = "RUSTSEC-2026-0098", reason = "rustls-webpki URI name constraints; 0.102.x copy via rumqttc v0.25.1; 0.103.x copy is patched; awaiting rumqttc upgrade; tracking #8519" },
-    { id = "RUSTSEC-2026-0099", reason = "rustls-webpki wildcard name constraints; 0.102.x copy via rumqttc v0.25.1; 0.103.x copy is patched; awaiting rumqttc upgrade; tracking #8519" },
-    { id = "RUSTSEC-2026-0104", reason = "rustls-webpki CRL parsing panic; 0.102.x copy via rumqttc v0.25.1 has no fix in 0.102.x series; 0.103.x copy patched at v0.103.13; awaiting rumqttc upgrade; tracking #8519" },
-    # glib -- unsoundness in VariantStrIter Iterator/DoubleEndedIterator impls;
-    # transitive via zeroclaw-desktop (tauri -> webkit2gtk); glib 0.18.5 is the
-    # latest compatible version with the GTK3 stack; fix requires gtk-rs series bump
-    { id = "RUSTSEC-2024-0429", reason = "glib VariantStrIter unsoundness; transitive via zeroclaw-desktop/tauri/webkit2gtk; no compatible fix in glib 0.18.x series" },
-    { id = "RUSTSEC-2026-0381", reason = "distrusted emSign roots; flagged copy is the webpki-roots 0.26.11 semver shim (via tokio-tungstenite 0.29) that re-exports webpki-roots 1.x, which is locked at the fixed 1.0.10" },
-    # audit.toml/deny.toml drift reconcile + wasmtime CVEs; tracking #8519.
-    # RUSTSEC-2026-0149, -0182, -0188 cleared by wasmtime/wasmtime-wasi 43 -> 45.0.3
-    # bump in crates/zeroclaw-plugins. Resolved by #8542.
-    # RUSTSEC-2026-0222 cleared the same way: wasmtime/wasmtime-wasi/wasmtime-wasi-http
-    # 45.0.3 -> 47.0.3 (2026-08-03). Advisory listed >=46.0.2,<47.0.0 OR >=47.0.3;
-    # 47.0.3 is the current stable line and needs no source changes (the crate only
-    # uses component::{bindgen,Linker,HasSelf}, Store, Result). MSRV 1.94 <= CI 1.96.1.
-    # GTK3 stack unmaintained via zeroclaw-desktop (tauri -> webkit2gtk); tracking #8519.
-    { id = "RUSTSEC-2024-0411", reason = "gdkwayland-sys unmaintained gtk-rs GTK3 bindings; tracking #8519" },
-    { id = "RUSTSEC-2024-0412", reason = "gdk unmaintained gtk-rs GTK3 bindings; tracking #8519" },
-    { id = "RUSTSEC-2024-0413", reason = "atk unmaintained gtk-rs GTK3 bindings; tracking #8519" },
-    { id = "RUSTSEC-2024-0414", reason = "gdkx11-sys unmaintained gtk-rs GTK3 bindings; tracking #8519" },
-    { id = "RUSTSEC-2024-0415", reason = "gtk unmaintained gtk-rs GTK3 bindings; tracking #8519" },
-    { id = "RUSTSEC-2024-0416", reason = "atk-sys unmaintained gtk-rs GTK3 bindings; tracking #8519" },
-    { id = "RUSTSEC-2024-0417", reason = "gdkx11 unmaintained gtk-rs GTK3 bindings; tracking #8519" },
-    { id = "RUSTSEC-2024-0418", reason = "gdk-sys unmaintained gtk-rs GTK3 bindings; tracking #8519" },
-    { id = "RUSTSEC-2024-0419", reason = "gtk3-macros unmaintained gtk-rs GTK3 bindings; tracking #8519" },
-    { id = "RUSTSEC-2024-0420", reason = "gtk-sys unmaintained gtk-rs GTK3 bindings; tracking #8519" },
-    # unic-* unmaintained unicode tables (transitive); tracking #8519.
-    { id = "RUSTSEC-2025-0075", reason = "unic-char-range unmaintained; tracking #8519" },
-    { id = "RUSTSEC-2025-0080", reason = "unic-common unmaintained; tracking #8519" },
-    { id = "RUSTSEC-2025-0081", reason = "unic-char-property unmaintained; tracking #8519" },
-    { id = "RUSTSEC-2025-0098", reason = "unic-ucd-version unmaintained; tracking #8519" },
-    { id = "RUSTSEC-2025-0100", reason = "unic-ucd-ident unmaintained; tracking #8519" },
-    { id = "RUSTSEC-2024-0388", reason = "derivative unmaintained; transitive derive helper; tracking #8519" },
 ]
 
 [licenses]
@@ -124,6 +88,13 @@ deny = [
 # dependency bumps eliminate the older duplicates. Version-scoping
 # ensures that any future unlisted duplicate version fails CI.
 
+# Patched SMTP libraries use base64 0.23.1; existing HTTP/IMAP consumers
+# still require 0.22.1. Exact duplicate only, no advisory waiver. Remove
+# when 0.22.1 leaves the resolved graph; tracked in #12551.
+[[bans.skip]]
+name = "base64"
+version = "=0.22.1"
+
 [[bans.skip]]
 name = "async-channel"
 version = "=1.9.0"
@@ -132,9 +103,25 @@ version = "=1.9.0"
 name = "bitflags"
 version = "=1.3.2"
 
+
+# The four entries below arrived with the matrix-sdk 0.19 bump: vodozemac
+# 0.11 pulls the RustCrypto 0.12 generation (aead 0.6, chacha20poly1305
+# 0.11, cipher 0.5, digest 0.11), while zeroclaw-config still encrypts with
+# chacha20poly1305 0.10 on the older generation. Same split as the existing
+# `chacha20 =0.9.1` skip. They go away when this repository's own crypto
+# deps move to the newer generation.
+
+[[bans.skip]]
+name = "block-buffer"
+version = "=0.10.4"
+
 [[bans.skip]]
 name = "chacha20"
 version = "=0.9.1"
+
+[[bans.skip]]
+name = "cipher"
+version = "=0.4.4"
 
 [[bans.skip]]
 name = "cpufeatures"
@@ -175,13 +162,22 @@ name = "hashbrown"
 version = "=0.16.1"
 
 [[bans.skip]]
+name = "inout"
+version = "=0.1.4"
+
+[[bans.skip]]
 name = "mio"
 version = "=0.8.11"
 
+# zip 9.0.3 (root crate, macOS and BSD only) requires nix 0.31, while
+# zeroclaw-providers' unix dependency and process-wrap =9.0.0 (a Windows-only
+# dependency whose nix edge is cfg(unix)) still require nix 0.30. Remove this
+# skip when zeroclaw-providers moves to nix 0.31 and process-wrap moves to
+# 9.0.3 or later, which also needs the workspace's `windows` crates on 0.62.
 [[bans.skip]]
 name = "nix"
 version = "=0.30.1"
-reason = "zip 9 pulls nix 0.31 only on macOS/BSD targets; process-wrap pins 0.30; Linux image builds only 0.30.1"
+reason = "zip 9.0.3 requires nix 0.31; zeroclaw-providers and process-wrap =9.0.0 still require nix 0.30"
 
 [[bans.skip]]
 name = "nom"
@@ -345,36 +341,19 @@ name = "io-lifetimes"
 version = "=2.0.4"
 
 [[bans.skip]]
-name = "windows-sys"
-version = "=0.59.0"
-
-[[bans.skip]]
-name = "windows-sys"
-version = "=0.60.2"
-
-[[bans.skip]]
-name = "windows_i686_gnullvm"
-version = "=0.52.6"
-
-[[bans.skip]]
-name = "block-buffer"
-version = "=0.10.4"
-reason = "Matrix vodozemac uses RustCrypto 0.12; local encryption still uses 0.10"
-
-[[bans.skip]]
-name = "cipher"
-version = "=0.4.4"
-reason = "Matrix vodozemac uses cipher 0.5; local encryption still uses 0.4"
-
-[[bans.skip]]
 name = "crypto-common"
 version = "=0.1.7"
 reason = "Matrix vodozemac uses crypto-common 0.2; local encryption still uses 0.1"
 
+# flate2 1.1.11 moves to miniz_oxide 0.9 while png 0.17 and 0.18 still
+# require 0.8.9. cpal 0.18.2 moves to the windows 0.62 line (windows-core
+# 0.62, windows-result 0.4, windows-strings 0.5) while tao, wry and
+# webview2-com still require the 0.61 line. Exact duplicates only, no
+# advisory waiver. Each entry goes away when the older version leaves the
+# resolved graph.
 [[bans.skip]]
-name = "inout"
-version = "=0.1.4"
-reason = "Matrix vodozemac uses inout 0.2; local encryption still uses 0.1"
+name = "miniz_oxide"
+version = "=0.8.9"
 
 [[bans.skip]]
 name = "windows-core"

@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock, mpsc, oneshot};
 
 use matrix_sdk::{
-    Client,
+    Client, RoomMemberships,
     ruma::{
         OwnedEventId, OwnedRoomId, OwnedUserId,
         api::client::{
@@ -202,20 +202,449 @@ mod allowlist {
         )
     }
 
+    /// Matches a voice-peer entry against a joined member's user ID the same
+    /// way the runtime matches an inbound sender: a leading `@` is optional on
+    /// either side and the comparison ignores ASCII case. Without this, a group
+    /// written as `alice:server` would voice ordinary replies (which the
+    /// runtime resolves) but silently fail to voice proactive sends (which have
+    /// to consult room membership), and a half-working config is exactly the
+    /// failure this gate exists to remove.
+    pub(super) fn voice_peer_matches(entry: &str, user_id: &str) -> bool {
+        entry
+            .trim_start_matches('@')
+            .eq_ignore_ascii_case(user_id.trim_start_matches('@'))
+    }
+
+    /// Voice verdict that needs no member list: an empty voice-peer set voices
+    /// nobody, and a `["*"]` set voices every room. `None` means the room's
+    /// membership decides, which costs a homeserver round-trip.
+    pub(super) fn voice_peers_verdict(voice_peers: &[String]) -> Option<bool> {
+        if voice_peers.is_empty() {
+            return Some(false);
+        }
+        if voice_peers.iter().any(|peer| peer == "*") {
+            return Some(true);
+        }
+        None
+    }
+
+    fn room_entry_matches(entry: &str, room_id: &str) -> bool {
+        entry == room_id || entry.eq_ignore_ascii_case(room_id)
+    }
+
     pub(super) fn room_allowed_static(allowed_rooms: &[String], room_id: &str) -> bool {
         if allowed_rooms.is_empty() {
             return true;
         }
         allowed_rooms
             .iter()
-            .any(|r| r == room_id || r.eq_ignore_ascii_case(room_id))
+            .any(|entry| room_entry_matches(entry, room_id))
+    }
+
+    /// `allowed_rooms` entries that match none of the `joined` room IDs.
+    /// A room created through the Admin/Client API with a custom room ID has
+    /// no `:server` suffix, and the inbound gate compares literally (ASCII
+    /// case-insensitive), so an entry written against such a room with a
+    /// suffix — or any typo — silences the channel completely. An empty
+    /// allowlist allows every room, so there is nothing to validate.
+    pub(super) fn unmatched_allowed_rooms(
+        allowed_rooms: &[String],
+        joined: &[String],
+    ) -> Vec<String> {
+        if allowed_rooms.is_empty() {
+            return Vec::new();
+        }
+        allowed_rooms
+            .iter()
+            .filter(|entry| !joined.iter().any(|room| room_entry_matches(entry, room)))
+            .cloned()
+            .collect()
+    }
+
+    /// The peer list with every `*` grant removed, keeping named grants and
+    /// all denies. A sender this list admits was named by the operator rather
+    /// than let in by the wildcard.
+    pub(super) fn named_peers(peers: &[String]) -> Vec<String> {
+        peers
+            .iter()
+            .filter(|entry| {
+                !zeroclaw_config::schema::peer_grant_identity(entry)
+                    .is_some_and(zeroclaw_config::schema::peer_is_wildcard)
+            })
+            .cloned()
+            .collect()
     }
 }
 
 // ─── approval ──────────────────────────────────────────────────────────────
 mod approval {
     use rand::{Rng, RngExt};
-    use zeroclaw_api::channel::ChannelApprovalResponse;
+    use zeroclaw_api::channel::{ChannelApprovalResponse, SendMessage};
+
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::Arc;
+
+    use crate::util::PendingApprovalResolution;
+
+    // A bounded race buffer, not an audit log. Recently settled or cancelled
+    // prompts still own their protocol replies, but ordinary unknown text does not.
+    pub(super) const RETIRED_TOKEN_CAP: usize = 64;
+
+    pub(super) struct Pending {
+        pub sender: tokio::sync::oneshot::Sender<ChannelApprovalResponse>,
+        pub destination: String,
+        pub registration: Arc<()>,
+        pub message_id: Option<String>,
+    }
+
+    #[derive(Default)]
+    pub(super) struct State {
+        pub pending: HashMap<String, Pending>,
+        retired: VecDeque<String>,
+    }
+
+    impl State {
+        pub(super) fn register(
+            &mut self,
+            sender: tokio::sync::oneshot::Sender<ChannelApprovalResponse>,
+            destination: String,
+            registration: Arc<()>,
+            mut generate: impl FnMut() -> String,
+        ) -> anyhow::Result<String> {
+            for _ in 0..16 {
+                let token = generate();
+                if self.pending.contains_key(&token) || self.retired.contains(&token) {
+                    continue;
+                }
+                self.pending.insert(
+                    token.clone(),
+                    Pending {
+                        sender,
+                        destination,
+                        registration,
+                        message_id: None,
+                    },
+                );
+                return Ok(token);
+            }
+            anyhow::bail!("matrix: approval token collision")
+        }
+
+        fn remember_retired(&mut self, token: String) {
+            if self.retired.len() == RETIRED_TOKEN_CAP {
+                self.retired.pop_front();
+            }
+            self.retired.push_back(token);
+        }
+
+        pub(super) fn bind(
+            &mut self,
+            token: &str,
+            registration: &Arc<()>,
+            event_id: String,
+        ) -> bool {
+            let Some(pending) = self.pending.get_mut(token) else {
+                return false;
+            };
+            if !Arc::ptr_eq(&pending.registration, registration) {
+                return false;
+            }
+            pending.message_id = Some(event_id);
+            true
+        }
+
+        fn retire(&mut self, token: &str, registration: &Arc<()>) {
+            if self
+                .pending
+                .get(token)
+                .is_some_and(|pending| Arc::ptr_eq(&pending.registration, registration))
+            {
+                self.pending.remove(token);
+                self.remember_retired(token.to_string());
+            }
+        }
+
+        pub(super) fn resolve(
+            &mut self,
+            token: &str,
+            response: ChannelApprovalResponse,
+            responder_allowed: bool,
+            destination: &str,
+        ) -> PendingApprovalResolution {
+            let Some(pending) = self.pending.get(token) else {
+                return PendingApprovalResolution::NotFound;
+            };
+            if !responder_allowed || destination.is_empty() || pending.destination != destination {
+                return PendingApprovalResolution::Rejected;
+            }
+            let Some(pending) = self.pending.remove(token) else {
+                return PendingApprovalResolution::NotFound;
+            };
+            self.remember_retired(token.to_string());
+            if pending.sender.send(response).is_ok() {
+                PendingApprovalResolution::Resolved
+            } else {
+                PendingApprovalResolution::ReceiverClosed
+            }
+        }
+
+        pub(super) fn resolve_reply(
+            &mut self,
+            token: &str,
+            response: ChannelApprovalResponse,
+            responder_allowed: bool,
+            destination: &str,
+        ) -> bool {
+            if self.retired.iter().any(|retired| retired == token) {
+                return true;
+            }
+            self.resolve(token, response, responder_allowed, destination)
+                .suppresses_message()
+        }
+
+        pub(super) fn resolve_reaction(
+            &mut self,
+            event_id: &str,
+            response: ChannelApprovalResponse,
+            responder_allowed: bool,
+            destination: &str,
+        ) -> PendingApprovalResolution {
+            let Some(token) = self.pending.iter().find_map(|(token, pending)| {
+                (pending.message_id.as_deref() == Some(event_id)).then(|| token.clone())
+            }) else {
+                return PendingApprovalResolution::NotFound;
+            };
+            self.resolve(&token, response, responder_allowed, destination)
+        }
+    }
+
+    pub(super) struct Guard {
+        state: Arc<tokio::sync::Mutex<State>>,
+        token: Option<String>,
+        registration: Arc<()>,
+    }
+
+    impl Guard {
+        pub(super) fn new(
+            state: Arc<tokio::sync::Mutex<State>>,
+            token: String,
+            registration: Arc<()>,
+        ) -> Self {
+            Self {
+                state,
+                token: Some(token),
+                registration,
+            }
+        }
+
+        pub(super) fn disarm(&mut self) {
+            self.token = None;
+        }
+
+        pub(super) async fn remove(&mut self) {
+            let Some(token) = self.token.as_deref() else {
+                return;
+            };
+            self.state.lock().await.retire(token, &self.registration);
+            self.disarm();
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let Some(token) = self.token.take() else {
+                return;
+            };
+            let state = Arc::clone(&self.state);
+            let registration = Arc::clone(&self.registration);
+            if let Ok(mut state) = state.try_lock() {
+                state.retire(&token, &registration);
+                return;
+            }
+            zeroclaw_spawn::spawn!(async move {
+                state.lock().await.retire(&token, &registration);
+            });
+        }
+    }
+
+    pub(super) const APPROVAL_EMOJI_APPROVE: &str = "✅";
+    pub(super) const APPROVAL_EMOJI_ALWAYS: &str = "🔁";
+    pub(super) const APPROVAL_EMOJI_DENY: &str = "❌";
+
+    pub(super) fn approval_response_for_emoji(emoji: &str) -> Option<ChannelApprovalResponse> {
+        match emoji {
+            "✅" | "✅\u{fe0f}" => Some(ChannelApprovalResponse::Approve),
+            "🔁" | "🔁\u{fe0f}" => Some(ChannelApprovalResponse::AlwaysApprove),
+            "❌" | "❌\u{fe0f}" => Some(ChannelApprovalResponse::Deny),
+            _ => None,
+        }
+    }
+
+    pub(super) fn build_approval_prompt(
+        token: &str,
+        request: &zeroclaw_api::channel::ChannelApprovalRequest,
+        bot_user_id: Option<&matrix_sdk::ruma::UserId>,
+        typed_instructions: bool,
+    ) -> String {
+        if bot_user_id.is_none() {
+            return crate::util::build_approve_deny_approval_prompt(
+                token,
+                &request.tool_name,
+                &request.arguments_summary,
+                request.position_counter(),
+            );
+        }
+        let header = crate::util::build_approval_prompt_header(
+            token,
+            &request.tool_name,
+            &request.arguments_summary,
+            request.position_counter(),
+        );
+        let react =
+            zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-react-instruction");
+        if !typed_instructions {
+            return format!("{header}\n\n{react}");
+        }
+        let reply = crate::util::build_approve_deny_reply_instruction(token);
+        format!("{header}\n\n{react}\n{reply}")
+    }
+
+    pub(super) struct ReactionPolicy<'a> {
+        pub pending: &'a tokio::sync::Mutex<State>,
+        pub bot_user_id: Option<&'a matrix_sdk::ruma::UserId>,
+        pub peers: &'a [String],
+        pub allowed_rooms: &'a [String],
+    }
+
+    pub(super) async fn try_resolve_reaction(
+        policy: ReactionPolicy<'_>,
+        sender: &matrix_sdk::ruma::UserId,
+        event_id: &matrix_sdk::ruma::EventId,
+        key: &str,
+        room_id: &str,
+    ) -> bool {
+        use crate::util::PendingApprovalResolution;
+        let Some(response) = approval_response_for_emoji(key) else {
+            return false;
+        };
+        let reason = if policy.bot_user_id.is_none() {
+            Some("unknown_bot_identity")
+        } else if policy.bot_user_id == Some(sender) {
+            return false;
+        } else if !super::allowlist::user_allowed(policy.peers, sender.as_str()) {
+            Some("sender_not_allowed")
+        } else if !super::allowlist::room_allowed_static(policy.allowed_rooms, room_id) {
+            Some("room_not_allowed")
+        } else {
+            None
+        };
+        let outcome = policy.pending.lock().await.resolve_reaction(
+            event_id.as_str(),
+            response,
+            reason.is_none(),
+            room_id,
+        );
+        match outcome {
+            PendingApprovalResolution::Rejected if reason == Some("unknown_bot_identity") => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "room_id": bounded_log_value(room_id),
+                            "event_id": bounded_log_value(event_id.as_str()),
+                            "reason": "unknown_bot_identity"
+                        })),
+                    "matrix: refusing to decide an approval without a trustworthy bot identity"
+                );
+            }
+            PendingApprovalResolution::Rejected => {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "sender": bounded_log_value(sender.as_str()),
+                            "room_id": bounded_log_value(room_id),
+                            "event_id": bounded_log_value(event_id.as_str()),
+                            "reason": reason.unwrap_or("destination_mismatch")
+                        })),
+                    "matrix: rejected approval reaction"
+                );
+            }
+            PendingApprovalResolution::ReceiverClosed => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "sender": bounded_log_value(sender.as_str()),
+                            "room_id": bounded_log_value(room_id),
+                            "event_id": bounded_log_value(event_id.as_str())
+                        })),
+                    "matrix: approval reaction receiver closed"
+                );
+            }
+            PendingApprovalResolution::NotFound | PendingApprovalResolution::Resolved => {}
+        }
+        outcome == PendingApprovalResolution::Resolved
+    }
+
+    pub(super) fn bounded_log_value(value: &str) -> String {
+        value.chars().take(256).collect()
+    }
+
+    pub(super) async fn catch_up_reactions(
+        room: &matrix_sdk::Room,
+        event_id: &matrix_sdk::ruma::OwnedEventId,
+        pending: &tokio::sync::Mutex<crate::matrix::approval::State>,
+        peers: &(dyn Fn() -> Vec<String> + Send + Sync),
+        allowed_rooms: &[String],
+    ) -> anyhow::Result<()> {
+        use matrix_sdk::{
+            room::{IncludeRelations, RelationsOptions},
+            ruma::{api::Direction, events::relation::RelationType},
+        };
+        let mut options = RelationsOptions {
+            dir: Direction::Backward,
+            include_relations: IncludeRelations::RelationsOfType(RelationType::Annotation),
+            ..Default::default()
+        };
+        loop {
+            let relations = room.relations(event_id.clone(), options.clone()).await?;
+            for event in relations.chunk {
+                if let Ok(matrix_sdk::ruma::events::AnySyncTimelineEvent::MessageLike(
+                    matrix_sdk::ruma::events::AnySyncMessageLikeEvent::Reaction(
+                        matrix_sdk::ruma::events::SyncMessageLikeEvent::Original(event),
+                    ),
+                )) = event.raw().deserialize()
+                    && try_resolve_reaction(
+                        ReactionPolicy {
+                            pending,
+                            bot_user_id: room.client().user_id(),
+                            peers: &peers(),
+                            allowed_rooms,
+                        },
+                        &event.sender,
+                        &event.content.relates_to.event_id,
+                        &event.content.relates_to.key,
+                        room.room_id().as_str(),
+                    )
+                    .await
+                {
+                    return Ok(());
+                }
+            }
+            // The SDK exposes the continuation for this direction as next_batch_token.
+            let Some(next) = relations.next_batch_token else {
+                return Ok(());
+            };
+            if options.from.as_ref() == Some(&next) {
+                anyhow::bail!("matrix: repeated approval relations pagination token");
+            }
+            options.from = Some(next);
+        }
+    }
 
     pub(super) const TOKEN_LEN: usize = 8;
     const TOKEN_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -229,6 +658,14 @@ mod approval {
     pub(super) fn generate_token_default() -> String {
         let mut rng = rand::rng();
         generate_token(&mut rng)
+    }
+
+    /// Build the outbound `SendMessage` for an approval prompt: the rendered
+    /// prompt text to the requesting recipient, with voice synthesis
+    /// suppressed. Kept as a small, pure helper so tests can assert its shape
+    /// (recipient, voice suppression) without standing up a live client.
+    pub(super) fn build_prompt_message(prompt: String, recipient: &str) -> SendMessage {
+        SendMessage::new(prompt, recipient).suppress_voice()
     }
 
     /// Try to parse an approval reply. Returns `Some((token, response))` if the
@@ -445,12 +882,15 @@ mod streaming {
     /// MultiMessage streaming state. The runtime calls `update_draft` repeatedly
     /// with the accumulated agent output; we send each `\n\n`-bounded paragraph
     /// as its own room message, threaded under `thread_anchor` when present.
-    /// `sent_so_far` is a byte counter into the accumulated text — everything
-    /// before that index has already been emitted.
+    /// `confirmed_prefix` holds the exact frame prefix already emitted — the
+    /// confirmed byte offset is `confirmed_prefix.len()`. Keeping the bytes
+    /// (not just a count) lets `multi_update` detect and remap the offset when
+    /// a later sanitizer pass rewrites the frame before it (see
+    /// [`crate::orchestrator::remap_confirmed_offset`]).
     #[derive(Debug, Clone)]
     pub(super) struct MultiDraft {
         pub thread_anchor: Option<OwnedEventId>,
-        pub sent_so_far: usize,
+        pub confirmed_prefix: String,
     }
 
     /// Live draft storage for the Matrix stream mode selected at channel
@@ -583,9 +1023,29 @@ mod streaming {
         }
     }
 
+    /// Read-only confirmed-delivery offset for a live MultiMessage draft.
+    pub(super) fn multi_sent_so_far(state: &State, key: &DraftKey) -> Option<usize> {
+        match state {
+            State::Multi(drafts) => drafts.get(key).map(|d| d.confirmed_prefix.len()),
+            _ => None,
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn multi_contains(state: &State, key: &DraftKey) -> bool {
         matches!(state, State::Multi(drafts) if drafts.contains_key(key))
+    }
+
+    /// Thread anchor of the live draft for `key`, without consuming it. The
+    /// finalize path needs it to place a voice note in the same thread as the
+    /// text reply it accompanies.
+    pub(super) fn peek_thread_anchor(state: &State, key: &DraftKey) -> Option<OwnedEventId> {
+        match state {
+            State::Off => None,
+            State::Partial(m) => m.get(key).and_then(|d| d.thread_anchor.clone()),
+            State::Single(m) => m.get(key).and_then(|d| d.thread_anchor.clone()),
+            State::Multi(m) => m.get(key).and_then(|d| d.thread_anchor.clone()),
+        }
     }
 
     pub(super) fn partial_should_edit(
@@ -1715,15 +2175,17 @@ mod client {
             .as_deref()
             .context("matrix: whoami requires access_token")?;
         let url = matrix_client_api_url(homeserver, WHOAMI_ENDPOINT);
-        let response = reqwest::Client::builder()
-            .timeout(WHOAMI_TIMEOUT)
-            .build()
-            .context("matrix: build whoami HTTP client")?
-            .get(url)
-            .bearer_auth(access_token)
-            .send()
-            .await
-            .context("matrix: whoami request failed")?;
+        let response = zeroclaw_config::schema::apply_runtime_proxy_to_builder(
+            reqwest::Client::builder().timeout(WHOAMI_TIMEOUT),
+            "channel.matrix",
+        )
+        .build()
+        .context("matrix: build whoami HTTP client")?
+        .get(url)
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .context("matrix: whoami request failed")?;
         let status = response.status();
 
         if !status.is_success() {
@@ -2028,7 +2490,7 @@ mod client {
 // ─── inbound ───────────────────────────────────────────────────────────────
 mod inbound {
     use std::{
-        collections::{HashMap, HashSet},
+        collections::HashSet,
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -2041,13 +2503,14 @@ mod inbound {
         config::SyncSettings,
         event_handler::RawEvent,
         ruma::{
-            OwnedEventId, OwnedUserId,
+            OwnedEventId, OwnedUserId, UserId,
             events::{
                 AnySyncTimelineEvent,
-                reaction::ReactionEventContent,
+                reaction::{OriginalSyncReactionEvent, ReactionEventContent},
                 relation::Annotation,
                 room::{
                     encrypted::OriginalSyncRoomEncryptedEvent,
+                    member::{MembershipState, StrippedRoomMemberEvent},
                     message::{MessageType, OriginalSyncRoomMessageEvent},
                 },
             },
@@ -2070,12 +2533,12 @@ mod inbound {
         /// construction can scope by bot instance.
         pub alias: String,
         /// Resolves inbound external peers from canonical state at message-time.
-        /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+        /// No cache (see AGENTS.md "Single Source Of Truth").
         pub peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
         pub transcription: Option<super::TranscriptionResolver>,
         pub workspace_dir: Option<Arc<std::path::PathBuf>>,
         pub tx: mpsc::Sender<ChannelMessage>,
-        pub pending_approvals: Arc<TokioMutex<HashMap<String, crate::util::PendingApproval>>>,
+        pub pending_approvals: Arc<TokioMutex<crate::matrix::approval::State>>,
         pub threads_seen: Arc<TokioRwLock<HashSet<OwnedEventId>>>,
         pub bot_user_id: OwnedUserId,
         pub bot_display_name: Arc<TokioRwLock<Option<String>>>,
@@ -2091,10 +2554,7 @@ mod inbound {
     pub(super) fn register_event_handlers(
         client: &Client,
         ctx: &HandlerCtx,
-    ) -> (
-        matrix_sdk::event_handler::EventHandlerDropGuard,
-        matrix_sdk::event_handler::EventHandlerDropGuard,
-    ) {
+    ) -> [matrix_sdk::event_handler::EventHandlerDropGuard; 4] {
         let handler_ctx = ctx.clone();
         let message_handler = client.add_event_handler(
             move |ev: OriginalSyncRoomMessageEvent, room: Room, raw: RawEvent| {
@@ -2131,12 +2591,53 @@ mod inbound {
             });
         let encrypted_guard = client.event_handler_drop_guard(encrypted_handler);
 
-        (message_guard, encrypted_guard)
+        // SDK 0.19 dispatches decrypted timeline events by their inner event
+        // type, so this receives m.reaction in both encrypted and plain rooms.
+        let reaction_ctx = ctx.clone();
+        let reaction_handler =
+            client.add_event_handler(move |ev: OriginalSyncReactionEvent, room: Room| {
+                let ctx = reaction_ctx.clone();
+                async move {
+                    if room.state() != RoomState::Joined {
+                        return;
+                    }
+                    approval::try_resolve_reaction(
+                        approval::ReactionPolicy {
+                            pending: &ctx.pending_approvals,
+                            bot_user_id: room.client().user_id(),
+                            peers: &(ctx.peer_resolver)(),
+                            allowed_rooms: &ctx.config.allowed_rooms,
+                        },
+                        &ev.sender,
+                        &ev.content.relates_to.event_id,
+                        &ev.content.relates_to.key,
+                        room.room_id().as_str(),
+                    )
+                    .await;
+                }
+            });
+        let reaction_guard = client.event_handler_drop_guard(reaction_handler);
+
+        // matrix-sdk delivers an invite as the invited room's stripped
+        // `m.room.member` state event ("invites are special" in the
+        // add_event_handler docs). Without an acceptor here the bot stayed in
+        // `invited` state forever and silently missed every message in rooms
+        // it was invited to — the SDK never joins on the user's behalf.
+        let invite_ctx = ctx.clone();
+        let invite_handler =
+            client.add_event_handler(move |ev: StrippedRoomMemberEvent, room: Room| {
+                let ctx = invite_ctx.clone();
+                async move {
+                    handle_room_invite(&ctx, &ev, room);
+                }
+            });
+        let invite_guard = client.event_handler_drop_guard(invite_handler);
+
+        [message_guard, encrypted_guard, reaction_guard, invite_guard]
     }
 
     pub(super) async fn run_sync_loop(client: Client, ctx: HandlerCtx) -> anyhow::Result<()> {
-        let (_message_handler_guard, _encrypted_handler_guard) =
-            register_event_handlers(&client, &ctx);
+        let _handler_guards = register_event_handlers(&client, &ctx);
 
         ::zeroclaw_log::record!(
             INFO,
@@ -2160,6 +2661,7 @@ mod inbound {
             )));
         }
         ctx.initial_sync_done.store(true, Ordering::SeqCst);
+        log_effective_gates(&client, &ctx).await;
         client.sync(sync_settings).await.map_err(|e| {
             ::zeroclaw_log::record!(
                 ERROR,
@@ -2173,6 +2675,48 @@ mod inbound {
             );
             anyhow::Error::msg(format!("matrix sync loop failed: {e}"))
         })
+    }
+
+    /// Log the isolation gates that will actually run, once, right after the
+    /// initial sync when the joined-room list is known. Everything is
+    /// resolved from the canonical config and client state at this moment
+    /// and nothing is retained. Two lines matter for operations:
+    /// the INFO summary shows what loaded, and one WARN per `allowed_rooms`
+    /// entry that matches no joined room surfaces the class of misconfig
+    /// (suffix, typo, foreign room) that otherwise silences the channel
+    /// with no visible symptom.
+    async fn log_effective_gates(client: &Client, ctx: &HandlerCtx) {
+        let joined: Vec<String> = client
+            .rooms()
+            .into_iter()
+            .filter(|room| room.state() == RoomState::Joined)
+            .map(|room| room.room_id().to_string())
+            .collect();
+        let peers = (ctx.peer_resolver)();
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+                ::serde_json::json!({
+                    "alias": &ctx.alias,
+                    "allowed_rooms": &ctx.config.allowed_rooms,
+                    "joined_rooms": joined.len(),
+                    "peers": peers.len(),
+                    "mention_only": ctx.config.mention_only,
+                })
+            ),
+            "matrix: effective gates (allowed_rooms, joined count, peer count, mention_only)"
+        );
+        for entry in allowlist::unmatched_allowed_rooms(&ctx.config.allowed_rooms, &joined) {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({
+                        "allowed_rooms_entry": entry,
+                        "joined_rooms": &joined,
+                    })),
+                "matrix: allowed_rooms entry matches no joined room"
+            );
+        }
     }
 
     /// React ❓ on any inbound event the SDK delivered as still-encrypted
@@ -2195,7 +2739,7 @@ mod inbound {
             return;
         }
         ::zeroclaw_log::record!(
-            DEBUG,
+            INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
             &format!(
                 "matrix: reacting ❓ to undecryptable event {} from {}",
@@ -2214,6 +2758,178 @@ mod inbound {
                     ),
                 "matrix: failed to react ❓ on undecryptable event"
             );
+        }
+    }
+
+    /// Outcome of [`invite_admission`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum InviteDecision {
+        /// Join the room.
+        Accept,
+        /// The message-path gate refuses the inviter or the room.
+        NotAllowed,
+        /// The inviter is admitted only by a `*` grant and `allowed_rooms` is
+        /// empty, so accepting would let any Matrix user pull the bot into a
+        /// room of their choosing.
+        WildcardOnly,
+    }
+
+    /// Decide whether an invite of the bot into `room_id` by `inviter` should
+    /// be auto-accepted.
+    ///
+    /// First the message-path gate: the inviter must be an allowed peer and,
+    /// when `allowed_rooms` is non-empty, the room must be listed, so a sender
+    /// who could not talk to the bot in a joined room cannot pull the bot into
+    /// a new one either. An empty peer set denies everyone.
+    ///
+    /// Then, when `allowed_rooms` is empty, the inviter must be admitted by a
+    /// *named* grant: a `*` grant lets a sender talk to the bot in rooms the
+    /// operator put it in, but not choose new rooms for it. Without this, an
+    /// open peer set with no room allowlist would let any account on any
+    /// federated homeserver invite the bot into a room it controls.
+    ///
+    /// Pure so the gate is unit-testable without a homeserver double.
+    pub(super) fn invite_admission(
+        allowed_peers: &[String],
+        allowed_rooms: &[String],
+        room_id: &str,
+        inviter: &str,
+    ) -> InviteDecision {
+        if !allowlist::user_allowed(allowed_peers, inviter)
+            || !allowlist::room_allowed_static(allowed_rooms, room_id)
+        {
+            return InviteDecision::NotAllowed;
+        }
+        if allowed_rooms.is_empty()
+            && !allowlist::user_allowed(&allowlist::named_peers(allowed_peers), inviter)
+        {
+            return InviteDecision::WildcardOnly;
+        }
+        InviteDecision::Accept
+    }
+
+    /// Accept room invites addressed at the bot.
+    ///
+    /// Invites arrive as stripped `m.room.member` state on the invited room
+    /// (`StrippedRoomMemberEvent`). Events for other users' memberships and
+    /// non-invite transitions (including the bot's own join echo after a
+    /// successful accept) are filtered by the guards below, so the accept loop
+    /// terminates in one round-trip.
+    ///
+    /// The inviter is taken from the bot's stored membership
+    /// (`Room::invite_details`), not from the event being handled. matrix-sdk
+    /// runs this handler for every event in the room's `invite_state`, and
+    /// most of that list is the inviting server's unsigned
+    /// `invite_room_state`: a hostile server could include a member event for
+    /// the bot naming an allowed peer as `sender`. The store keeps the last
+    /// member event for the bot, which is the invite event the bot's own
+    /// homeserver appended after checking it (Synapse appends it last). Only
+    /// a handled event whose sender matches that stored invite proceeds, so a
+    /// forged event naming someone else is ignored.
+    ///
+    /// Everything past the cheap event filters runs in a spawned task.
+    /// matrix-sdk awaits event handlers while it processes a sync response, so
+    /// the store read in `invite_details` cannot complete from inside the
+    /// handler, and awaiting `/join` here would stall every other event in that
+    /// sync for a homeserver round-trip (longer for a DM, which also writes
+    /// account data).
+    fn handle_room_invite(ctx: &HandlerCtx, ev: &StrippedRoomMemberEvent, room: Room) {
+        // Only invites that name the bot as their target concern us.
+        if ev.content.membership != MembershipState::Invite || ev.state_key != ctx.bot_user_id {
+            return;
+        }
+        // `join()` is only meaningful from Invited state; stale member events
+        // replayed in joined/left rooms must not re-join.
+        if room.state() != RoomState::Invited {
+            return;
+        }
+        let ctx = ctx.clone();
+        let claimed_sender = ev.sender.clone();
+        zeroclaw_spawn::spawn!(async move {
+            accept_room_invite(&ctx, &claimed_sender, room).await;
+        });
+    }
+
+    /// Resolve the stored inviter, apply [`invite_admission`], and join.
+    /// Runs off the sync path; see [`handle_room_invite`].
+    async fn accept_room_invite(ctx: &HandlerCtx, claimed_sender: &UserId, room: Room) {
+        // The room may have left `Invited` while this task waited (joined by
+        // a task for a duplicate invite event, or the invite was withdrawn);
+        // that is not a failure worth a warning.
+        if room.state() != RoomState::Invited {
+            return;
+        }
+        let room_id = room.room_id().as_str();
+        let inviter = match room.invite_details().await {
+            Ok(invite) => invite.inviter_id,
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "room": room_id,
+                            "error": format!("{e}"),
+                        })),
+                    "matrix: cannot resolve inviter for room invite"
+                );
+                return;
+            }
+        };
+        let inviter = inviter.as_str();
+        if claimed_sender.as_str() != inviter {
+            ::zeroclaw_log::record!(
+                DEBUG,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({
+                        "claimed_sender": claimed_sender.as_str(),
+                        "inviter": inviter,
+                        "room": room_id,
+                    })),
+                "matrix: ignore stripped invite event that is not the stored invite"
+            );
+            return;
+        }
+        let allowed_peers = (ctx.peer_resolver)();
+        match invite_admission(&allowed_peers, &ctx.config.allowed_rooms, room_id, inviter) {
+            InviteDecision::Accept => {}
+            InviteDecision::NotAllowed => {
+                ::zeroclaw_log::record!(
+                    DEBUG,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(::serde_json::json!({"inviter": inviter, "room": room_id})),
+                    "matrix: decline invite from non-allowed sender or room"
+                );
+                return;
+            }
+            InviteDecision::WildcardOnly => {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(::serde_json::json!({"inviter": inviter, "room": room_id})),
+                    "matrix: decline invite admitted only by wildcard peer grant"
+                );
+                return;
+            }
+        }
+        match room.join().await {
+            Ok(()) => ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({"inviter": inviter, "room": room_id})),
+                "matrix: accepted room invite"
+            ),
+            Err(e) => ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({
+                        "inviter": inviter,
+                        "room": room_id,
+                        "error": format!("{e}"),
+                    })),
+                "matrix: failed to accept room invite"
+            ),
         }
     }
 
@@ -2238,22 +2954,22 @@ mod inbound {
         let room_allowed = allowlist::room_allowed_static(&ctx.config.allowed_rooms, room_id);
 
         if let Some((token, response)) = approval::parse_reply(&body)
-            && crate::util::resolve_pending_approval(
-                &ctx.pending_approvals,
+            && ctx.pending_approvals.lock().await.resolve_reply(
                 &token,
                 response,
                 sender_allowed && room_allowed,
                 room_id,
             )
-            .await
-            .suppresses_message()
         {
             return Ok(());
         }
 
         if !sender_allowed {
+            // Isolation-gate drops are security-relevant: they must be
+            // visible at the default log level, or a misconfigured gate is
+            // indistinguishable from a dead channel.
             ::zeroclaw_log::record!(
-                DEBUG,
+                WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_attrs(::serde_json::json!({"sender": sender})),
                 "matrix: drop message from non-allowed sender"
@@ -2262,7 +2978,7 @@ mod inbound {
         }
         if !room_allowed {
             ::zeroclaw_log::record!(
-                DEBUG,
+                INFO,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_attrs(::serde_json::json!({"room_id": room_id})),
                 "matrix: drop message from non-allowed room"
@@ -2319,7 +3035,7 @@ mod inbound {
             };
             if !mention::admit_group_message(mentioned, reply_to_bot) {
                 ::zeroclaw_log::record!(
-                    DEBUG,
+                    INFO,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                         .with_attrs(::serde_json::json!({"sender": sender})),
                     "matrix: drop unmentioned message from"
@@ -2391,6 +3107,11 @@ mod inbound {
             }
             _ => None,
         };
+        // Read off this event alone: a reply whose parent is a voice note
+        // stays text-origin.
+        let voice_origin = media_kind
+            .as_ref()
+            .is_some_and(|info| matches!(info.kind, MediaCategory::Voice));
 
         if let Some(info) = media_kind {
             content = attach_media(
@@ -2457,7 +3178,7 @@ mod inbound {
             interruption_scope_id: interruption_scope,
             attachments,
             subject: None,
-
+            voice_origin,
             ..Default::default()
         };
 
@@ -2821,7 +3542,7 @@ mod inbound {
         if let Some(m) = mime {
             // Audio MIMEs resolve through the canonical transcription-side
             // mapping; non-audio types are display/on-disk naming only.
-            if let Some(ext) = crate::transcription::extension_for_audio_mime(m) {
+            if let Some(ext) = zeroclaw_providers::transcription::extension_for_audio_mime(m) {
                 return ext;
             }
             match m.split(';').next().unwrap_or(m).trim() {
@@ -2848,13 +3569,13 @@ mod inbound {
     /// otherwise passes the unsupported name through so the resolver rejects
     /// it locally before any request is sent.
     pub(super) fn transcription_safe_filename(file_name: &str, mime: Option<&str>) -> String {
-        let ext_accepted = file_name
-            .rsplit_once('.')
-            .is_some_and(|(_, ext)| crate::transcription::mime_for_audio(ext).is_some());
+        let ext_accepted = file_name.rsplit_once('.').is_some_and(|(_, ext)| {
+            zeroclaw_providers::transcription::mime_for_audio(ext).is_some()
+        });
         if ext_accepted {
             return file_name.to_string();
         }
-        match mime.and_then(crate::transcription::extension_for_audio_mime) {
+        match mime.and_then(zeroclaw_providers::transcription::extension_for_audio_mime) {
             Some(ext) => format!("attachment.{ext}"),
             None => file_name.to_string(),
         }
@@ -2916,22 +3637,8 @@ mod inbound {
 pub(crate) fn build_transcription_manager(
     config: &zeroclaw_config::schema::Config,
     agent_provider: &str,
-) -> anyhow::Result<crate::transcription::TranscriptionManager> {
-    let manager = crate::transcription::TranscriptionManager::from_config_with_provider(
-        config,
-        agent_provider.to_string(),
-    )?;
-    if !agent_provider.is_empty() {
-        return Ok(manager);
-    }
-    let sole_provider = match manager.available_providers().as_slice() {
-        [only] => Some((*only).to_string()),
-        _ => None,
-    };
-    Ok(match sole_provider {
-        Some(alias) => manager.with_agent_transcription_provider(alias),
-        None => manager,
-    })
+) -> anyhow::Result<zeroclaw_providers::transcription::TranscriptionManager> {
+    zeroclaw_providers::transcription::build_channel_transcription_manager(config, agent_provider)
 }
 
 /// Resolves transcription state from live config at message time. `None` means
@@ -2941,8 +3648,20 @@ pub(crate) fn build_transcription_manager(
 /// Held as a closure rather than a config snapshot so reloadable provider
 /// policy is never copied into this long-lived channel handle
 /// (see AGENTS.md "Single Source Of Truth").
+/// Resolves the TTS manager from live config at send time. `None` means TTS is
+/// disabled or the owning agent has no `tts_provider`; the inner `Result`
+/// carries provider registration failures.
+///
+/// A closure rather than a snapshot, so reloadable provider policy is never
+/// copied into this long-lived channel handle
+/// (see AGENTS.md "Single Source Of Truth").
+pub(crate) type TtsResolver =
+    Arc<dyn Fn() -> Option<anyhow::Result<zeroclaw_providers::tts::TtsManager>> + Send + Sync>;
+
 pub(crate) type TranscriptionResolver = Arc<
-    dyn Fn() -> Option<anyhow::Result<crate::transcription::TranscriptionManager>> + Send + Sync,
+    dyn Fn() -> Option<anyhow::Result<zeroclaw_providers::transcription::TranscriptionManager>>
+        + Send
+        + Sync,
 >;
 
 /// Resolver over a legacy `[transcription]` section alone. Typed
@@ -2994,7 +3713,6 @@ mod outbound {
             },
         },
     };
-    use serde_json::json;
     use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
     use std::time::Duration;
@@ -3388,12 +4106,15 @@ mod outbound {
                 }
                 attempt.follow()
             });
-            reqwest::Client::builder()
-                .timeout(MARKER_HTTP_TIMEOUT)
-                .redirect(redirect_policy)
-                .user_agent("zeroclaw-matrix/1.0")
-                .build()
-                .expect("default reqwest client config never fails to build")
+            zeroclaw_config::schema::apply_runtime_proxy_to_builder(
+                reqwest::Client::builder()
+                    .timeout(MARKER_HTTP_TIMEOUT)
+                    .redirect(redirect_policy)
+                    .user_agent("zeroclaw-matrix/1.0"),
+                "channel.matrix",
+            )
+            .build()
+            .expect("default reqwest client config never fails to build")
         })
     }
 
@@ -3648,6 +4369,41 @@ mod outbound {
         Ok(event_id)
     }
 
+    /// Fires `failed` at the first reaction that cannot be placed, so the
+    /// caller can react without waiting for the remaining sends.
+    pub(super) async fn seed_approval_reactions(
+        room: &Room,
+        event_id: &OwnedEventId,
+        failed: tokio::sync::oneshot::Sender<()>,
+    ) {
+        let mut failed = Some(failed);
+        for emoji in [
+            super::approval::APPROVAL_EMOJI_APPROVE,
+            super::approval::APPROVAL_EMOJI_ALWAYS,
+            super::approval::APPROVAL_EMOJI_DENY,
+        ] {
+            let content =
+                ReactionEventContent::new(Annotation::new(event_id.clone(), emoji.to_string()));
+            if let Err(e) = room.send(content).await {
+                if let Some(failed) = failed.take() {
+                    let _ = failed.send(());
+                }
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "error": super::approval::bounded_log_value(&e.to_string()),
+                            "emoji": emoji,
+                            "room_id": super::approval::bounded_log_value(room.room_id().as_str()),
+                            "event_id": super::approval::bounded_log_value(event_id.as_str())
+                        })),
+                    "matrix: failed to seed approval reaction"
+                );
+            }
+        }
+    }
+
     /// Best-effort: apply 🚫 / ⚠️ reactions to the bot's just-sent message
     /// based on which kinds of marker failures occurred. Reaction send
     /// failures are logged but never propagated — the primary message
@@ -3876,16 +4632,13 @@ mod outbound {
         Voice,
     }
 
-    async fn upload_attachment(
+    pub(super) async fn upload_attachment(
         room: &Room,
         att: &MediaAttachment,
         kind: AttachmentKind,
         thread_anchor: Option<&OwnedEventId>,
     ) -> Result<OwnedEventId> {
         let mime = attachment_mime(att);
-        if matches!(kind, AttachmentKind::Voice) {
-            return upload_voice(room, att, &mime, thread_anchor).await;
-        }
         let config = attachment_config_for(att, kind, &mime, thread_anchor);
         let resp = room
             .send_attachment(att.file_name.clone(), &mime, att.data.clone(), config)
@@ -3950,9 +4703,18 @@ mod outbound {
                 size,
                 ..Default::default()
             }),
+            // `duration` and `waveform` must both be `Some` for the SDK to emit
+            // an `org.matrix.msc1767.audio` block at all, and without a
+            // duration clients render a voice bubble stuck at `00:00` with no
+            // seek bar. The length is read straight out of the Ogg container by
+            // `opus_duration` -- no decoding, and no length asserted when the
+            // bytes cannot be read with certainty, in which case the previous
+            // zero is still sent. The waveform stays empty: it is optional in
+            // MSC1767 and would need decoded PCM.
             AttachmentKind::Voice => AttachmentInfo::Voice(BaseAudioInfo {
+                duration: Some(opus_duration(&att.data).unwrap_or(Duration::ZERO)),
                 size,
-                ..Default::default()
+                waveform: Some(Vec::new()),
             }),
             AttachmentKind::File | AttachmentKind::Auto => {
                 AttachmentInfo::File(BaseFileInfo { size })
@@ -3972,60 +4734,235 @@ mod outbound {
         }
     }
 
-    /// Voice messages need the `org.matrix.msc3245.voice` flag, which the
-    /// stable matrix-sdk types don't carry. Send via raw JSON, attaching the
-    /// thread relation manually when the bot is replying inside one.
-    async fn upload_voice(
+    /// Playback length of an Ogg-Opus stream, read from the container alone.
+    ///
+    /// Opus always ticks at 48 kHz, so the length is the span the granule
+    /// positions cover, less the priming samples `OpusHead` asks the decoder to
+    /// discard:
+    ///
+    /// ```text
+    /// samples = final_granule - start_granule - pre_skip
+    /// ```
+    ///
+    /// `start_granule` is derived rather than stored. RFC 7845 section 4.5 lets
+    /// the first audio page carry a granule larger than the samples completing
+    /// on it, which is how a clip keeps the timeline of the recording it was cut
+    /// from; taking that page's granule as the origin would report the offset as
+    /// playback time. The origin is the granule minus the samples of the packets
+    /// completing on the page, counted from Opus table-of-contents metadata
+    /// (RFC 6716 section 3.1) without decoding audio.
+    ///
+    /// That page may instead carry a granule *below* those samples, but only
+    /// when it also ends the stream: the tail is trimmed to finish somewhere
+    /// other than a frame boundary, and the timeline starts at zero. The same
+    /// granule on a page that does not end the stream is invalid.
+    ///
+    /// Only a single logical stream is measured. A page whose serial differs
+    /// from the opening stream's, or a second beginning-of-stream page, belongs
+    /// to a chained or multiplexed file, whose length one number cannot honestly
+    /// describe.
+    ///
+    /// Returns `None` -- never a guess -- when the stream cannot be read end to
+    /// end: a bad capture pattern, a first page that is not a lone `OpusHead`
+    /// marked beginning-of-stream, a segment table or page body running past the
+    /// end, an audio page opening mid-packet, a table-of-contents byte that will
+    /// not parse, no page carrying a known granule, or a span shorter than
+    /// `pre_skip`.
+    pub(super) fn opus_duration(bytes: &[u8]) -> Option<Duration> {
+        /// `OggS`, version, header type, granule, serial, sequence, checksum,
+        /// segment count -- the fixed part of a page header.
+        const PAGE_HEADER_LEN: usize = 27;
+        /// `OpusHead`, version, channel count, `pre_skip`.
+        const OPUS_HEAD_LEN: usize = 12;
+        /// Opus granule positions always tick at 48 kHz, whatever the input
+        /// sample rate was.
+        const GRANULE_HZ: u64 = 48_000;
+        /// Header-type bit for a page opening with the tail of a packet carried
+        /// over from the page before it.
+        const CONTINUED: u8 = 0x01;
+        /// Header-type bit for a page that begins a logical stream.
+        const BOS: u8 = 0x02;
+        /// Header-type bit for a page that ends a logical stream.
+        const EOS: u8 = 0x04;
+        /// `OpusHead` then `OpusTags` precede the audio; the latter may span
+        /// pages, so audio begins once both have completed.
+        const HEADER_PACKETS: u32 = 2;
+
+        let mut cursor = 0usize;
+        let mut serial: Option<u32> = None;
+        let mut pre_skip: Option<u64> = None;
+        let mut header_packets = 0u32;
+        let mut start_granule: Option<u64> = None;
+        let mut last_granule: Option<u64> = None;
+
+        while bytes.len() - cursor >= PAGE_HEADER_LEN {
+            let header = bytes.get(cursor..cursor + PAGE_HEADER_LEN)?;
+            if &header[..4] != b"OggS" {
+                return None;
+            }
+            let header_type = header[5];
+            let granule = u64::from_le_bytes(header[6..14].try_into().ok()?);
+            let page_serial = u32::from_le_bytes(header[14..18].try_into().ok()?);
+            let segments = usize::from(header[26]);
+            // The segment table follows the fixed header; its bytes sum to the
+            // page body length.
+            let table_start = cursor.checked_add(PAGE_HEADER_LEN)?;
+            let body_start = table_start.checked_add(segments)?;
+            let table = bytes.get(table_start..body_start)?;
+            let body_len = table.iter().map(|&n| usize::from(n)).sum::<usize>();
+            let body_end = body_start.checked_add(body_len)?;
+            let body = bytes.get(body_start..body_end)?;
+
+            match serial {
+                None => {
+                    // The identification header opens the stream and holds its
+                    // page alone.
+                    if header[4] != 0
+                        || header_type & BOS == 0
+                        || body.len() < OPUS_HEAD_LEN
+                        || &body[..8] != b"OpusHead"
+                        || completed_packets(table) != 1
+                    {
+                        return None;
+                    }
+                    serial = Some(page_serial);
+                    pre_skip = Some(u64::from(u16::from_le_bytes([body[10], body[11]])));
+                }
+                // Another logical stream, concatenated after this one or
+                // interleaved with it. A reused serial still starts a new
+                // stream when the page is marked beginning-of-stream.
+                Some(open) if open != page_serial || header_type & BOS != 0 => return None,
+                Some(_) => {}
+            }
+
+            if header_packets < HEADER_PACKETS {
+                header_packets = header_packets.saturating_add(completed_packets(table));
+                if header_packets > HEADER_PACKETS {
+                    // Audio riding on the page that finishes `OpusTags`. The
+                    // first audio packet opens a page of its own, so there is
+                    // no page whose granule the origin can be derived from.
+                    return None;
+                }
+            } else if start_granule.is_none() {
+                // The first audio page fixes the origin the rest is measured
+                // from, so it has to be whole and timed.
+                if header_type & CONTINUED != 0 || granule == u64::MAX {
+                    return None;
+                }
+                let samples = completed_packet_samples(table, body)?;
+                start_granule = Some(match granule.checked_sub(samples) {
+                    Some(origin) => origin,
+                    // A granule below the samples completing on the page trims
+                    // the tail, which only a page ending the stream may do. The
+                    // timeline then starts at zero rather than being derivable
+                    // by working backwards.
+                    None if header_type & EOS != 0 => 0,
+                    None => return None,
+                });
+            }
+
+            // `u64::MAX` is the "granule not known for this page" marker.
+            if granule != u64::MAX {
+                last_granule = Some(granule);
+            }
+            // Always forward progress: `body_end` is at least one header past
+            // `cursor`, even for a page with no segments.
+            cursor = body_end;
+        }
+        if cursor != bytes.len() {
+            // Trailing bytes that are not a page: the buffer is truncated or
+            // is not what it claims to be.
+            return None;
+        }
+
+        let samples = last_granule?
+            .checked_sub(start_granule?)?
+            .checked_sub(pre_skip?)?;
+        Some(Duration::new(
+            samples / GRANULE_HZ,
+            // Exact, and cannot overflow: the remainder is below 48_000.
+            ((samples % GRANULE_HZ) * 1_000_000_000 / GRANULE_HZ) as u32,
+        ))
+    }
+
+    /// How many packets finish on a page, from its segment table.
+    ///
+    /// A lacing value below 255 ends a packet; a run of 255s carries one onto
+    /// the following page.
+    fn completed_packets(table: &[u8]) -> u32 {
+        u32::try_from(table.iter().filter(|&&lacing| lacing < 255).count()).unwrap_or(u32::MAX)
+    }
+
+    /// Samples carried by the packets that finish on one page.
+    ///
+    /// A trailing run of 255s belongs to a packet continuing onto the next page
+    /// and contributes nothing here, which is what makes this a count of the
+    /// audio the page's granule position accounts for.
+    fn completed_packet_samples(table: &[u8], body: &[u8]) -> Option<u64> {
+        let mut total = 0u64;
+        let mut offset = 0usize;
+        let mut packet_len = 0usize;
+        for &lacing in table {
+            packet_len = packet_len.checked_add(usize::from(lacing))?;
+            if lacing < 255 {
+                let end = offset.checked_add(packet_len)?;
+                total = total.checked_add(opus_packet_samples(body.get(offset..end)?)?)?;
+                offset = end;
+                packet_len = 0;
+            }
+        }
+        Some(total)
+    }
+
+    /// Samples in one Opus packet, on the 48 kHz granule clock.
+    ///
+    /// The first byte is the table of contents (RFC 6716 section 3.1): its top
+    /// five bits select the frame length and its bottom two how many frames the
+    /// packet holds. Length needs nothing further -- the encoded audio itself is
+    /// never touched.
+    fn opus_packet_samples(packet: &[u8]) -> Option<u64> {
+        /// Frame length per table-of-contents configuration, in samples at
+        /// 48 kHz: SILK narrow, medium and wideband run 10/20/40/60 ms, hybrid
+        /// super-wideband and fullband 10/20 ms, and CELT 2.5/5/10/20 ms per
+        /// band. Expressed in samples so the 2.5 ms case stays a whole number.
+        const FRAME_SAMPLES: [u64; 32] = [
+            480, 960, 1920, 2880, 480, 960, 1920, 2880, 480, 960, 1920, 2880, 480, 960, 480, 960,
+            120, 240, 480, 960, 120, 240, 480, 960, 120, 240, 480, 960, 120, 240, 480, 960,
+        ];
+        /// A packet holds at most 120 ms of audio.
+        const MAX_PACKET_SAMPLES: u64 = 5_760;
+
+        let toc = *packet.first()?;
+        let frame = *FRAME_SAMPLES.get(usize::from(toc >> 3))?;
+        let frames = match toc & 0x03 {
+            0 => 1,
+            1 | 2 => 2,
+            // An arbitrary frame count, in the six low bits of the next byte.
+            _ => u64::from(*packet.get(1)? & 0x3F),
+        };
+        let samples = frame.checked_mul(frames)?;
+        (samples > 0 && samples <= MAX_PACKET_SAMPLES).then_some(samples)
+    }
+
+    /// Ogg/Opus is what `TtsManager::synthesize_opus` produces and what Matrix
+    /// clients expect for a voice note.
+    pub(super) const VOICE_NOTE_MIME: &str = "audio/ogg";
+    pub(super) const VOICE_NOTE_FILE_NAME: &str = "voice.ogg";
+
+    /// Deliver synthesized speech as an MSC3245 voice note, in the same
+    /// thread as the text reply it accompanies.
+    pub(super) async fn send_voice_note(
         room: &Room,
-        att: &MediaAttachment,
-        mime: &mime_guess::Mime,
+        audio: Vec<u8>,
         thread_anchor: Option<&OwnedEventId>,
     ) -> Result<OwnedEventId> {
-        let mxc = room
-            .client()
-            .media()
-            .upload(mime, att.data.clone(), None)
-            .await
-            .map_err(|e| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                    "media upload failed"
-                );
-                anyhow::Error::msg(format!("media upload failed: {e}"))
-            })?;
-        let mut event = json!({
-            "msgtype": "m.audio",
-            "body": att.file_name,
-            "filename": att.file_name,
-            "url": mxc.content_uri.to_string(),
-            "info": {
-                "mimetype": mime.essence_str(),
-                "size": att.data.len(),
-            },
-            "org.matrix.msc3245.voice": {},
-            "org.matrix.msc1767.audio": {
-                "duration": 0u32,
-                "waveform": Vec::<u32>::new(),
-            },
-        });
-        if let Some(anchor) = thread_anchor
-            && let Some(obj) = event.as_object_mut()
-        {
-            obj.insert(
-                "m.relates_to".to_string(),
-                json!({
-                    "rel_type": "m.thread",
-                    "event_id": anchor.as_str(),
-                    "is_falling_back": true,
-                    "m.in_reply_to": { "event_id": anchor.as_str() },
-                }),
-            );
-        }
-        let resp = room.send_raw("m.room.message", event).await?;
-        Ok(resp.response.event_id)
+        let att = MediaAttachment {
+            file_name: VOICE_NOTE_FILE_NAME.to_string(),
+            data: audio,
+            mime_type: Some(VOICE_NOTE_MIME.to_string()),
+            marker: None,
+        };
+        upload_attachment(room, &att, AttachmentKind::Voice, thread_anchor).await
     }
 
     fn derive_file_name(target: &str) -> String {
@@ -4057,13 +4994,17 @@ pub struct MatrixChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     state_dir: PathBuf,
     workspace_dir: Option<Arc<PathBuf>>,
     transcription: Option<TranscriptionResolver>,
+    tts: Option<TtsResolver>,
+    /// Recipients the operator placed in a voice-modality peer group.
+    /// Resolved from live config on every send, never cached.
+    voice_peers: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     client: tokio::sync::OnceCell<Client>,
-    pending_approvals: Arc<TokioMutex<HashMap<String, crate::util::PendingApproval>>>,
+    pending_approvals: Arc<TokioMutex<crate::matrix::approval::State>>,
     streaming_state: Arc<TokioRwLock<streaming::State>>,
     threads_seen: Arc<TokioRwLock<HashSet<OwnedEventId>>>,
     alias_cache: Arc<TokioRwLock<HashMap<String, OwnedRoomId>>>,
@@ -4079,6 +5020,98 @@ pub struct MatrixChannel {
 }
 
 impl MatrixChannel {
+    /// Seeds the approval reactions and catches up on any already sent. When
+    /// a reaction cannot be placed, sends the typed commands the prompt left
+    /// out without waiting for the catch-up.
+    async fn prepare_approval_reactions(
+        &self,
+        client: &Client,
+        room_id: &OwnedRoomId,
+        event_id: &OwnedEventId,
+        still_live: bool,
+        recipient: &str,
+        token: &str,
+    ) {
+        let attrs = || {
+            ::serde_json::json!({
+                "room_id": approval::bounded_log_value(room_id.as_str()),
+                "event_id": approval::bounded_log_value(event_id.as_str())
+            })
+        };
+        if !still_live || client.user_id().is_none() {
+            return;
+        }
+        if let Some(room) = client.get_room(room_id) {
+            let (failed_tx, failed_rx) = oneshot::channel();
+            let fallback = async {
+                if failed_rx.await.is_ok() {
+                    self.send_hidden_typed_commands(client, recipient, token)
+                        .await;
+                }
+            };
+            tokio::join!(
+                outbound::seed_approval_reactions(&room, event_id, failed_tx),
+                fallback,
+                async {
+                    if let Err(error) = approval::catch_up_reactions(
+                        &room,
+                        event_id,
+                        &self.pending_approvals,
+                        &*self.peer_resolver,
+                        &self.config.allowed_rooms,
+                    )
+                    .await
+                    {
+                        let mut fields = attrs();
+                        fields["error"] = approval::bounded_log_value(&error.to_string()).into();
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(fields),
+                            "matrix: failed to catch up approval reactions"
+                        );
+                    }
+                }
+            );
+        } else {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(attrs()),
+                "matrix: approval room missing; skipping reactions"
+            );
+            self.send_hidden_typed_commands(client, recipient, token)
+                .await;
+        }
+    }
+
+    /// Sends the typed approval commands when `approval_typed_instructions`
+    /// left them out of the prompt. Failure is logged; the prompt stands.
+    async fn send_hidden_typed_commands(&self, client: &Client, recipient: &str, token: &str) {
+        if self.config.approval_typed_instructions {
+            return;
+        }
+        let reply = crate::util::build_approve_deny_reply_instruction(token);
+        let message = approval::build_prompt_message(reply, recipient);
+        if let Err(error) = outbound::send(&self.outbox(client), &message).await {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "error": approval::bounded_log_value(&error.to_string()),
+                        "recipient": approval::bounded_log_value(recipient)
+                    })),
+                "matrix: failed to send typed approval commands"
+            );
+        }
+    }
+
     /// Validate config and prepare the channel. The SDK Client is built lazily
     /// on first `listen()` or `send()` call.
     pub fn new(
@@ -4110,8 +5143,10 @@ impl MatrixChannel {
             state_dir,
             workspace_dir: None,
             transcription: None,
+            tts: None,
+            voice_peers: Arc::new(Vec::new),
             client: tokio::sync::OnceCell::new(),
-            pending_approvals: Arc::new(TokioMutex::new(HashMap::new())),
+            pending_approvals: Arc::new(TokioMutex::new(crate::matrix::approval::State::default())),
             streaming_state: Arc::new(TokioRwLock::new(streaming_state)),
             threads_seen: Arc::new(TokioRwLock::new(HashSet::new())),
             alias_cache: Arc::new(TokioRwLock::new(HashMap::new())),
@@ -4140,12 +5175,35 @@ impl MatrixChannel {
     /// `transcription_provider` are honoured.
     pub(crate) fn with_transcription_manager_factory(
         mut self,
-        factory: impl Fn() -> Option<anyhow::Result<crate::transcription::TranscriptionManager>>
-        + Send
+        factory: impl Fn() -> Option<
+            anyhow::Result<zeroclaw_providers::transcription::TranscriptionManager>,
+        > + Send
         + Sync
         + 'static,
     ) -> Self {
         self.transcription = Some(Arc::new(factory));
+        self
+    }
+
+    /// Install the channel runtime's live-config TTS resolver, so the owning
+    /// agent's `tts_provider` and reloaded provider policy are honoured.
+    pub(crate) fn with_tts_manager_factory(
+        mut self,
+        factory: impl Fn() -> Option<anyhow::Result<zeroclaw_providers::tts::TtsManager>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.tts = Some(Arc::new(factory));
+        self
+    }
+
+    /// Install the resolver for recipients in a voice-modality peer group.
+    pub(crate) fn with_voice_peer_resolver(
+        mut self,
+        voice_peers: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    ) -> Self {
+        self.voice_peers = voice_peers;
         self
     }
 
@@ -4190,6 +5248,123 @@ impl MatrixChannel {
         outbox.message_max_bytes = (self.config.stream_mode == MatrixStreamMode::SingleMessage)
             .then_some(self.config.effective_message_max_bytes());
         outbox
+    }
+
+    /// The half of the voice decision that needs no homeserver: `suppress_voice`
+    /// always wins, no TTS resolver means never, and an explicit `force_voice`
+    /// always does. `None` means the answer depends on the target room.
+    fn voice_intent(&self, message: &SendMessage) -> Option<bool> {
+        if self.tts.is_none() || message.suppress_voice {
+            return Some(false);
+        }
+        if message.force_voice {
+            return Some(true);
+        }
+        None
+    }
+
+    /// Whether `recipient` is a room holding a member of a voice-modality peer
+    /// group. Resolved from live config on every call.
+    ///
+    /// Peer groups name Matrix peers by user ID (`@user:server`), while an
+    /// outbound recipient is always a room (`!room:server`), so the two are
+    /// never comparable directly. For replies the runtime resolves the sender's
+    /// group and reports it as `force_voice`; this path exists for sends with
+    /// no inbound sender to consult — cron announcements and other proactive
+    /// delivery — where the room is the only identity available.
+    async fn room_has_voice_peer(&self, client: &Client, recipient: &str) -> bool {
+        let voice_peers = (self.voice_peers)();
+        if let Some(verdict) = allowlist::voice_peers_verdict(&voice_peers) {
+            return verdict;
+        }
+        let Ok(room) = outbound::resolve_joined_room(client, &self.alias_cache, recipient).await
+        else {
+            return false;
+        };
+        let Ok(members) = room.members(RoomMemberships::JOIN).await else {
+            return false;
+        };
+        members.iter().any(|m| {
+            crate::allowlist::is_user_allowed_by(
+                &voice_peers,
+                m.user_id().as_str(),
+                allowlist::voice_peer_matches,
+            )
+        })
+    }
+
+    /// Voice delivery is decided by configuration and the runtime's per-message
+    /// intent, never by inspecting the reply text.
+    async fn should_voice(&self, client: &Client, message: &SendMessage) -> bool {
+        match self.voice_intent(message) {
+            Some(verdict) => verdict,
+            None => self.room_has_voice_peer(client, &message.recipient).await,
+        }
+    }
+
+    /// Thread anchor for a voice note accompanying a plain send.
+    fn voice_thread_anchor(&self, message: &SendMessage) -> Option<OwnedEventId> {
+        if !self.config.reply_in_thread {
+            return None;
+        }
+        message
+            .thread_ts
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse().ok())
+    }
+
+    /// Thread anchor of a live draft, so a finalized reply's voice note lands
+    /// beside its text rather than in the main timeline.
+    async fn draft_thread_anchor(&self, recipient: &str, message_id: &str) -> Option<OwnedEventId> {
+        let key = streaming_key(recipient, message_id).ok()?;
+        let state = self.streaming_state.read().await;
+        streaming::peek_thread_anchor(&state, &key)
+    }
+
+    /// Synthesize `text` and post it as a voice note beside the text reply.
+    ///
+    /// Never propagates. The text reply has already landed by this point, so a
+    /// synthesis or upload failure must not make the runtime treat the whole
+    /// send as failed and retry it.
+    async fn deliver_voice_note(
+        &self,
+        client: &Client,
+        recipient: &str,
+        text: &str,
+        thread_anchor: Option<OwnedEventId>,
+    ) {
+        let Some(resolver) = self.tts.as_ref() else {
+            return;
+        };
+        let delivered: Result<Option<OwnedEventId>> = async {
+            let Some(manager) = resolver() else {
+                return Ok(None);
+            };
+            let manager = manager?;
+            // Speak the reply the reader sees: file markers are rendered as
+            // attachments, not read aloud.
+            let spoken = markers::parse(text).0;
+            if spoken.trim().is_empty() {
+                return Ok(None);
+            }
+            let audio = manager.synthesize_opus(&spoken).await?;
+            let room = outbound::resolve_joined_room(client, &self.alias_cache, recipient).await?;
+            outbound::send_voice_note(&room, audio, thread_anchor.as_ref())
+                .await
+                .map(Some)
+        }
+        .await;
+
+        if let Err(e) = delivered {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                "matrix: voice reply failed; the text reply was already delivered"
+            );
+        }
     }
 
     /// Edit-in-place draft update. Rate-limited per the configured interval.
@@ -4346,43 +5521,58 @@ impl MatrixChannel {
         let key = streaming_key(recipient, message_id)?;
         let delay = Duration::from_millis(self.config.multi_message_delay_ms);
         loop {
-            let (paragraph, thread_anchor) = {
+            let (paragraph, new_confirmed, thread_anchor) = {
                 let mut state = self.streaming_state.write().await;
                 let Some(multi) = streaming::multi_for_update(&mut state, &key) else {
                     return Ok(());
                 };
-                // Detect a buffer reset (e.g. DraftEvent::Clear) and re-anchor
-                // to the new shorter text.
-                if text.len() < multi.sent_so_far {
-                    multi.sent_so_far = 0;
+                if !text
+                    .as_bytes()
+                    .starts_with(multi.confirmed_prefix.as_bytes())
+                {
+                    // The frame no longer starts with the confirmed bytes:
+                    // either a later sanitizer pass (e.g. a redaction span
+                    // completing on this delta) rewrote text before the
+                    // confirmed offset, or a DraftEvent::Clear restarted the
+                    // accumulation. Remap the offset onto the new frame before
+                    // slicing anything with it; a restart remaps to 0.
+                    let remapped =
+                        crate::orchestrator::remap_confirmed_offset(&multi.confirmed_prefix, text);
+                    multi.confirmed_prefix = text[..remapped].to_string();
+                }
+                let sent_so_far = multi.confirmed_prefix.len();
+                if text.len() == sent_so_far {
                     return Ok(());
                 }
-                if text.len() == multi.sent_so_far {
-                    return Ok(());
-                }
-                let unsent = &text[multi.sent_so_far..];
+                // `sent_so_far` is a byte-verified prefix of `text` (or a
+                // remap result on a `\n\n` boundary), so this slice cannot
+                // split a UTF-8 character.
+                let unsent = &text[sent_so_far..];
                 let Some(break_at) = streaming::next_paragraph_break(unsent) else {
                     return Ok(());
                 };
                 let paragraph = unsent[..break_at].trim().to_string();
-                multi.sent_so_far += break_at + 2; // +2 for the consumed "\n\n"
-                (paragraph, multi.thread_anchor.clone())
+                (
+                    paragraph,
+                    sent_so_far + break_at + 2,
+                    multi.thread_anchor.clone(),
+                )
             };
             if !paragraph.is_empty() {
                 let mut msg = SendMessage::new(paragraph, recipient);
                 msg.thread_ts = thread_anchor.as_ref().map(|e| e.to_string());
-                if let Err(e) = outbound::send(&self.outbox(client), &msg).await {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                        "matrix: multi-message paragraph send failed"
-                    );
-                }
+                outbound::send(&self.outbox(client), &msg).await?;
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
+            }
+            // The confirmed prefix is a confirmed-delivery coordinate, not an
+            // attempted-send coordinate. Empty paragraphs have no transport
+            // content, so their delimiter can advance immediately; a failed
+            // non-empty send returns above and remains eligible for finalization.
+            let mut state = self.streaming_state.write().await;
+            if let Some(multi) = streaming::multi_for_update(&mut state, &key) {
+                multi.confirmed_prefix = text[..new_confirmed].to_string();
             }
         }
     }
@@ -4435,12 +5625,22 @@ impl Channel for MatrixChannel {
     async fn send(&self, message: &SendMessage) -> Result<()> {
         let client = self.ensure_client().await?;
         let _ = outbound::send(&self.outbox(client), message).await?;
+        if self.should_voice(client, message).await {
+            let anchor = self.voice_thread_anchor(message);
+            self.deliver_voice_note(client, &message.recipient, &message.content, anchor)
+                .await;
+        }
         Ok(())
     }
 
     async fn send_final(&self, message: &SendMessage) -> Result<()> {
         let client = self.ensure_client().await?;
         let _ = outbound::send(&self.final_outbox(client), message).await?;
+        if self.should_voice(client, message).await {
+            let anchor = self.voice_thread_anchor(message);
+            self.deliver_voice_note(client, &message.recipient, &message.content, anchor)
+                .await;
+        }
         Ok(())
     }
 
@@ -4516,6 +5716,17 @@ impl Channel for MatrixChannel {
         self.config.multi_message_delay_ms
     }
 
+    async fn multi_message_confirmed_offset(&self, recipient: &str, message_id: &str) -> usize {
+        if !matches!(self.config.stream_mode, MatrixStreamMode::MultiMessage) {
+            return 0;
+        }
+        let Ok(key) = streaming_key(recipient, message_id) else {
+            return 0;
+        };
+        let state = self.streaming_state.read().await;
+        streaming::multi_sent_so_far(&state, &key).unwrap_or(0)
+    }
+
     async fn send_draft(&self, message: &SendMessage) -> Result<Option<String>> {
         let client = self.ensure_client().await?;
         let room_id = streaming_room(&message.recipient)?;
@@ -4581,7 +5792,7 @@ impl Channel for MatrixChannel {
                     key,
                     streaming::MultiDraft {
                         thread_anchor,
-                        sent_so_far: 0,
+                        confirmed_prefix: String::new(),
                     },
                 )?;
                 Ok(Some(draft_id))
@@ -4665,11 +5876,14 @@ impl Channel for MatrixChannel {
         recipient: &str,
         message_id: &str,
         text: &str,
-        _suppress_voice: bool,
+        suppress_voice: bool,
     ) -> Result<()> {
         let client = self.ensure_client().await?;
         let key = streaming_key(recipient, message_id)?;
-        match self.config.stream_mode {
+        // Read before the draft is consumed below, so the voice note can be
+        // threaded with the text it accompanies.
+        let voice_anchor = self.draft_thread_anchor(recipient, message_id).await;
+        let finalized = match self.config.stream_mode {
             MatrixStreamMode::Off => Ok(()),
             MatrixStreamMode::Partial => {
                 let draft = {
@@ -4894,8 +6108,19 @@ impl Channel for MatrixChannel {
                 let Some(state) = multi else {
                     return Ok(());
                 };
-                let remainder = if text.len() > state.sent_so_far {
-                    text[state.sent_so_far..].trim().to_string()
+                // The reconciled final text is built to preserve the confirmed
+                // prefix byte-for-byte; remap defensively so a divergent frame
+                // degrades to re-sending whole paragraphs, never a corrupt slice.
+                let sent_so_far = if text
+                    .as_bytes()
+                    .starts_with(state.confirmed_prefix.as_bytes())
+                {
+                    state.confirmed_prefix.len()
+                } else {
+                    crate::orchestrator::remap_confirmed_offset(&state.confirmed_prefix, text)
+                };
+                let remainder = if text.len() > sent_so_far {
+                    text[sent_so_far..].trim().to_string()
                 } else {
                     String::new()
                 };
@@ -4906,7 +6131,19 @@ impl Channel for MatrixChannel {
                 }
                 Ok(())
             }
+        };
+
+        // `finalize_draft` carries no force_voice: the runtime routes those
+        // through send_final instead. Errors skip this by returning early.
+        if finalized.is_ok()
+            && !suppress_voice
+            && self.tts.is_some()
+            && self.room_has_voice_peer(client, recipient).await
+        {
+            self.deliver_voice_note(client, recipient, text, voice_anchor)
+                .await;
         }
+        finalized
     }
 
     async fn cancel_draft(&self, recipient: &str, message_id: &str) -> Result<()> {
@@ -5024,55 +6261,98 @@ impl Channel for MatrixChannel {
         request: &ChannelApprovalRequest,
     ) -> Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
         let client = self.ensure_client().await?;
-        let destination = client::resolve_room(client, &self.alias_cache, recipient)
-            .await?
-            .to_string();
-        let token = approval::generate_token_default();
-        let prompt = crate::util::build_approve_deny_approval_prompt(
-            &token,
-            &request.tool_name,
-            &request.arguments_summary,
-        );
-
+        let room_id = client::resolve_room(client, &self.alias_cache, recipient).await?;
+        let destination = room_id.to_string();
         let (tx, rx) = oneshot::channel();
-        self.pending_approvals.lock().await.insert(
+        let registration = Arc::new(());
+        let token = self.pending_approvals.lock().await.register(
+            tx,
+            destination,
+            Arc::clone(&registration),
+            approval::generate_token_default,
+        )?;
+        let mut guard = approval::Guard::new(
+            Arc::clone(&self.pending_approvals),
             token.clone(),
-            crate::util::PendingApproval {
-                sender: tx,
-                destination,
-                tool_name: request.tool_name.clone(),
-            },
+            Arc::clone(&registration),
+        );
+        let prompt = approval::build_approval_prompt(
+            &token,
+            request,
+            client.user_id(),
+            self.config.approval_typed_instructions,
         );
 
-        let send_msg = SendMessage::new(prompt, recipient);
-        if let Err(e) = self.send(&send_msg).await {
-            self.pending_approvals.lock().await.remove(&token);
-            return Err(e);
+        let send_msg = approval::build_prompt_message(prompt, recipient);
+        let event_id = match outbound::send(&self.outbox(client), &send_msg).await {
+            Ok(event_id) => event_id,
+            Err(e) => {
+                guard.remove().await;
+                return Err(e);
+            }
+        };
+        let still_live =
+            self.pending_approvals
+                .lock()
+                .await
+                .bind(&token, &registration, event_id.to_string());
+        if !still_live {
+            ::zeroclaw_log::record!(
+                DEBUG,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Success)
+                    .with_attrs(::serde_json::json!({
+                        "room_id": approval::bounded_log_value(room_id.as_str()),
+                        "event_id": approval::bounded_log_value(event_id.as_str())
+                    })),
+                "matrix: approval resolved before prompt binding; skipping reactions"
+            );
         }
+        // Catch-up and seeding must not delay a typed answer or stretch the
+        // timeout. Dropping the request cancels both alongside the decision wait.
+        let seed = async {
+            self.prepare_approval_reactions(
+                client, &room_id, &event_id, still_live, recipient, &token,
+            )
+            .await;
+            std::future::pending().await
+        };
 
         let timeout = Duration::from_secs(self.config.approval_timeout_secs.max(1));
-        let result = tokio::time::timeout(timeout, rx).await;
-        if result.is_err() {
-            self.pending_approvals.lock().await.remove(&token);
-        }
+        let result = tokio::time::timeout(timeout, async {
+            tokio::select! {
+                decision = rx => decision,
+                never = seed => never,
+            }
+        })
+        .await;
         // Only the first arm is an operator decision; the other two are the
         // runtime denying because nobody replied, and must say so.
         match result {
-            Ok(Ok(resp)) => Ok(Some(
-                zeroclaw_api::channel::AttributedApprovalResponse::operator(resp),
-            )),
-            Ok(Err(_)) => Ok(Some(
-                zeroclaw_api::channel::AttributedApprovalResponse::from_runtime(
-                    ChannelApprovalResponse::Deny,
-                    zeroclaw_api::channel::ApprovalSource::Unreachable,
-                ),
-            )),
-            Err(_) => Ok(Some(
-                zeroclaw_api::channel::AttributedApprovalResponse::from_runtime(
-                    ChannelApprovalResponse::Deny,
-                    zeroclaw_api::channel::ApprovalSource::TimedOut,
-                ),
-            )),
+            Ok(Ok(resp)) => {
+                guard.disarm();
+                Ok(Some(
+                    zeroclaw_api::channel::AttributedApprovalResponse::operator(resp),
+                ))
+            }
+            Ok(Err(_)) => {
+                guard.remove().await;
+                Ok(Some(
+                    zeroclaw_api::channel::AttributedApprovalResponse::from_runtime(
+                        ChannelApprovalResponse::Deny,
+                        zeroclaw_api::channel::ApprovalSource::Unreachable,
+                    ),
+                ))
+            }
+            Err(_) => {
+                guard.remove().await;
+                Ok(Some(
+                    zeroclaw_api::channel::AttributedApprovalResponse::from_runtime(
+                        ChannelApprovalResponse::Deny,
+                        zeroclaw_api::channel::ApprovalSource::TimedOut,
+                    ),
+                ))
+            }
         }
     }
 }
@@ -5090,6 +6370,907 @@ fn streaming_key(recipient: &str, message_id: &str) -> Result<streaming::DraftKe
 // ─── tests ─────────────────────────────────────────────────────────────────
 #[cfg(test)]
 mod tests {
+    /// Regression: Matrix
+    /// streams paragraphs via `update_draft` and does NOT implement the
+    /// `flush_draft_turn` narration contract, so it must NOT opt into the
+    /// orchestrator's narration-policy + flush-barrier path. Otherwise outbound
+    /// hooks fire on phantom flushes that deliver nothing while Matrix's real
+    /// paragraph sends bypass the policy. `supports_multi_message_streaming` stays
+    /// true (its own paragraph streaming); only the turn-flush capability is off.
+    #[test]
+    fn matrix_does_not_opt_into_turn_flush_narration() {
+        use super::MatrixChannel;
+        use std::sync::Arc;
+        use zeroclaw_api::channel::Channel;
+        use zeroclaw_config::schema::{MatrixConfig, MatrixStreamMode};
+
+        let config = MatrixConfig {
+            homeserver: "https://matrix.example".to_string(),
+            access_token: Some("token".to_string()),
+            stream_mode: MatrixStreamMode::MultiMessage,
+            ..MatrixConfig::default()
+        };
+        let ch = MatrixChannel::new(
+            config,
+            "alias",
+            Arc::new(Vec::<String>::new),
+            std::env::temp_dir(),
+        )
+        .expect("matrix channel constructs from valid config");
+
+        assert!(
+            ch.supports_multi_message_streaming(),
+            "Matrix still streams paragraphs in multi_message mode"
+        );
+        assert!(
+            !ch.supports_turn_flush_narration(),
+            "Matrix must not run the orchestrator narration-policy path on phantom flushes"
+        );
+    }
+
+    mod voice_reply_delivery {
+        use std::sync::Arc;
+
+        use matrix_sdk::config::SyncSettings;
+        use matrix_sdk::ruma::{owned_room_id, owned_user_id};
+        use tempfile::TempDir;
+        use wiremock::matchers::{body_partial_json, method, path, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_api::channel::{Channel, SendMessage};
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, Config, MatrixConfig, OpenAITtsProviderConfig, TtsProviderConfig,
+        };
+
+        use super::super::MatrixChannel;
+
+        /// Opus is the OpenAI family default, so `synthesize_opus` returns the
+        /// provider bytes unchanged and no `ffmpeg` transcode is attempted.
+        const OPUS_BYTES: &[u8] = b"OggS-fake-opus-payload";
+
+        async fn homeserver_with_room(room: &str) -> MockServer {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path_regex(r"^/_matrix/client/versions$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "versions": ["r0.6.0", "v1.1", "v1.2", "v1.3", "v1.4", "v1.5"],
+                    "unstable_features": {}
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path_regex(
+                    r"^/_matrix/client/(v3|r0)/user/.*/account_data/m\.secret_storage\.default_key$",
+                ))
+                .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                    "errcode": "M_NOT_FOUND", "error": "not found"
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"^/_matrix/client/(v3|r0)/keys/(upload|query)$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "one_time_key_counts": {}, "device_keys": {}
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path_regex(r"^/_matrix/client/(v3|r0)/sync$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "next_batch": "s1",
+                    "rooms": { "join": { room: {
+                        "state": { "events": [] },
+                        "timeline": { "limited": false, "prev_batch": "t0", "events": [] }
+                    }}}
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path_regex(
+                    r"^/_matrix/client/(v3|r0)/rooms/.*/state/m\.room\.encryption/?$",
+                ))
+                .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                    "errcode": "M_NOT_FOUND", "error": "room is not encrypted"
+                })))
+                .mount(&server)
+                .await;
+            // The SDK reads the media config before any upload.
+            Mock::given(method("GET"))
+                .and(path_regex(r"^/_matrix/media/(v3|r0)/config$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "m.upload.size": 10_000_000
+                })))
+                .mount(&server)
+                .await;
+            server
+        }
+
+        /// A voice group names users, so deciding whether a room should be
+        /// voiced costs a member lookup. Proactive sends (cron announces) have
+        /// no inbound sender, so this is the only identity available to them.
+        async fn mount_room_members(server: &MockServer, room: &str, members: &[&str]) {
+            let chunk: Vec<serde_json::Value> = members
+                .iter()
+                .enumerate()
+                .map(|(i, user)| {
+                    serde_json::json!({
+                        "type": "m.room.member",
+                        "sender": user,
+                        "state_key": user,
+                        "event_id": format!("$member{i}:server"),
+                        "origin_server_ts": 0,
+                        "room_id": room,
+                        "content": { "membership": "join" }
+                    })
+                })
+                .collect();
+            Mock::given(method("GET"))
+                .and(path_regex(r"^/_matrix/client/(v3|r0)/rooms/.*/members$"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"chunk": chunk})),
+                )
+                .mount(server)
+                .await;
+        }
+
+        async fn tts_endpoint() -> MockServer {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/audio/speech"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(OPUS_BYTES))
+                .mount(&server)
+                .await;
+            server
+        }
+
+        fn config_with_tts(uri: String) -> Config {
+            let mut config = Config::default();
+            config.tts.enabled = true;
+            config.providers.tts.openai.insert(
+                "local".to_string(),
+                OpenAITtsProviderConfig {
+                    base: TtsProviderConfig {
+                        api_key: Some("test-key".to_string()),
+                        uri: Some(uri),
+                        response_format: Some("opus".to_string()),
+                        ..TtsProviderConfig::default()
+                    },
+                },
+            );
+            config.agents.insert(
+                "default".to_string(),
+                AliasedAgentConfig {
+                    tts_provider: "openai.local".into(),
+                    ..AliasedAgentConfig::default()
+                },
+            );
+            config
+        }
+
+        async fn channel_for(
+            homeserver: &MockServer,
+            tts_config: Config,
+            voice_peers: Vec<String>,
+            state_dir: &TempDir,
+        ) -> MatrixChannel {
+            let matrix_config = MatrixConfig {
+                homeserver: homeserver.uri(),
+                access_token: Some("secret-token".to_string()),
+                user_id: Some(owned_user_id!("@bot:server").to_string()),
+                device_id: Some("DEVICE".to_string()),
+                reply_in_thread: false,
+                ack_reactions: Some(false),
+                ..MatrixConfig::default()
+            };
+            let tts_config = Arc::new(tts_config);
+            MatrixChannel::new(
+                matrix_config,
+                "voice",
+                Arc::new(Vec::new),
+                state_dir.path().to_path_buf(),
+            )
+            .expect("matrix channel")
+            .with_voice_peer_resolver(Arc::new(move || voice_peers.clone()))
+            .with_tts_manager_factory(move || {
+                if !tts_config.tts.enabled {
+                    return None;
+                }
+                Some(zeroclaw_providers::tts::TtsManager::from_config_for_agent(
+                    &tts_config,
+                    Some("default"),
+                ))
+            })
+        }
+
+        /// A voice group lists Matrix users (`@user:server`); the reply is
+        /// addressed to a room. Before this was a literal comparison of the two,
+        /// so a correctly configured group never voiced anything.
+        #[tokio::test]
+        async fn a_room_holding_a_voice_peer_receives_both_a_voice_note_and_the_text_reply() {
+            let room_id = owned_room_id!("!room:server");
+            let homeserver = homeserver_with_room(room_id.as_str()).await;
+            mount_room_members(&homeserver, room_id.as_str(), &["@alice:server"]).await;
+            let tts = tts_endpoint().await;
+
+            Mock::given(method("PUT"))
+                .and(path_regex(
+                    r"^/_matrix/client/(v3|r0)/rooms/.*/send/m\.room\.message/.*$",
+                ))
+                .and(body_partial_json(serde_json::json!({"msgtype": "m.text"})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "event_id": "$text:server"
+                })))
+                .expect(1)
+                .mount(&homeserver)
+                .await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"^.*/upload$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "content_uri": "mxc://server/voice"
+                })))
+                .expect(1)
+                .mount(&homeserver)
+                .await;
+            Mock::given(method("PUT"))
+                .and(path_regex(
+                    r"^/_matrix/client/(v3|r0)/rooms/.*/send/m\.room\.message/.*$",
+                ))
+                .and(body_partial_json(serde_json::json!({
+                    "msgtype": "m.audio",
+                    "org.matrix.msc3245.voice": {}
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "event_id": "$voice:server"
+                })))
+                .expect(1)
+                .mount(&homeserver)
+                .await;
+
+            let state_dir = TempDir::new().expect("temp state dir");
+            let channel = channel_for(
+                &homeserver,
+                config_with_tts(format!("{}/v1/audio/speech", tts.uri())),
+                vec!["@alice:server".to_string()],
+                &state_dir,
+            )
+            .await;
+
+            let client = channel.ensure_client().await.expect("matrix client");
+            client
+                .sync_once(SyncSettings::default())
+                .await
+                .expect("mock sync populates the joined room");
+
+            channel
+                .send_final(&SendMessage::new("spoken reply", room_id.as_str()))
+                .await
+                .expect("text reply is delivered");
+
+            // Mock `.expect(1)` assertions verify on drop: the text message,
+            // the media upload and the MSC3245 voice event must each land once.
+            assert_eq!(
+                tts.received_requests().await.map(|r| r.len()),
+                Some(1),
+                "the TTS endpoint must be asked to synthesize exactly once"
+            );
+        }
+
+        /// The event wrapper was always encrypted by `send_raw`; the audio was
+        /// not. Uploading the synthesized bytes in the clear hands the
+        /// homeserver a playable copy of an otherwise encrypted reply, so the
+        /// bytes that leave this process must not be the Opus payload.
+        #[tokio::test]
+        async fn an_encrypted_room_never_uploads_the_audio_in_the_clear() {
+            let room_id = owned_room_id!("!room:server");
+            let homeserver = homeserver_with_room(room_id.as_str()).await;
+            mount_room_members(&homeserver, room_id.as_str(), &["@alice:server"]).await;
+            // The shared fixture answers this route with "not encrypted"; a
+            // higher priority (lower number) overrides it for this room only.
+            // Everything else about the fixture is unchanged.
+            Mock::given(method("GET"))
+                .and(path_regex(
+                    r"^/_matrix/client/(v3|r0)/rooms/.*/state/m\.room\.encryption/?$",
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "algorithm": "m.megolm.v1.aes-sha2"
+                })))
+                .with_priority(1)
+                .mount(&homeserver)
+                .await;
+            let tts = tts_endpoint().await;
+
+            Mock::given(method("PUT"))
+                .and(path_regex(
+                    r"^/_matrix/client/(v3|r0)/rooms/.*/send/m\.room\.(message|encrypted)/.*$",
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "event_id": "$sent:server"
+                })))
+                .mount(&homeserver)
+                .await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"^.*/upload$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "content_uri": "mxc://server/voice"
+                })))
+                .mount(&homeserver)
+                .await;
+            // Megolm key sharing runs before the event send. Answering these
+            // keeps the test on its first attempt instead of retry backoff.
+            Mock::given(method("POST"))
+                .and(path_regex(r"^/_matrix/client/(v3|r0)/keys/claim$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "failures": {}, "one_time_keys": {}
+                })))
+                .mount(&homeserver)
+                .await;
+            Mock::given(method("PUT"))
+                .and(path_regex(r"^/_matrix/client/(v3|r0)/sendToDevice/.*$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+                .mount(&homeserver)
+                .await;
+
+            let state_dir = TempDir::new().expect("temp state dir");
+            let channel = channel_for(
+                &homeserver,
+                config_with_tts(format!("{}/v1/audio/speech", tts.uri())),
+                vec!["@alice:server".to_string()],
+                &state_dir,
+            )
+            .await;
+
+            let client = channel.ensure_client().await.expect("matrix client");
+            client
+                .sync_once(SyncSettings::default())
+                .await
+                .expect("mock sync populates the joined room");
+
+            channel
+                .send_final(&SendMessage::new("spoken reply", room_id.as_str()))
+                .await
+                .expect("text reply is delivered");
+
+            let requests = homeserver.received_requests().await.unwrap_or_default();
+            let uploads: Vec<Vec<u8>> = requests
+                .iter()
+                .filter(|r| r.url.path().ends_with("/upload"))
+                .map(|r| r.body.clone())
+                .collect();
+            assert!(
+                requests
+                    .iter()
+                    .all(|r| !r.url.path().contains("/send/m.room.message/")),
+                "an encrypted room must carry no plaintext room message"
+            );
+            assert!(
+                requests
+                    .iter()
+                    .any(|r| r.url.path().contains("/send/m.room.encrypted/")),
+                "the voice note and its text reply are sent as encrypted events"
+            );
+            assert!(
+                !uploads.is_empty(),
+                "the voice note is still uploaded in an encrypted room"
+            );
+            for body in &uploads {
+                assert_ne!(
+                    body.as_slice(),
+                    OPUS_BYTES,
+                    "the synthesized audio must not reach the homeserver verbatim"
+                );
+                assert!(
+                    !body.starts_with(b"OggS"),
+                    "ciphertext must not carry the Ogg container magic: {:?}",
+                    &body[..body.len().min(8)]
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn suppressed_voice_delivers_text_without_synthesizing() {
+            let room_id = owned_room_id!("!room:server");
+            let homeserver = homeserver_with_room(room_id.as_str()).await;
+            let tts = tts_endpoint().await;
+
+            Mock::given(method("PUT"))
+                .and(path_regex(
+                    r"^/_matrix/client/(v3|r0)/rooms/.*/send/m\.room\.message/.*$",
+                ))
+                .and(body_partial_json(serde_json::json!({"msgtype": "m.text"})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "event_id": "$text:server"
+                })))
+                .expect(1)
+                .mount(&homeserver)
+                .await;
+
+            let state_dir = TempDir::new().expect("temp state dir");
+            let channel = channel_for(
+                &homeserver,
+                config_with_tts(format!("{}/v1/audio/speech", tts.uri())),
+                vec![room_id.to_string()],
+                &state_dir,
+            )
+            .await;
+            let client = channel.ensure_client().await.expect("matrix client");
+            client
+                .sync_once(SyncSettings::default())
+                .await
+                .expect("mock sync populates the joined room");
+
+            channel
+                .send_final(&SendMessage::new("error notice", room_id.as_str()).suppress_voice())
+                .await
+                .expect("text reply is delivered");
+
+            assert_eq!(
+                tts.received_requests().await.map(|r| r.len()),
+                Some(0),
+                "suppress_voice must not reach the synthesizer"
+            );
+        }
+
+        /// Delivery-level regression: a non-member sender's reply must stay
+        /// text-only even in a room that also holds a voice-group member.
+        /// Before the fix, the orchestrator's no-`send_via` reply arm kept
+        /// only the positive sender verdict (`force_voice`); a negative
+        /// verdict collapsed to `force_voice = false` with no
+        /// `suppress_voice` override, so `should_voice` fell back to
+        /// `room_has_voice_peer` and voiced the reply anyway because the
+        /// room's *other* occupant, `@alice:server`, was a voice peer.
+        ///
+        /// Drives the real production mapping
+        /// (`orchestrator::voice_override_from_sender_verdict`) — not a
+        /// hand-rolled stand-in — with the tri-state a non-member sender like
+        /// `@bob:server` actually gets (`Some(false)`, asserted separately in
+        /// `orchestrator::tests::matrix_voice_group_member_gets_a_voiced_reply_by_user_id`),
+        /// so this test is tied to that mapping and fails to build without
+        /// it. `matrix.rs`'s own `suppress_voice` handling predates the fix
+        /// and would pass this scenario either way, which is why the room
+        /// membership and the mapping call both have to be present here
+        /// rather than hand-constructing an already-suppressed `SendMessage`.
+        #[tokio::test]
+        async fn a_non_member_senders_reply_stays_text_only_in_a_room_with_a_voice_peer() {
+            let room_id = owned_room_id!("!room:server");
+            let homeserver = homeserver_with_room(room_id.as_str()).await;
+            mount_room_members(
+                &homeserver,
+                room_id.as_str(),
+                &["@alice:server", "@bob:server"],
+            )
+            .await;
+            let tts = tts_endpoint().await;
+
+            Mock::given(method("PUT"))
+                .and(path_regex(
+                    r"^/_matrix/client/(v3|r0)/rooms/.*/send/m\.room\.message/.*$",
+                ))
+                .and(body_partial_json(serde_json::json!({"msgtype": "m.text"})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "event_id": "$text:server"
+                })))
+                .expect(1)
+                .mount(&homeserver)
+                .await;
+            // Alice being a voice peer in this room must not matter for
+            // Bob's reply: nothing may ever be uploaded for it.
+            Mock::given(method("POST"))
+                .and(path_regex(r"^.*/upload$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "content_uri": "mxc://server/voice"
+                })))
+                .expect(0)
+                .mount(&homeserver)
+                .await;
+
+            let state_dir = TempDir::new().expect("temp state dir");
+            let channel = channel_for(
+                &homeserver,
+                config_with_tts(format!("{}/v1/audio/speech", tts.uri())),
+                vec!["@alice:server".to_string()],
+                &state_dir,
+            )
+            .await;
+            let client = channel.ensure_client().await.expect("matrix client");
+            client
+                .sync_once(SyncSettings::default())
+                .await
+                .expect("mock sync populates the joined room");
+
+            let (suppress, force_voice) =
+                crate::orchestrator::voice_override_from_sender_verdict(Some(false));
+            assert_eq!(
+                (suppress, force_voice),
+                (Some(true), false),
+                "sanity-check the mapping this test depends on"
+            );
+
+            let mut send_msg = SendMessage::new("reply to bob", room_id.as_str());
+            if suppress.unwrap_or(false) {
+                send_msg = send_msg.suppress_voice();
+            } else if force_voice {
+                send_msg = send_msg.force_voice();
+            }
+
+            channel
+                .send_final(&send_msg)
+                .await
+                .expect("text reply is delivered");
+
+            assert_eq!(
+                tts.received_requests().await.map(|r| r.len()),
+                Some(0),
+                "a non-member sender's reply must never be synthesized, even \
+                 though the room also holds voice-group member @alice:server"
+            );
+        }
+
+        /// Same regression as above, for the streaming-finalization path:
+        /// `finalize_draft`'s shared voice-note gate (after the
+        /// per-`stream_mode` branch) must also honor the mapped
+        /// `suppress_voice` rather than falling back to room membership.
+        /// `MatrixStreamMode::Off` (the channel default here) makes the
+        /// per-mode branch a no-op, so this needs no live draft — it
+        /// exercises exactly the shared gate at issue.
+        #[tokio::test]
+        async fn finalize_draft_keeps_a_non_member_senders_reply_text_only() {
+            let room_id = owned_room_id!("!room:server");
+            let homeserver = homeserver_with_room(room_id.as_str()).await;
+            mount_room_members(
+                &homeserver,
+                room_id.as_str(),
+                &["@alice:server", "@bob:server"],
+            )
+            .await;
+            let tts = tts_endpoint().await;
+
+            Mock::given(method("POST"))
+                .and(path_regex(r"^.*/upload$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "content_uri": "mxc://server/voice"
+                })))
+                .expect(0)
+                .mount(&homeserver)
+                .await;
+
+            let state_dir = TempDir::new().expect("temp state dir");
+            let channel = channel_for(
+                &homeserver,
+                config_with_tts(format!("{}/v1/audio/speech", tts.uri())),
+                vec!["@alice:server".to_string()],
+                &state_dir,
+            )
+            .await;
+            let client = channel.ensure_client().await.expect("matrix client");
+            client
+                .sync_once(SyncSettings::default())
+                .await
+                .expect("mock sync populates the joined room");
+
+            let (suppress, _force_voice) =
+                crate::orchestrator::voice_override_from_sender_verdict(Some(false));
+
+            channel
+                .finalize_draft(
+                    room_id.as_str(),
+                    "draft-1",
+                    "reply to bob",
+                    suppress.unwrap_or(false),
+                )
+                .await
+                .expect("finalize_draft succeeds with no live draft in Off stream mode");
+
+            assert_eq!(
+                tts.received_requests().await.map(|r| r.len()),
+                Some(0),
+                "streaming finalization must also treat a non-member sender's \
+                 negative verdict as authoritative, even though the room \
+                 holds voice-group member @alice:server"
+            );
+        }
+
+        #[tokio::test]
+        async fn synthesis_failure_still_delivers_the_text_reply() {
+            let room_id = owned_room_id!("!room:server");
+            let homeserver = homeserver_with_room(room_id.as_str()).await;
+            // The member list has to answer, or the voice gate fails closed
+            // before synthesis is ever reached and this asserts nothing.
+            mount_room_members(&homeserver, room_id.as_str(), &["@alice:server"]).await;
+            // No /v1/audio/speech route mounted: synthesis fails.
+            let tts = MockServer::start().await;
+
+            Mock::given(method("PUT"))
+                .and(path_regex(
+                    r"^/_matrix/client/(v3|r0)/rooms/.*/send/m\.room\.message/.*$",
+                ))
+                .and(body_partial_json(serde_json::json!({"msgtype": "m.text"})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "event_id": "$text:server"
+                })))
+                .expect(1)
+                .mount(&homeserver)
+                .await;
+            // Nothing to upload when there is no audio.
+            Mock::given(method("POST"))
+                .and(path_regex(r"^.*/upload$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "content_uri": "mxc://server/never"
+                })))
+                .expect(0)
+                .mount(&homeserver)
+                .await;
+
+            let state_dir = TempDir::new().expect("temp state dir");
+            let channel = channel_for(
+                &homeserver,
+                config_with_tts(format!("{}/v1/audio/speech", tts.uri())),
+                vec!["@alice:server".to_string()],
+                &state_dir,
+            )
+            .await;
+            let client = channel.ensure_client().await.expect("matrix client");
+            client
+                .sync_once(SyncSettings::default())
+                .await
+                .expect("mock sync populates the joined room");
+
+            channel
+                .send_final(&SendMessage::new("spoken reply", room_id.as_str()))
+                .await
+                .expect("a TTS failure must not fail the text reply");
+
+            assert!(
+                !tts.received_requests()
+                    .await
+                    .expect("wiremock records requests")
+                    .is_empty(),
+                "synthesis has to be attempted for its failure to be the thing under test"
+            );
+        }
+
+        /// The voice gate asks the homeserver who is in the room. When that
+        /// question cannot be answered, the room is not voiced: a shared room
+        /// is the wrong place to guess, and the text reply carries the answer
+        /// either way.
+        #[tokio::test]
+        async fn an_unanswerable_member_list_never_voices_the_room() {
+            let room_id = owned_room_id!("!room:server");
+            let homeserver = homeserver_with_room(room_id.as_str()).await;
+            Mock::given(method("GET"))
+                .and(path_regex(r"^/_matrix/client/(v3|r0)/rooms/.*/members$"))
+                .respond_with(ResponseTemplate::new(500))
+                .mount(&homeserver)
+                .await;
+            // Synthesis would succeed if it were reached, so a voice note here
+            // would mean the gate opened on an unverified room.
+            let tts = tts_endpoint().await;
+
+            Mock::given(method("PUT"))
+                .and(path_regex(
+                    r"^/_matrix/client/(v3|r0)/rooms/.*/send/m\.room\.message/.*$",
+                ))
+                .and(body_partial_json(serde_json::json!({"msgtype": "m.text"})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "event_id": "$text:server"
+                })))
+                .expect(1)
+                .mount(&homeserver)
+                .await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"^.*/upload$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "content_uri": "mxc://server/never"
+                })))
+                .expect(0)
+                .mount(&homeserver)
+                .await;
+
+            let state_dir = TempDir::new().expect("temp state dir");
+            let channel = channel_for(
+                &homeserver,
+                config_with_tts(format!("{}/v1/audio/speech", tts.uri())),
+                vec!["@alice:server".to_string()],
+                &state_dir,
+            )
+            .await;
+            let client = channel.ensure_client().await.expect("matrix client");
+            client
+                .sync_once(SyncSettings::default())
+                .await
+                .expect("mock sync populates the joined room");
+
+            channel
+                .send_final(&SendMessage::new("spoken reply", room_id.as_str()))
+                .await
+                .expect("an unreachable member list must not fail the text reply");
+
+            assert!(
+                tts.received_requests()
+                    .await
+                    .expect("wiremock records requests")
+                    .is_empty(),
+                "a room whose membership could not be read must not be synthesized for"
+            );
+        }
+    }
+
+    mod voice_reply_gate {
+        use super::super::{
+            MatrixChannel,
+            allowlist::{voice_peer_matches, voice_peers_verdict},
+        };
+        use std::sync::Arc;
+        use zeroclaw_api::channel::SendMessage;
+        use zeroclaw_config::schema::MatrixConfig;
+
+        const ROOM: &str = "!room:localhost";
+        const PEER: &str = "@alice:localhost";
+
+        fn matrix_config(reply_in_thread: bool) -> MatrixConfig {
+            MatrixConfig {
+                homeserver: "http://127.0.0.1:8008".to_string(),
+                access_token: Some("test-token".to_string()),
+                reply_in_thread,
+                ..MatrixConfig::default()
+            }
+        }
+
+        /// `tts_wired` mirrors the orchestrator having installed a resolver at
+        /// all, independent of whether TTS is enabled right now.
+        fn channel(voice_peers: Vec<String>, tts_wired: bool) -> MatrixChannel {
+            let channel = MatrixChannel::new(
+                matrix_config(false),
+                "default",
+                Arc::new(Vec::new),
+                std::env::temp_dir(),
+            )
+            .expect("fixture Matrix config is valid");
+            let channel = channel.with_voice_peer_resolver(Arc::new(move || voice_peers.clone()));
+            if tts_wired {
+                channel.with_tts_manager_factory(|| None)
+            } else {
+                channel
+            }
+        }
+
+        // ── the half that needs no homeserver ──────────────────────────────
+
+        #[test]
+        fn force_voice_reaches_a_text_default_peer() {
+            let channel = channel(Vec::new(), true);
+            assert_eq!(
+                channel.voice_intent(&SendMessage::new("hello", ROOM).force_voice()),
+                Some(true)
+            );
+        }
+
+        #[test]
+        fn suppress_voice_beats_force_voice() {
+            let channel = channel(Vec::new(), true);
+            let message = SendMessage::new("hello", ROOM)
+                .force_voice()
+                .suppress_voice();
+            assert_eq!(channel.voice_intent(&message), Some(false));
+        }
+
+        #[test]
+        fn suppress_voice_beats_a_voice_peer() {
+            let channel = channel(vec![PEER.to_string()], true);
+            assert_eq!(
+                channel.voice_intent(&SendMessage::new("hello", ROOM).suppress_voice()),
+                Some(false)
+            );
+        }
+
+        #[test]
+        fn without_a_tts_resolver_nothing_is_voiced() {
+            // The channel runtime never installed one, so the channel has no
+            // way to synthesize regardless of configuration.
+            let channel = channel(vec![PEER.to_string()], false);
+            assert_eq!(
+                channel.voice_intent(&SendMessage::new("hello", ROOM)),
+                Some(false)
+            );
+            assert_eq!(
+                channel.voice_intent(&SendMessage::new("hello", ROOM).force_voice()),
+                Some(false)
+            );
+        }
+
+        #[test]
+        fn an_ordinary_reply_defers_to_the_room() {
+            // Nothing about the message settles it, so the target room's
+            // membership has to be consulted.
+            let channel = channel(vec![PEER.to_string()], true);
+            assert_eq!(channel.voice_intent(&SendMessage::new("hello", ROOM)), None);
+        }
+
+        // ── the room verdict that avoids a homeserver round-trip ───────────
+
+        #[test]
+        fn no_configured_voice_peers_voices_nobody() {
+            assert_eq!(voice_peers_verdict(&[]), Some(false));
+        }
+
+        #[test]
+        fn wildcard_voices_every_room_without_asking_for_members() {
+            // The literal comparison this replaces never matched `"*"` against
+            // a room id, so a wildcard voice group was silently inert.
+            assert_eq!(voice_peers_verdict(&["*".to_string()]), Some(true));
+            assert_eq!(
+                voice_peers_verdict(&[PEER.to_string(), "*".to_string()]),
+                Some(true)
+            );
+        }
+
+        #[test]
+        fn named_peers_require_the_member_list() {
+            // A user ID cannot be compared with a room id, so membership is
+            // the only thing that can answer this.
+            assert_eq!(voice_peers_verdict(&[PEER.to_string()]), None);
+        }
+
+        #[test]
+        fn membership_matching_accepts_the_same_shapes_the_runtime_does() {
+            // The runtime normalizes an inbound sender with
+            // `normalize_peer_username`, which strips a leading `@` and
+            // lowercases. Membership matching has to agree, or a group written
+            // without the `@` voices ordinary replies and silently drops
+            // proactive ones.
+            assert!(voice_peer_matches(PEER, PEER));
+            assert!(voice_peer_matches("alice:localhost", PEER));
+            assert!(voice_peer_matches("@ALICE:LOCALHOST", PEER));
+            assert!(!voice_peer_matches("@bob:localhost", PEER));
+            assert!(
+                !voice_peer_matches(ROOM, PEER),
+                "a room id is not a peer identity on either side"
+            );
+        }
+
+        #[test]
+        fn voice_peers_resolve_per_call_not_at_construction() {
+            // Peer groups are reloadable; a cached list would go stale.
+            let peers = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let read = Arc::clone(&peers);
+            let channel = MatrixChannel::new(
+                matrix_config(false),
+                "default",
+                Arc::new(Vec::new),
+                std::env::temp_dir(),
+            )
+            .expect("fixture Matrix config is valid")
+            .with_tts_manager_factory(|| None)
+            .with_voice_peer_resolver(Arc::new(move || {
+                read.lock().map(|p| p.clone()).unwrap_or_default()
+            }));
+
+            assert_eq!(voice_peers_verdict(&(channel.voice_peers)()), Some(false));
+            if let Ok(mut p) = peers.lock() {
+                p.push("*".to_string());
+            }
+            assert_eq!(voice_peers_verdict(&(channel.voice_peers)()), Some(true));
+        }
+
+        #[test]
+        fn thread_anchor_follows_reply_in_thread() {
+            let threaded = MatrixChannel::new(
+                matrix_config(true),
+                "default",
+                Arc::new(Vec::new),
+                std::env::temp_dir(),
+            )
+            .expect("fixture Matrix config is valid");
+            let mut message = SendMessage::new("hello", ROOM);
+            message.thread_ts = Some("$anchor:localhost".to_string());
+            assert!(threaded.voice_thread_anchor(&message).is_some());
+
+            let flat = channel(Vec::new(), true);
+            assert!(
+                flat.voice_thread_anchor(&message).is_none(),
+                "reply_in_thread = false must keep the voice note out of a thread"
+            );
+        }
+    }
+
     mod transcription_provider_resolution {
         use super::super::build_transcription_manager;
         use zeroclaw_config::schema::{
@@ -5099,6 +7280,7 @@ mod tests {
 
         fn local_whisper_config(url: &str) -> LocalWhisperConfig {
             LocalWhisperConfig {
+                model: None,
                 url: url.to_string(),
                 bearer_token: Some("test-token".to_string()),
                 max_audio_bytes: 10 * 1024 * 1024,
@@ -5261,6 +7443,7 @@ mod tests {
 
         fn local_whisper_config(url: &str) -> zeroclaw_config::schema::LocalWhisperConfig {
             zeroclaw_config::schema::LocalWhisperConfig {
+                model: None,
                 url: url.to_string(),
                 bearer_token: Some("test-token".to_string()),
                 max_audio_bytes: 10 * 1024 * 1024,
@@ -5509,23 +7692,26 @@ mod tests {
     // event parsing → media download/save → attach_media → transcript
     // insertion, with only the homeserver and STT provider mocked at HTTP.
     mod inbound_route {
-        use std::collections::{HashMap, HashSet};
+        use std::collections::HashSet;
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
         use std::time::Duration;
 
-        use matrix_sdk::ruma::events::AnySyncTimelineEvent;
+        use matrix_sdk::RoomState;
+        use matrix_sdk::ruma::events::{AnyStrippedStateEvent, AnySyncTimelineEvent};
         use matrix_sdk::ruma::serde::Raw;
         use matrix_sdk::ruma::{RoomId, room_id, user_id};
         use matrix_sdk::test_utils::mocks::MatrixMockServer;
-        use matrix_sdk_test::JoinedRoomBuilder;
+        use matrix_sdk_test::{InvitedRoomBuilder, JoinedRoomBuilder};
         use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock, mpsc, oneshot};
         use wiremock::matchers::{method, path, path_regex};
         use wiremock::{Mock, ResponseTemplate};
         use zeroclaw_api::channel::ChannelApprovalResponse;
         use zeroclaw_config::schema::{MatrixConfig, TranscriptionConfig};
 
-        use super::super::inbound::{HandlerCtx, register_event_handlers};
+        use super::super::inbound::{
+            HandlerCtx, InviteDecision, invite_admission, register_event_handlers,
+        };
 
         const TRANSCRIPT: &str = "route level transcript of the voice note";
 
@@ -5576,8 +7762,12 @@ mod tests {
             wav
         }
 
-        fn handler_ctx(
-            stt_url: &str,
+        /// The handler context every route test drives, with the
+        /// transcription resolver left to the caller so a test can supply the
+        /// one a *configured* channel installed instead of the legacy
+        /// single-endpoint resolver.
+        fn handler_ctx_with_resolver(
+            transcription: Option<super::super::TranscriptionResolver>,
             workspace: &std::path::Path,
             tx: mpsc::Sender<zeroclaw_api::channel::ChannelMessage>,
         ) -> HandlerCtx {
@@ -5585,10 +7775,33 @@ mod tests {
                 config: Arc::new(MatrixConfig::default()),
                 alias: "test".to_string(),
                 peer_resolver: Arc::new(|| vec!["*".to_string()]),
-                transcription: Some(super::super::legacy_transcription_resolver(
+                transcription,
+                workspace_dir: Some(Arc::new(workspace.to_path_buf())),
+                tx,
+                pending_approvals: Arc::new(TokioMutex::new(
+                    crate::matrix::approval::State::default(),
+                )),
+                threads_seen: Arc::new(TokioRwLock::new(HashSet::new())),
+                bot_user_id: user_id!("@bot:localhost").to_owned(),
+                bot_display_name: Arc::new(TokioRwLock::new(None)),
+                initial_sync_done: Arc::new(AtomicBool::new(true)),
+                undecryptable_seen: Arc::new(TokioMutex::new(HashSet::new())),
+            }
+        }
+
+        /// Legacy-resolver context: the single `[transcription]` endpoint at
+        /// `stt_url`, which is what most route tests want.
+        fn handler_ctx(
+            stt_url: &str,
+            workspace: &std::path::Path,
+            tx: mpsc::Sender<zeroclaw_api::channel::ChannelMessage>,
+        ) -> HandlerCtx {
+            handler_ctx_with_resolver(
+                Some(super::super::legacy_transcription_resolver(
                     TranscriptionConfig {
                         enabled: true,
                         local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
+                            model: None,
                             url: stt_url.to_string(),
                             bearer_token: Some("test-token".to_string()),
                             max_audio_bytes: 10 * 1024 * 1024,
@@ -5597,15 +7810,9 @@ mod tests {
                         ..TranscriptionConfig::default()
                     },
                 )),
-                workspace_dir: Some(Arc::new(workspace.to_path_buf())),
+                workspace,
                 tx,
-                pending_approvals: Arc::new(TokioMutex::new(HashMap::new())),
-                threads_seen: Arc::new(TokioRwLock::new(HashSet::new())),
-                bot_user_id: user_id!("@bot:localhost").to_owned(),
-                bot_display_name: Arc::new(TokioRwLock::new(None)),
-                initial_sync_done: Arc::new(AtomicBool::new(true)),
-                undecryptable_seen: Arc::new(TokioMutex::new(HashSet::new())),
-            }
+            )
         }
 
         fn voice_event_json(event_id: &str) -> serde_json::Value {
@@ -5732,6 +7939,141 @@ mod tests {
             assert_stt_received_the_wav(&stt.received_requests().await.unwrap(), &wav);
         }
 
+        /// A voice note arriving on a *really configured* Matrix channel must
+        /// reach the STT server the owning agent's `transcription_provider`
+        /// names — not merely "some" registered provider.
+        ///
+        /// The channel is built by the production factory
+        /// [`crate::orchestrator::build_configured_matrix_channel`], and only
+        /// the resolver it installed is handed to the route, so nothing here
+        /// short-circuits provider selection.
+        ///
+        /// Two providers are registered on purpose:
+        /// [`super::super::build_transcription_manager`] binds a *sole*
+        /// registered provider when the agent states no preference, so a
+        /// one-provider fixture passes even with routing completely broken.
+        /// The decoy is what makes the assertion mean something.
+        #[tokio::test]
+        async fn configured_route_transcribes_via_the_agents_provider() {
+            use zeroclaw_config::schema::LocalWhisperTranscriptionProviderConfig;
+
+            let wav = build_wav();
+
+            let matrix = MatrixMockServer::new().await;
+            let client = matrix.client_builder().build().await;
+            matrix.sync_joined_room(&client, test_room()).await;
+            mount_media_download(&matrix, &wav).await;
+
+            let wanted = wiremock::MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/transcribe"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "text": TRANSCRIPT })),
+                )
+                .expect(1)
+                .mount(&wanted)
+                .await;
+
+            let decoy = wiremock::MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/transcribe"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "text": "decoy transcript" })),
+                )
+                .expect(0)
+                .mount(&decoy)
+                .await;
+
+            // Provider aliases share no name with the channel alias or the
+            // agent alias, so nothing can route correctly by coincidence.
+            let mut config = zeroclaw_config::schema::Config::default();
+            config.transcription.enabled = true;
+            config.channels.matrix.insert(
+                "home".to_string(),
+                MatrixConfig {
+                    enabled: true,
+                    homeserver: "https://matrix.invalid".to_string(),
+                    access_token: Some("test-token".to_string()),
+                    ..MatrixConfig::default()
+                },
+            );
+            config.agents.insert(
+                "listener".to_string(),
+                zeroclaw_config::schema::AliasedAgentConfig {
+                    enabled: true,
+                    channels: vec!["matrix.home".into()],
+                    transcription_provider: "local_whisper.wanted".into(),
+                    ..Default::default()
+                },
+            );
+            config.providers.transcription.local_whisper.insert(
+                "wanted".to_string(),
+                LocalWhisperTranscriptionProviderConfig {
+                    uri: format!("{}/v1/transcribe", wanted.uri()),
+                    ..Default::default()
+                },
+            );
+            config.providers.transcription.local_whisper.insert(
+                "decoy".to_string(),
+                LocalWhisperTranscriptionProviderConfig {
+                    uri: format!("{}/v1/transcribe", decoy.uri()),
+                    ..Default::default()
+                },
+            );
+
+            let config_arc = zeroclaw_config::live::LiveConfig::new(config).handle();
+            let channel = {
+                let config = config_arc.read();
+                crate::orchestrator::build_configured_matrix_channel(
+                    &config_arc,
+                    &config,
+                    "home",
+                    config
+                        .channels
+                        .matrix
+                        .get("home")
+                        .expect("configured Matrix alias"),
+                )
+                .expect("configured Matrix channel builds")
+            };
+
+            let workspace = tempfile::tempdir().unwrap();
+            let (tx, mut rx) = mpsc::channel(4);
+            let ctx =
+                handler_ctx_with_resolver(channel.transcription.clone(), workspace.path(), tx);
+            assert!(
+                ctx.transcription.is_some(),
+                "the configured channel must install a transcription resolver"
+            );
+
+            let _guards = register_event_handlers(&client, &ctx);
+            let json = voice_event_json("$configured1:localhost");
+            matrix
+                .sync_room(
+                    &client,
+                    JoinedRoomBuilder::new(test_room()).add_timeline_event(timeline_raw(&json)),
+                )
+                .await;
+
+            let msg = recv_forwarded(&mut rx).await;
+            assert!(
+                msg.content
+                    .contains(&format!("[voice transcript]: {TRANSCRIPT}")),
+                "transcript from the routed provider must land in the inbound content: {}",
+                msg.content
+            );
+
+            assert_stt_received_the_wav(&wanted.received_requests().await.unwrap(), &wav);
+            assert!(
+                decoy.received_requests().await.unwrap().is_empty(),
+                "the provider the agent did not name must never be called"
+            );
+            wanted.verify().await;
+            decoy.verify().await;
+        }
+
         #[tokio::test]
         async fn reply_to_voice_note_inserts_parent_transcript() {
             let wav = build_wav();
@@ -5795,6 +8137,120 @@ mod tests {
                 msg.content
             );
             assert_stt_received_the_wav(&stt.received_requests().await.unwrap(), &wav);
+        }
+
+        /// `voice_origin` is the event's own MSC3245 flag, forwarded so the
+        /// orchestrator can answer a `mirror` peer in kind.
+        #[tokio::test]
+        async fn a_voice_message_forwards_voice_origin() {
+            let wav = build_wav();
+
+            let matrix = MatrixMockServer::new().await;
+            let client = matrix.client_builder().build().await;
+            matrix.sync_joined_room(&client, test_room()).await;
+            mount_media_download(&matrix, &wav).await;
+
+            let stt = stt_server().await;
+            let workspace = tempfile::tempdir().unwrap();
+            let (tx, mut rx) = mpsc::channel(4);
+            let ctx = handler_ctx(
+                &format!("{}/v1/transcribe", stt.uri()),
+                workspace.path(),
+                tx,
+            );
+
+            let _guards = register_event_handlers(&client, &ctx);
+            let json = voice_event_json("$audio-origin:localhost");
+            matrix
+                .sync_room(
+                    &client,
+                    JoinedRoomBuilder::new(test_room()).add_timeline_event(timeline_raw(&json)),
+                )
+                .await;
+
+            let msg = recv_forwarded(&mut rx).await;
+            assert!(
+                msg.voice_origin,
+                "an m.audio event carrying org.matrix.msc3245.voice is voice-origin"
+            );
+        }
+
+        /// A text event is not voice-origin, whatever its body says.
+        #[tokio::test]
+        async fn a_text_message_does_not_forward_voice_origin() {
+            let matrix = MatrixMockServer::new().await;
+            let client = matrix.client_builder().build().await;
+            matrix.sync_joined_room(&client, test_room()).await;
+
+            let workspace = tempfile::tempdir().unwrap();
+            let (tx, mut rx) = mpsc::channel(4);
+            let ctx = handler_ctx_with_resolver(None, workspace.path(), tx);
+            let _guards = register_event_handlers(&client, &ctx);
+
+            let json = text_parent_event(
+                "$text-origin:localhost",
+                "@alice:localhost",
+                "[voice transcript]: not actually a voice note",
+            );
+            matrix
+                .sync_room(
+                    &client,
+                    JoinedRoomBuilder::new(test_room()).add_timeline_event(timeline_raw(&json)),
+                )
+                .await;
+
+            let msg = recv_forwarded(&mut rx).await;
+            assert!(
+                !msg.voice_origin,
+                "an m.text event is text-origin even when its body mimics a transcript"
+            );
+        }
+
+        /// A text reply whose parent is a voice note borrows the parent's
+        /// transcript but not its modality: only the event itself decides.
+        #[tokio::test]
+        async fn a_reply_to_a_voice_parent_does_not_forward_voice_origin() {
+            let wav = build_wav();
+
+            let matrix = MatrixMockServer::new().await;
+            let client = matrix.client_builder().build().await;
+            matrix.sync_joined_room(&client, test_room()).await;
+            mount_media_download(&matrix, &wav).await;
+            mount_parent_event(&matrix, voice_event_json("$parent-origin:localhost"), 1).await;
+
+            let stt = stt_server().await;
+            let workspace = tempfile::tempdir().unwrap();
+            let (tx, mut rx) = mpsc::channel(4);
+            let ctx = handler_ctx(
+                &format!("{}/v1/transcribe", stt.uri()),
+                workspace.path(),
+                tx,
+            );
+
+            let _guards = register_event_handlers(&client, &ctx);
+            let json = plain_reply_event(
+                "$reply-origin:localhost",
+                "$parent-origin:localhost",
+                "what does this say?",
+            );
+            matrix
+                .sync_room(
+                    &client,
+                    JoinedRoomBuilder::new(test_room()).add_timeline_event(timeline_raw(&json)),
+                )
+                .await;
+
+            let msg = recv_forwarded(&mut rx).await;
+            assert!(
+                msg.content
+                    .contains(&format!("[voice transcript]: {TRANSCRIPT}")),
+                "the parent transcript is still inserted: {}",
+                msg.content
+            );
+            assert!(
+                !msg.voice_origin,
+                "a text reply to a voice note is text-origin"
+            );
         }
 
         // Encrypted-media variant: the event carries an E2EE `file` source;
@@ -6072,6 +8528,186 @@ mod tests {
             assert_stt_received_the_wav(&stt.received_requests().await.unwrap(), &wav);
         }
         #[tokio::test]
+        async fn sync_ingress_reaction_winner_consumes_late_replies_but_preserves_unknown_chat() {
+            let matrix = MatrixMockServer::new().await;
+            let client = matrix.client_builder().build().await;
+            matrix.sync_joined_room(&client, test_room()).await;
+            let workspace = tempfile::tempdir().unwrap();
+            let (tx, mut messages) = mpsc::channel(4);
+            let mut ctx = handler_ctx_with_resolver(None, workspace.path(), tx);
+            ctx.peer_resolver = Arc::new(|| vec!["@operator:localhost".to_string()]);
+            let (sender, receiver) = oneshot::channel();
+            ctx.pending_approvals.lock().await.pending.insert(
+                "APPROVAL".to_string(),
+                crate::matrix::approval::Pending {
+                    sender,
+                    destination: test_room().to_string(),
+
+                    registration: std::sync::Arc::new(()),
+                    message_id: Some("$prompt:localhost".to_string()),
+                },
+            );
+            let _guards = register_event_handlers(&client, &ctx);
+            for (id, sender, key) in [
+                (
+                    "$bot-seed:localhost",
+                    client.user_id().unwrap().as_str(),
+                    "✅",
+                ),
+                ("$other:localhost", "@operator:localhost", "👍"),
+                ("$unauthorized:localhost", "@intruder:localhost", "✅"),
+            ] {
+                let event = serde_json::json!({
+                    "type":"m.reaction", "event_id":id, "sender":sender, "origin_server_ts":1,
+                    "content":{"m.relates_to":{"rel_type":"m.annotation","event_id":"$prompt:localhost","key":key}}
+                });
+                matrix
+                    .sync_room(
+                        &client,
+                        JoinedRoomBuilder::new(test_room())
+                            .add_timeline_event(timeline_raw(&event)),
+                    )
+                    .await;
+                assert_eq!(ctx.pending_approvals.lock().await.pending.len(), 1);
+            }
+            let event = serde_json::json!({
+                "type":"m.reaction", "event_id":"$decision:localhost", "sender":"@operator:localhost", "origin_server_ts":2,
+                "content":{"m.relates_to":{"rel_type":"m.annotation","event_id":"$prompt:localhost","key":"❌️"}}
+            });
+            matrix
+                .sync_room(
+                    &client,
+                    JoinedRoomBuilder::new(test_room()).add_timeline_event(timeline_raw(&event)),
+                )
+                .await;
+            assert_eq!(receiver.await.unwrap(), ChannelApprovalResponse::Deny);
+            assert!(ctx.pending_approvals.lock().await.pending.is_empty());
+            assert!(messages.try_recv().is_err());
+
+            // A competing typed answer to the settled prompt remains protocol
+            // traffic. An unknown token-shaped message is still ordinary chat.
+            for (id, sender, body) in [
+                (
+                    "$late-answer:localhost",
+                    "@operator:localhost",
+                    "APPROVAL always",
+                ),
+                (
+                    "$late-unauthorized:localhost",
+                    "@intruder:localhost",
+                    "APPROVAL approve",
+                ),
+            ] {
+                let event = serde_json::json!({
+                    "type":"m.room.message", "event_id":id, "sender":sender, "origin_server_ts":3,
+                    "content":{"msgtype":"m.text","body":body}
+                });
+                matrix
+                    .sync_room(
+                        &client,
+                        JoinedRoomBuilder::new(test_room())
+                            .add_timeline_event(timeline_raw(&event)),
+                    )
+                    .await;
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), messages.recv())
+                    .await
+                    .is_err(),
+                "a typed loser after a reaction must not dispatch a model turn"
+            );
+            let unknown = serde_json::json!({
+                "type":"m.room.message", "event_id":"$unknown-token:localhost", "sender":"@operator:localhost", "origin_server_ts":4,
+                "content":{"msgtype":"m.text","body":"UNKNOWN1 approve"}
+            });
+            matrix
+                .sync_room(
+                    &client,
+                    JoinedRoomBuilder::new(test_room()).add_timeline_event(timeline_raw(&unknown)),
+                )
+                .await;
+            assert_eq!(
+                recv_forwarded(&mut messages).await.content,
+                "UNKNOWN1 approve"
+            );
+        }
+
+        #[tokio::test]
+        async fn sync_ingress_consumes_late_replies_after_timeout_or_cancellation_in_any_room() {
+            let matrix = MatrixMockServer::new().await;
+            let client = matrix.client_builder().build().await;
+            let other_room = room_id!("!other:localhost");
+            matrix.sync_joined_room(&client, test_room()).await;
+            matrix.sync_joined_room(&client, other_room).await;
+            let workspace = tempfile::tempdir().unwrap();
+            let (tx, mut messages) = mpsc::channel(4);
+            let mut ctx = handler_ctx_with_resolver(None, workspace.path(), tx);
+            ctx.peer_resolver = Arc::new(|| vec!["@operator:localhost".to_string()]);
+            let mut guards = Vec::new();
+            for token in ["TIMEOUT1", "CANCEL01"] {
+                let (sender, _receiver) = oneshot::channel();
+                let registration = Arc::new(());
+                ctx.pending_approvals.lock().await.pending.insert(
+                    token.to_string(),
+                    crate::matrix::approval::Pending {
+                        sender,
+                        destination: test_room().to_string(),
+                        registration: Arc::clone(&registration),
+                        message_id: Some(format!("${token}:localhost")),
+                    },
+                );
+                guards.push(crate::matrix::approval::Guard::new(
+                    Arc::clone(&ctx.pending_approvals),
+                    token.to_string(),
+                    registration,
+                ));
+            }
+            // The timeout arm calls `remove`; a dropped request runs `Drop`.
+            let cancelled = guards.pop().unwrap();
+            let mut timed_out = guards.pop().unwrap();
+            timed_out.remove().await;
+            drop(cancelled);
+            assert!(ctx.pending_approvals.lock().await.pending.is_empty());
+
+            let _handlers = register_event_handlers(&client, &ctx);
+            for (id, room, body) in [
+                ("$late-timeout:localhost", test_room(), "TIMEOUT1 always"),
+                ("$late-cancel:localhost", test_room(), "CANCEL01 approve"),
+                ("$late-other-room:localhost", other_room, "TIMEOUT1 deny"),
+            ] {
+                let event = serde_json::json!({
+                    "type":"m.room.message", "event_id":id, "sender":"@operator:localhost",
+                    "origin_server_ts":1, "content":{"msgtype":"m.text","body":body}
+                });
+                matrix
+                    .sync_room(
+                        &client,
+                        JoinedRoomBuilder::new(room).add_timeline_event(timeline_raw(&event)),
+                    )
+                    .await;
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), messages.recv())
+                    .await
+                    .is_err(),
+                "a late reply to a retired approval must not dispatch a model turn"
+            );
+            // The other room still dispatches ordinary chat, so the silence
+            // above comes from retired-token consumption, not room admission.
+            let chat = serde_json::json!({
+                "type":"m.room.message", "event_id":"$chat:localhost", "sender":"@operator:localhost",
+                "origin_server_ts":2, "content":{"msgtype":"m.text","body":"hello"}
+            });
+            matrix
+                .sync_room(
+                    &client,
+                    JoinedRoomBuilder::new(other_room).add_timeline_event(timeline_raw(&chat)),
+                )
+                .await;
+            assert_eq!(recv_forwarded(&mut messages).await.content, "hello");
+        }
+
+        #[tokio::test]
         async fn sync_ingress_suppresses_rejected_approval_replies_and_delivers_authorized_one() {
             let matrix = MatrixMockServer::new().await;
             let client = matrix.client_builder().build().await;
@@ -6087,7 +8723,9 @@ mod tests {
                 transcription: None,
                 workspace_dir: None,
                 tx,
-                pending_approvals: Arc::new(TokioMutex::new(HashMap::new())),
+                pending_approvals: Arc::new(TokioMutex::new(
+                    crate::matrix::approval::State::default(),
+                )),
                 threads_seen: Arc::new(TokioRwLock::new(HashSet::new())),
                 bot_user_id: user_id!("@bot:localhost").to_owned(),
                 bot_display_name: Arc::new(TokioRwLock::new(None)),
@@ -6099,28 +8737,31 @@ mod tests {
             let (unauthorized_tx, _unauthorized_rx) = oneshot::channel();
             {
                 let mut approvals = ctx.pending_approvals.lock().await;
-                approvals.insert(
+                approvals.pending.insert(
                     "AUTH0001".into(),
-                    crate::util::PendingApproval {
+                    crate::matrix::approval::Pending {
+                        registration: std::sync::Arc::new(()),
+                        message_id: None,
                         sender: approved_tx,
                         destination: test_room().to_string(),
-                        tool_name: "tool".to_string(),
                     },
                 );
-                approvals.insert(
+                approvals.pending.insert(
                     "WRONG001".into(),
-                    crate::util::PendingApproval {
+                    crate::matrix::approval::Pending {
+                        registration: std::sync::Arc::new(()),
+                        message_id: None,
                         sender: wrong_tx,
                         destination: "!other:localhost".into(),
-                        tool_name: "tool".to_string(),
                     },
                 );
-                approvals.insert(
+                approvals.pending.insert(
                     "OTHER001".into(),
-                    crate::util::PendingApproval {
+                    crate::matrix::approval::Pending {
+                        registration: std::sync::Arc::new(()),
+                        message_id: None,
                         sender: unauthorized_tx,
                         destination: test_room().to_string(),
-                        tool_name: "tool".to_string(),
                     },
                 );
             }
@@ -6171,8 +8812,302 @@ mod tests {
                 "approval-shaped events must not reach agent dispatch"
             );
             let approvals = ctx.pending_approvals.lock().await;
-            assert!(approvals.contains_key("WRONG001"));
-            assert!(approvals.contains_key("OTHER001"));
+            assert!(approvals.pending.contains_key("WRONG001"));
+            assert!(approvals.pending.contains_key("OTHER001"));
+        }
+
+        // ── invite auto-accept (StrippedRoomMemberEvent) ──────────────────
+
+        fn invite_room() -> &'static RoomId {
+            room_id!("!invite-room:localhost")
+        }
+
+        /// The gate must mirror message-path admission: peer allowlist AND
+        /// (when configured) the room allowlist decide, with an empty
+        /// allowlist meaning "allow all".
+        #[test]
+        fn invite_admission_mirrors_message_gating() {
+            let open = vec!["*".to_string()];
+            let listed = vec!["@alice:localhost".to_string()];
+            assert_eq!(
+                invite_admission(&listed, &[], "!r:localhost", "@alice:localhost"),
+                InviteDecision::Accept
+            );
+            assert_eq!(
+                invite_admission(
+                    &listed,
+                    &["!r:localhost".to_string()],
+                    "!r:localhost",
+                    "@alice:localhost"
+                ),
+                InviteDecision::Accept
+            );
+            assert_eq!(
+                invite_admission(&listed, &[], "!r:localhost", "@mallory:localhost"),
+                InviteDecision::NotAllowed,
+                "a sender outside the peer set must not be able to pull the bot into a room"
+            );
+            assert_eq!(
+                invite_admission(
+                    &open,
+                    &["!other:localhost".to_string()],
+                    "!r:localhost",
+                    "@alice:localhost"
+                ),
+                InviteDecision::NotAllowed,
+                "rooms outside a configured allowlist must stay unjoined"
+            );
+            assert_eq!(
+                invite_admission(&[], &[], "!r:localhost", "@alice:localhost"),
+                InviteDecision::NotAllowed,
+                "an empty peer set must deny every inviter"
+            );
+        }
+
+        /// A `*` grant lets anyone talk to the bot in rooms it is already in,
+        /// but must not let anyone choose a new room for it unless the room
+        /// allowlist bounds where it can go.
+        #[test]
+        fn invite_admission_wildcard_needs_named_inviter_or_room_allowlist() {
+            let open = vec!["*".to_string()];
+            assert_eq!(
+                invite_admission(&open, &[], "!r:localhost", "@anyone:localhost"),
+                InviteDecision::WildcardOnly,
+                "an open peer set with no room allowlist must not auto-join"
+            );
+            assert_eq!(
+                invite_admission(
+                    &open,
+                    &["!r:localhost".to_string()],
+                    "!r:localhost",
+                    "@anyone:localhost"
+                ),
+                InviteDecision::Accept,
+                "a room allowlist bounds the wildcard, so a listed room may be joined"
+            );
+            let open_and_named = vec!["*".to_string(), "@alice:localhost".to_string()];
+            assert_eq!(
+                invite_admission(&open_and_named, &[], "!r:localhost", "@alice:localhost"),
+                InviteDecision::Accept,
+                "an inviter named alongside the wildcard is admitted by name"
+            );
+            assert_eq!(
+                invite_admission(&open_and_named, &[], "!r:localhost", "@bob:localhost"),
+                InviteDecision::WildcardOnly
+            );
+            let open_with_deny = vec!["*".to_string(), "!@alice:localhost".to_string()];
+            assert_eq!(
+                invite_admission(&open_with_deny, &[], "!r:localhost", "@alice:localhost"),
+                InviteDecision::NotAllowed,
+                "a deny still wins over the wildcard"
+            );
+        }
+
+        /// A stripped `m.room.member` event as matrix-sdk delivers it in an
+        /// invited room's `invite_state`. Built by hand rather than with
+        /// matrix-sdk-test's `stripped_state_event!`, which expands to
+        /// `::ruma::…` and so only compiles in crates depending on ruma
+        /// directly; this crate reaches ruma through `matrix_sdk::ruma`.
+        fn member_event(
+            sender: &str,
+            target: &str,
+            membership: &str,
+        ) -> Raw<AnyStrippedStateEvent> {
+            Raw::new(&::serde_json::json!({
+                "type": "m.room.member",
+                "sender": sender,
+                "state_key": target,
+                "content": { "membership": membership }
+            }))
+            .expect("a static member event serializes")
+            .cast_unchecked()
+        }
+
+        fn invite_ctx(peers: Vec<String>, allowed_rooms: Vec<String>) -> HandlerCtx {
+            let (tx, _rx) = mpsc::channel(1);
+            HandlerCtx {
+                config: Arc::new(MatrixConfig {
+                    allowed_rooms,
+                    ..MatrixConfig::default()
+                }),
+                alias: "test".to_string(),
+                peer_resolver: Arc::new(move || peers.clone()),
+                transcription: None,
+                workspace_dir: None,
+                tx,
+                pending_approvals: Arc::new(TokioMutex::new(
+                    crate::matrix::approval::State::default(),
+                )),
+                threads_seen: Arc::new(TokioRwLock::new(HashSet::new())),
+                bot_user_id: user_id!("@bot:localhost").to_owned(),
+                bot_display_name: Arc::new(TokioRwLock::new(None)),
+                initial_sync_done: Arc::new(AtomicBool::new(true)),
+                undecryptable_seen: Arc::new(TokioMutex::new(HashSet::new())),
+            }
+        }
+
+        /// Sync `invite_room()` as an invited room carrying `event`, with a
+        /// succeeding `/join` mock mounted, and report how many `/join`
+        /// requests reached the homeserver plus the room's resulting state.
+        ///
+        /// The join is spawned off the sync path, so an admitted invite is
+        /// awaited until the room turns `Joined`; a denied one gets a grace
+        /// period in which a wrongly spawned join would land on the mock. The
+        /// mock answers 200 on purpose: a missing mock would 404 a wrong join
+        /// and leave the room `Invited`, so state alone cannot prove denial.
+        async fn deliver_invite(
+            ctx: &HandlerCtx,
+            event: Raw<AnyStrippedStateEvent>,
+            expect_join: bool,
+        ) -> (usize, RoomState) {
+            deliver_invite_state(ctx, vec![event], expect_join).await
+        }
+
+        /// [`deliver_invite`] with the whole `invite_state` list, in order.
+        async fn deliver_invite_state(
+            ctx: &HandlerCtx,
+            events: Vec<Raw<AnyStrippedStateEvent>>,
+            expect_join: bool,
+        ) -> (usize, RoomState) {
+            let matrix = MatrixMockServer::new().await;
+            // Log in as the bot `invite_ctx` names, so `Room::invite_details`
+            // reads the same member event the handler's target guard matched.
+            let client = matrix
+                .client_builder()
+                .logged_in_with_token(
+                    "token".to_owned(),
+                    user_id!("@bot:localhost").to_owned(),
+                    matrix_sdk::ruma::device_id!("BOTDEVICE").to_owned(),
+                )
+                .build()
+                .await;
+            let join_mock = matrix
+                .mock_room_join(invite_room())
+                .ok()
+                .named("room join")
+                .mount_as_scoped()
+                .await;
+            let _guards = register_event_handlers(&client, ctx);
+            let room = matrix
+                .sync_room(
+                    &client,
+                    InvitedRoomBuilder::new(invite_room()).add_state_bulk(events),
+                )
+                .await;
+            if expect_join {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while room.state() != RoomState::Joined {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("an admitted invite must join within 5s");
+            } else {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            (join_mock.received_requests().await.len(), room.state())
+        }
+
+        #[tokio::test]
+        async fn sync_ingress_accepts_invite_from_allowed_peer() {
+            let ctx = invite_ctx(vec!["@friend:localhost".to_string()], vec![]);
+            let event = member_event("@friend:localhost", "@bot:localhost", "invite");
+            assert_eq!(
+                deliver_invite(&ctx, event, true).await,
+                (1, RoomState::Joined),
+                "an invite from an allowed peer must join the room exactly once"
+            );
+        }
+
+        #[tokio::test]
+        async fn sync_ingress_declines_invite_from_non_allowed_peer() {
+            let ctx = invite_ctx(vec!["@friend:localhost".to_string()], vec![]);
+            let event = member_event("@evil:localhost", "@bot:localhost", "invite");
+            assert_eq!(
+                deliver_invite(&ctx, event, false).await,
+                (0, RoomState::Invited),
+                "an invite from a non-allowed peer must not join the bot"
+            );
+        }
+
+        #[tokio::test]
+        async fn sync_ingress_declines_invite_into_room_outside_allowlist() {
+            let ctx = invite_ctx(
+                vec!["*".to_string()],
+                vec!["!other-room:localhost".to_string()],
+            );
+            let event = member_event("@friend:localhost", "@bot:localhost", "invite");
+            assert_eq!(
+                deliver_invite(&ctx, event, false).await,
+                (0, RoomState::Invited),
+                "an allowed peer must not pull the bot into a room outside allowed_rooms"
+            );
+        }
+
+        #[tokio::test]
+        async fn sync_ingress_declines_invite_admitted_only_by_wildcard() {
+            let ctx = invite_ctx(vec!["*".to_string()], vec![]);
+            let event = member_event("@stranger:localhost", "@bot:localhost", "invite");
+            assert_eq!(
+                deliver_invite(&ctx, event, false).await,
+                (0, RoomState::Invited),
+                "an open peer set with no room allowlist must not let anyone pull the bot in"
+            );
+        }
+
+        /// A hostile inviting server can put a member event for the bot that
+        /// names an allowed peer into its unsigned `invite_room_state`. The
+        /// homeserver appends the real invite last, and only that one decides.
+        #[tokio::test]
+        async fn sync_ingress_ignores_forged_invite_in_stripped_state() {
+            let ctx = invite_ctx(vec!["@friend:localhost".to_string()], vec![]);
+            let forged = member_event("@friend:localhost", "@bot:localhost", "invite");
+            let real = member_event("@evil:localhost", "@bot:localhost", "invite");
+            assert_eq!(
+                deliver_invite_state(&ctx, vec![forged, real], false).await,
+                (0, RoomState::Invited),
+                "a forged stripped invite naming an allowed peer must not join the bot"
+            );
+        }
+
+        /// A stray member event for the bot earlier in `invite_state` must
+        /// neither block the real invite from an allowed peer nor cause a
+        /// second join: only the event matching the stored invite proceeds.
+        #[tokio::test]
+        async fn sync_ingress_accepts_real_invite_after_unrelated_forged_one() {
+            let ctx = invite_ctx(vec!["@friend:localhost".to_string()], vec![]);
+            let forged = member_event("@evil:localhost", "@bot:localhost", "invite");
+            let real = member_event("@friend:localhost", "@bot:localhost", "invite");
+            assert_eq!(
+                deliver_invite_state(&ctx, vec![forged, real], true).await,
+                (1, RoomState::Joined),
+                "the stored invite from an allowed peer must join exactly once"
+            );
+        }
+
+        #[tokio::test]
+        async fn sync_ingress_ignores_invites_targeting_other_users() {
+            // Even from a named peer, a stripped member event naming someone
+            // else is not OUR invite and must not join anything. The peer is
+            // named rather than `*` so the wildcard guard cannot mask this one.
+            let ctx = invite_ctx(vec!["@alice:localhost".to_string()], vec![]);
+            let event = member_event("@alice:localhost", "@carol:localhost", "invite");
+            assert_eq!(
+                deliver_invite(&ctx, event, false).await,
+                (0, RoomState::Invited),
+                "an invite for another user must not join the bot"
+            );
+        }
+
+        #[tokio::test]
+        async fn sync_ingress_ignores_non_invite_membership_for_bot() {
+            let ctx = invite_ctx(vec!["@alice:localhost".to_string()], vec![]);
+            let event = member_event("@alice:localhost", "@bot:localhost", "leave");
+            assert_eq!(
+                deliver_invite(&ctx, event, false).await,
+                (0, RoomState::Invited),
+                "only an `invite` membership for the bot may trigger a join"
+            );
         }
     }
 
@@ -6208,6 +9143,21 @@ mod tests {
             assert_eq!(ms.len(), 2);
             assert_eq!(ms[0].kind, MarkerKind::Voice);
             assert_eq!(ms[1].kind, MarkerKind::Audio);
+        }
+
+        #[test]
+        fn echoed_media_placeholder_delivered_as_prose() {
+            // A text-only model sees the degradation placeholder in its
+            // history and may repeat it; the reply must reach the room as
+            // readable text, not as a marker or a stray bracket span.
+            let reply = format!(
+                "I can't view that, it shows as {}.",
+                zeroclaw_providers::multimodal::MEDIA_PLACEHOLDER
+            );
+            let (text, ms) = parse(&reply);
+            assert_eq!(text, reply);
+            assert!(ms.is_empty());
+            assert!(!text.contains('['));
         }
 
         #[test]
@@ -6251,23 +9201,867 @@ mod tests {
 
     mod approval {
         use super::super::approval::{
-            TOKEN_LEN, generate_token, generate_token_default, parse_reply,
+            TOKEN_LEN, build_prompt_message, generate_token, generate_token_default, parse_reply,
         };
         use rand::SeedableRng;
         use rand::rngs::StdRng;
         use std::collections::HashSet;
         use zeroclaw_api::channel::ChannelApprovalResponse;
 
+        async fn try_resolve_reaction(
+            pending: &tokio::sync::Mutex<crate::matrix::approval::State>,
+            event: &matrix_sdk::ruma::events::reaction::OriginalSyncReactionEvent,
+            bot_user_id: Option<&matrix_sdk::ruma::UserId>,
+            peers: &[String],
+            allowed_rooms: &[String],
+            room_id: &str,
+        ) -> bool {
+            super::super::approval::try_resolve_reaction(
+                super::super::approval::ReactionPolicy {
+                    pending,
+                    bot_user_id,
+                    peers,
+                    allowed_rooms,
+                },
+                &event.sender,
+                &event.content.relates_to.event_id,
+                &event.content.relates_to.key,
+                room_id,
+            )
+            .await
+        }
+
+        fn reaction(
+            sender: &str,
+            target: &str,
+            key: &str,
+        ) -> matrix_sdk::ruma::events::reaction::OriginalSyncReactionEvent {
+            serde_json::from_value(serde_json::json!({
+                "type": "m.reaction", "event_id": "$reaction:example.invalid",
+                "sender": sender, "origin_server_ts": 1,
+                "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": target, "key": key}}
+            })).unwrap()
+        }
+
+        #[test]
+        fn approval_emoji_mapping_is_exact() {
+            use super::super::approval::approval_response_for_emoji;
+            for (key, response) in [
+                ("✅", ChannelApprovalResponse::Approve),
+                ("✅\u{fe0f}", ChannelApprovalResponse::Approve),
+                ("🔁", ChannelApprovalResponse::AlwaysApprove),
+                ("🔁\u{fe0f}", ChannelApprovalResponse::AlwaysApprove),
+                ("❌", ChannelApprovalResponse::Deny),
+                ("❌\u{fe0f}", ChannelApprovalResponse::Deny),
+            ] {
+                assert_eq!(approval_response_for_emoji(key), Some(response));
+            }
+            for key in [
+                "",
+                "always",
+                "👍",
+                "✔",
+                "☑️",
+                "❎",
+                " ✅",
+                "✅✅",
+                "✅\u{fe0e}",
+                "🔂",
+                "🔄",
+                "🔁🔁",
+                "❌\u{fe0f}\u{fe0f}",
+            ] {
+                assert_eq!(approval_response_for_emoji(key), None, "{key:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn approval_reactions_require_identity_authorization_room_and_live_binding() {
+            use matrix_sdk::ruma::user_id;
+            let bot = user_id!("@bot:example.invalid");
+            let operator = "@operator:example.invalid";
+            let room = "!origin:example.invalid";
+            let peers = vec![operator.to_string(), bot.to_string()];
+            let rooms = vec![room.to_string(), "!other:example.invalid".to_string()];
+            for (key, expected) in [
+                ("✅", ChannelApprovalResponse::Approve),
+                ("🔁", ChannelApprovalResponse::AlwaysApprove),
+                ("❌️", ChannelApprovalResponse::Deny),
+            ] {
+                let pending = tokio::sync::Mutex::new(crate::matrix::approval::State::default());
+                let (tx, mut rx) = tokio::sync::oneshot::channel();
+                pending.lock().await.pending.insert(
+                    "APPROVAL".to_string(),
+                    crate::matrix::approval::Pending {
+                        sender: tx,
+                        destination: room.to_string(),
+
+                        registration: std::sync::Arc::new(()),
+                        message_id: Some("$prompt:example.invalid".to_string()),
+                    },
+                );
+                for (sender, identity, destination, target, emoji) in [
+                    (
+                        bot.as_str(),
+                        Some(bot),
+                        room,
+                        "$prompt:example.invalid",
+                        key,
+                    ),
+                    (operator, None, room, "$prompt:example.invalid", key),
+                    (
+                        "@intruder:example.invalid",
+                        Some(bot),
+                        room,
+                        "$prompt:example.invalid",
+                        key,
+                    ),
+                    (
+                        operator,
+                        Some(bot),
+                        "!other:example.invalid",
+                        "$prompt:example.invalid",
+                        key,
+                    ),
+                    (operator, Some(bot), room, "$unbound:example.invalid", key),
+                    (operator, Some(bot), room, "$prompt:example.invalid", "👍"),
+                ] {
+                    assert!(
+                        !try_resolve_reaction(
+                            &pending,
+                            &reaction(sender, target, emoji),
+                            identity,
+                            &peers,
+                            &rooms,
+                            destination
+                        )
+                        .await
+                    );
+                    assert!(matches!(
+                        rx.try_recv(),
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                    ));
+                    assert_eq!(pending.lock().await.pending.len(), 1);
+                }
+                let event = reaction(operator, "$prompt:example.invalid", key);
+                assert!(
+                    try_resolve_reaction(&pending, &event, Some(bot), &peers, &rooms, room).await
+                );
+                assert_eq!(rx.await.unwrap(), expected);
+                assert!(pending.lock().await.pending.is_empty());
+                assert!(
+                    !try_resolve_reaction(&pending, &event, Some(bot), &peers, &rooms, room).await
+                );
+                assert_eq!(
+                    pending.lock().await.resolve(
+                        "APPROVAL",
+                        ChannelApprovalResponse::AlwaysApprove,
+                        true,
+                        room
+                    ),
+                    crate::util::PendingApprovalResolution::NotFound
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn approval_reaction_rejects_prompt_in_excluded_room() {
+            let room = "!origin:example.invalid";
+            let pending = tokio::sync::Mutex::new(crate::matrix::approval::State::default());
+            let (sender, mut receiver) = tokio::sync::oneshot::channel();
+            pending.lock().await.pending.insert(
+                "APPROVAL".into(),
+                crate::matrix::approval::Pending {
+                    sender,
+                    destination: room.into(),
+                    registration: std::sync::Arc::new(()),
+                    message_id: Some("$prompt:example.invalid".into()),
+                },
+            );
+            assert!(
+                !try_resolve_reaction(
+                    &pending,
+                    &reaction("@operator:example.invalid", "$prompt:example.invalid", "✅"),
+                    Some(matrix_sdk::ruma::user_id!("@bot:example.invalid")),
+                    &["@operator:example.invalid".into()],
+                    &["!allowed:example.invalid".into()],
+                    room,
+                )
+                .await
+            );
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            assert_eq!(pending.lock().await.pending.len(), 1);
+        }
+
+        fn approval_request() -> zeroclaw_api::channel::ChannelApprovalRequest {
+            zeroclaw_api::channel::ChannelApprovalRequest {
+                tool_name: "shell".into(),
+                arguments_summary: "pwd".into(),
+                raw_arguments: None,
+                position: None,
+            }
+        }
+
+        fn mock_approval_channel(
+            matrix: &matrix_sdk::test_utils::mocks::MatrixMockServer,
+            client: matrix_sdk::Client,
+        ) -> (tempfile::TempDir, super::super::MatrixChannel) {
+            let workspace = tempfile::tempdir().unwrap();
+            let channel = super::super::MatrixChannel::new(
+                zeroclaw_config::schema::MatrixConfig {
+                    homeserver: matrix.server().uri(),
+                    access_token: Some("test-token".into()),
+                    approval_timeout_secs: 1,
+                    ack_reactions: Some(false),
+                    ..Default::default()
+                },
+                "test",
+                std::sync::Arc::new(|| vec!["@operator:localhost".into()]),
+                workspace.path().to_path_buf(),
+            )
+            .unwrap();
+            channel.client.set(client).unwrap();
+            (workspace, channel)
+        }
+
+        async fn preexisting_reaction(sender: &str, expected: ChannelApprovalResponse) {
+            use matrix_sdk::{ruma::room_id, test_utils::mocks::MatrixMockServer};
+            use std::time::Duration;
+            use wiremock::{
+                Mock, ResponseTemplate,
+                matchers::{method, path_regex, query_param, query_param_is_missing},
+            };
+            use zeroclaw_api::channel::{ApprovalSource, Channel};
+            let matrix = MatrixMockServer::new().await;
+            let client = matrix.client_builder().build().await;
+            matrix.mock_room_state_encryption().plain().mount().await;
+            let room = matrix
+                .sync_joined_room(&client, room_id!("!room:localhost"))
+                .await;
+            Mock::given(method("PUT"))
+                .and(path_regex("/send/m.room.message/"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"event_id":"$prompt:localhost"}))
+                        .set_delay(Duration::from_millis(100)),
+                )
+                .expect(1)
+                .mount(matrix.server())
+                .await;
+            Mock::given(method("PUT"))
+                .and(path_regex("/send/m.reaction/"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"event_id":"$seed:localhost"}))
+                        .set_delay(Duration::from_secs(30)),
+                )
+                .mount(matrix.server())
+                .await;
+            // Pagination must not hide the early operator tap on the next page.
+            Mock::given(method("GET"))
+                .and(path_regex("/relations/"))
+                .and(query_param_is_missing("from"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "chunk":[], "next_batch":"early-tap"
+                })))
+                .expect(1)
+                .mount(matrix.server())
+                .await;
+            let early = serde_json::json!({
+                "type":"m.reaction", "event_id":"$early:localhost", "sender":sender,
+                "origin_server_ts":1, "room_id":"!room:localhost",
+                "content":{"m.relates_to":{"rel_type":"m.annotation", "event_id":"$prompt:localhost", "key":"✅"}}
+            });
+            Mock::given(method("GET"))
+                .and(path_regex("/relations/"))
+                .and(query_param("from", "early-tap"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"chunk":[early]})),
+                )
+                .expect(1)
+                .mount(matrix.server())
+                .await;
+            let (_workspace, channel) = mock_approval_channel(&matrix, client.clone());
+            let request = approval_request();
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    channel.request_approval_attributed(room.room_id().as_str(), &request),
+                    async {
+                        loop {
+                            if !channel.pending_approvals.lock().await.pending.is_empty() {
+                                break;
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                        assert!(
+                            channel
+                                .pending_approvals
+                                .lock()
+                                .await
+                                .pending
+                                .values()
+                                .all(|entry| entry.message_id.is_none())
+                        );
+                        assert!(
+                            !try_resolve_reaction(
+                                &channel.pending_approvals,
+                                &reaction(sender, "$prompt:localhost", "✅"),
+                                client.user_id(),
+                                &(channel.peer_resolver)(),
+                                &[],
+                                room.room_id().as_str(),
+                            )
+                            .await
+                        );
+                    }
+                )
+            })
+            .await
+            .unwrap();
+            let result = result.unwrap().unwrap();
+            assert_eq!(result.response, expected);
+            assert_eq!(
+                result.source,
+                if expected == ChannelApprovalResponse::Approve {
+                    ApprovalSource::Operator
+                } else {
+                    ApprovalSource::TimedOut
+                }
+            );
+            assert!(channel.pending_approvals.lock().await.pending.is_empty());
+        }
+
+        #[tokio::test]
+        async fn preexisting_operator_reaction_resolves_after_prompt_binding() {
+            preexisting_reaction("@operator:localhost", ChannelApprovalResponse::Approve).await;
+        }
+
+        #[tokio::test]
+        async fn preexisting_unauthorized_reaction_does_not_resolve() {
+            preexisting_reaction("@intruder:localhost", ChannelApprovalResponse::Deny).await;
+        }
+
+        #[tokio::test]
+        async fn cancelling_real_approval_during_stalled_seed_retires_binding() {
+            use matrix_sdk::{ruma::room_id, test_utils::mocks::MatrixMockServer};
+            use std::time::Duration;
+            use wiremock::{
+                Mock, ResponseTemplate,
+                matchers::{method, path_regex},
+            };
+            use zeroclaw_api::channel::Channel;
+            let matrix = MatrixMockServer::new().await;
+            let client = matrix.client_builder().build().await;
+            matrix.mock_room_state_encryption().plain().mount().await;
+            let room = matrix
+                .sync_joined_room(&client, room_id!("!room:localhost"))
+                .await;
+            Mock::given(method("PUT"))
+                .and(path_regex("/send/m.room.message/"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"event_id":"$prompt:localhost"})),
+                )
+                .mount(matrix.server())
+                .await;
+            Mock::given(method("PUT"))
+                .and(path_regex("/send/m.reaction/"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"event_id":"$seed:localhost"}))
+                        .set_delay(Duration::from_secs(30)),
+                )
+                .mount(matrix.server())
+                .await;
+            let (_workspace, channel) = mock_approval_channel(&matrix, client);
+            let request = approval_request();
+            let mut approval =
+                Box::pin(channel.request_approval_attributed(room.room_id().as_str(), &request));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    result = &mut approval => panic!("approval ended before cancellation: {result:?}"),
+                    () = async {
+                        loop {
+                            if matrix.server().received_requests().await.unwrap().iter()
+                                .any(|req| req.url.path().contains("/send/m.reaction/")) { break; }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    } => {}
+                }
+            }).await.unwrap();
+            // Force Drop onto the deferred cleanup path by holding the map lock.
+            let pending = channel.pending_approvals.lock().await;
+            assert_eq!(pending.pending.len(), 1);
+            let token = pending.pending.keys().next().unwrap().clone();
+            assert_eq!(
+                pending
+                    .pending
+                    .values()
+                    .next()
+                    .unwrap()
+                    .message_id
+                    .as_deref(),
+                Some("$prompt:localhost")
+            );
+            drop(approval);
+            drop(pending);
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if channel.pending_approvals.lock().await.pending.is_empty() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(channel.pending_approvals.lock().await.resolve_reply(
+                &token,
+                ChannelApprovalResponse::Approve,
+                true,
+                room.room_id().as_str()
+            ));
+        }
+
+        #[test]
+        fn reaction_prompt_shows_typed_commands_unless_disabled() {
+            use super::super::approval::build_approval_prompt;
+            let bot = matrix_sdk::ruma::user_id!("@bot:example.invalid");
+            let react = zeroclaw_runtime::i18n::get_required_cli_string(
+                "channel-approval-react-instruction",
+            );
+            let typed = crate::util::build_approve_deny_reply_instruction("APPROVAL");
+            for word in ["approve", "deny", "always"] {
+                assert!(typed.contains(&format!("APPROVAL {word}")), "{typed:?}");
+            }
+
+            let prompt = build_approval_prompt("APPROVAL", &approval_request(), Some(bot), true);
+            assert!(
+                prompt.starts_with("APPROVAL REQUIRED [APPROVAL]\n"),
+                "{prompt:?}"
+            );
+            assert!(
+                prompt.ends_with(&format!("\n\n{react}\n{typed}")),
+                "{prompt:?}"
+            );
+
+            let prompt = build_approval_prompt("APPROVAL", &approval_request(), Some(bot), false);
+            assert!(prompt.ends_with(&format!("\n\n{react}")), "{prompt:?}");
+            assert!(!prompt.contains("APPROVAL approve"), "{prompt:?}");
+
+            for typed_instructions in [true, false] {
+                assert_eq!(
+                    build_approval_prompt(
+                        "APPROVAL",
+                        &approval_request(),
+                        None,
+                        typed_instructions
+                    ),
+                    crate::util::build_approve_deny_approval_prompt(
+                        "APPROVAL", "shell", "pwd", None
+                    )
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn unknown_bot_identity_omits_react_instruction_seed_and_decision() {
+            use matrix_sdk::{
+                ruma::{event_id, room_id},
+                test_utils::mocks::MatrixMockServer,
+            };
+            let matrix = MatrixMockServer::new().await;
+            let client = matrix.client_builder().unlogged().build().await;
+            assert!(client.user_id().is_none());
+            let prompt = super::super::approval::build_approval_prompt(
+                "APPROVAL",
+                &approval_request(),
+                client.user_id(),
+                false,
+            );
+            assert!(
+                !prompt.contains(&zeroclaw_runtime::i18n::get_required_cli_string(
+                    "channel-approval-react-instruction"
+                ))
+            );
+            let (_workspace, channel) = mock_approval_channel(&matrix, client.clone());
+            let (sender, mut receiver) = tokio::sync::oneshot::channel();
+            channel.pending_approvals.lock().await.pending.insert(
+                "APPROVAL".into(),
+                crate::matrix::approval::Pending {
+                    sender,
+                    destination: "!room:localhost".into(),
+                    registration: std::sync::Arc::new(()),
+                    message_id: Some("$prompt:localhost".into()),
+                },
+            );
+            channel
+                .prepare_approval_reactions(
+                    &client,
+                    &room_id!("!room:localhost").to_owned(),
+                    &event_id!("$prompt:localhost").to_owned(),
+                    true,
+                    "!room:localhost",
+                    "APPROVAL",
+                )
+                .await;
+            assert!(
+                !try_resolve_reaction(
+                    &channel.pending_approvals,
+                    &reaction("@operator:localhost", "$prompt:localhost", "✅"),
+                    client.user_id(),
+                    &(channel.peer_resolver)(),
+                    &[],
+                    "!room:localhost"
+                )
+                .await
+            );
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            assert_eq!(channel.pending_approvals.lock().await.pending.len(), 1);
+            assert!(
+                matrix
+                    .server()
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        #[tokio::test]
+        async fn stalled_reaction_seeding_delays_neither_a_typed_answer_nor_the_timeout() {
+            use matrix_sdk::ruma::room_id;
+            use matrix_sdk::test_utils::mocks::MatrixMockServer;
+            use std::{sync::Arc, time::Duration};
+            use wiremock::matchers::{method, path_regex};
+            use wiremock::{Mock, ResponseTemplate};
+            use zeroclaw_api::channel::{ApprovalSource, Channel, ChannelApprovalRequest};
+            use zeroclaw_config::schema::MatrixConfig;
+            for answer in [true, false] {
+                let matrix = MatrixMockServer::new().await;
+                let client = matrix.client_builder().build().await;
+                matrix.mock_room_state_encryption().plain().mount().await;
+                let room = matrix
+                    .sync_joined_room(&client, room_id!("!room:localhost"))
+                    .await;
+                Mock::given(method("PUT"))
+                    .and(path_regex("/send/m.room.message/"))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .set_body_json(serde_json::json!({"event_id":"$prompt:localhost"})),
+                    )
+                    .mount(matrix.server())
+                    .await;
+                Mock::given(method("PUT"))
+                    .and(path_regex("/send/m.reaction/"))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .set_body_json(serde_json::json!({"event_id":"$seed:localhost"}))
+                            .set_delay(Duration::from_secs(30)),
+                    )
+                    .mount(matrix.server())
+                    .await;
+                Mock::given(method("GET"))
+                    .and(path_regex("/relations/"))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .set_body_json(serde_json::json!({"chunk": []}))
+                            .set_delay(Duration::from_secs(30)),
+                    )
+                    .mount(matrix.server())
+                    .await;
+                let workspace = tempfile::tempdir().unwrap();
+                let channel = super::super::MatrixChannel::new(
+                    MatrixConfig {
+                        homeserver: matrix.server().uri(),
+                        access_token: Some("test-token".to_string()),
+                        approval_timeout_secs: if answer { 10 } else { 1 },
+                        ack_reactions: Some(false),
+                        ..MatrixConfig::default()
+                    },
+                    "test",
+                    Arc::new(|| vec!["@operator:localhost".to_string()]),
+                    workspace.path().to_path_buf(),
+                )
+                .unwrap();
+                channel.client.set(client).unwrap();
+                let request = ChannelApprovalRequest {
+                    tool_name: "shell".to_string(),
+                    arguments_summary: "pwd".to_string(),
+                    raw_arguments: None,
+                    position: None,
+                };
+                let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(
+                        channel.request_approval_attributed(room.room_id().as_str(), &request),
+                        async {
+                            if !answer {
+                                return;
+                            }
+                            let token = loop {
+                                let bound = channel
+                                    .pending_approvals
+                                    .lock()
+                                    .await
+                                    .pending
+                                    .iter()
+                                    .find_map(|(token, approval)| {
+                                        approval.message_id.as_ref().map(|_| token.clone())
+                                    });
+                                if let Some(token) = bound {
+                                    break token;
+                                }
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            };
+                            assert_eq!(
+                                channel.pending_approvals.lock().await.resolve(
+                                    &token,
+                                    ChannelApprovalResponse::Deny,
+                                    true,
+                                    room.room_id().as_str()
+                                ),
+                                crate::util::PendingApprovalResolution::Resolved
+                            );
+                        }
+                    )
+                })
+                .await
+                .expect("a stalled reaction seed must not hold the approval open");
+                let decided = result.unwrap().unwrap();
+                assert_eq!(decided.response, ChannelApprovalResponse::Deny);
+                if !answer {
+                    assert_eq!(decided.source, ApprovalSource::TimedOut);
+                }
+                assert!(channel.pending_approvals.lock().await.pending.is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn failed_reaction_seeding_keeps_typed_approval_available() {
+            failed_reaction_seeding(true, Stall::Nothing).await;
+        }
+
+        #[tokio::test]
+        async fn failed_reaction_seeding_sends_the_hidden_typed_commands() {
+            failed_reaction_seeding(false, Stall::Nothing).await;
+        }
+
+        #[tokio::test]
+        async fn stalled_reaction_catch_up_does_not_delay_the_typed_commands() {
+            failed_reaction_seeding(false, Stall::CatchUp).await;
+        }
+
+        #[tokio::test]
+        async fn stalled_later_reaction_does_not_delay_the_typed_commands() {
+            failed_reaction_seeding(false, Stall::LaterReactions).await;
+        }
+
+        /// A homeserver request that outlives the approval timeout.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Stall {
+            Nothing,
+            /// The catch-up's relations request.
+            CatchUp,
+            /// Every reaction after the first, rejected one.
+            LaterReactions,
+        }
+
+        /// Reaction sends fail. With the typed commands in the prompt there is
+        /// nothing more to send; without them they follow in a second message
+        /// as soon as one reaction fails, even while other homeserver requests
+        /// are still waiting. Either way a typed reply resolves the approval.
+        async fn failed_reaction_seeding(typed_instructions: bool, stall: Stall) {
+            use matrix_sdk::ruma::room_id;
+            use matrix_sdk::test_utils::mocks::MatrixMockServer;
+            use std::{sync::Arc, time::Duration};
+            use wiremock::matchers::{method, path_regex};
+            use wiremock::{Mock, ResponseTemplate};
+            use zeroclaw_api::channel::{Channel, ChannelApprovalRequest};
+            use zeroclaw_config::schema::MatrixConfig;
+            let matrix = MatrixMockServer::new().await;
+            let client = matrix.client_builder().build().await;
+            matrix.mock_room_state_encryption().plain().mount().await;
+            let room = matrix
+                .sync_joined_room(&client, room_id!("!room:localhost"))
+                .await;
+            Mock::given(method("PUT"))
+                .and(path_regex("/send/m.room.message/"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"event_id":"$prompt:localhost"})),
+                )
+                .expect(if typed_instructions { 1 } else { 2 })
+                .mount(matrix.server())
+                .await;
+            if stall == Stall::CatchUp {
+                Mock::given(method("GET"))
+                    .and(path_regex("/relations/"))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .set_body_json(serde_json::json!({"chunk": []}))
+                            .set_delay(Duration::from_secs(30)),
+                    )
+                    .mount(matrix.server())
+                    .await;
+            }
+            let rejected = if stall == Stall::LaterReactions { 1 } else { 3 };
+            Mock::given(method("PUT"))
+                .and(path_regex("/send/m.reaction/"))
+                .respond_with(ResponseTemplate::new(403).set_body_json(
+                    serde_json::json!({"errcode":"M_FORBIDDEN","error":"forbidden"}),
+                ))
+                .up_to_n_times(rejected)
+                .expect(rejected)
+                .mount(matrix.server())
+                .await;
+            if stall == Stall::LaterReactions {
+                Mock::given(method("PUT"))
+                    .and(path_regex("/send/m.reaction/"))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .set_body_json(serde_json::json!({"event_id":"$seed:localhost"}))
+                            .set_delay(Duration::from_secs(30)),
+                    )
+                    .mount(matrix.server())
+                    .await;
+            }
+            let workspace = tempfile::tempdir().unwrap();
+            let channel = super::super::MatrixChannel::new(
+                MatrixConfig {
+                    homeserver: matrix.server().uri(),
+                    access_token: Some("test-token".to_string()),
+                    approval_timeout_secs: 10,
+                    approval_typed_instructions: typed_instructions,
+                    ack_reactions: Some(false),
+                    ..MatrixConfig::default()
+                },
+                "test",
+                Arc::new(|| vec!["@operator:localhost".to_string()]),
+                workspace.path().to_path_buf(),
+            )
+            .unwrap();
+            channel.client.set(client).unwrap();
+            let request = ChannelApprovalRequest {
+                tool_name: "shell".to_string(),
+                arguments_summary: "pwd".to_string(),
+                raw_arguments: None,
+                position: None,
+            };
+            let expected_messages = if typed_instructions { 1 } else { 2 };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    channel.request_approval_attributed(room.room_id().as_str(), &request),
+                    async {
+                        loop {
+                            let requests = matrix.server().received_requests().await.unwrap();
+                            let sent = |kind: &str| {
+                                requests
+                                    .iter()
+                                    .filter(|req| req.url.path().contains(kind))
+                                    .count()
+                            };
+                            if sent("/send/m.reaction/") >= rejected as usize
+                                && sent("/send/m.room.message/") == expected_messages
+                            {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        if typed_instructions {
+                            // Give a wrongly sent follow-up time to reach the
+                            // server before the answer cancels seeding.
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        let token = {
+                            let pending = channel.pending_approvals.lock().await;
+                            let (token, approval) = pending.pending.iter().next().unwrap();
+                            assert_eq!(approval.message_id.as_deref(), Some("$prompt:localhost"));
+                            token.clone()
+                        };
+                        let (token, response) = parse_reply(&format!("{token} always")).unwrap();
+                        assert_eq!(
+                            channel.pending_approvals.lock().await.resolve(
+                                &token,
+                                response,
+                                true,
+                                room.room_id().as_str()
+                            ),
+                            crate::util::PendingApprovalResolution::Resolved
+                        );
+                    }
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                result.unwrap().unwrap().response,
+                ChannelApprovalResponse::AlwaysApprove
+            );
+            assert!(channel.pending_approvals.lock().await.pending.is_empty());
+            let requests = matrix.server().received_requests().await.unwrap();
+            let messages: Vec<String> = requests
+                .iter()
+                .filter(|req| req.url.path().contains("/send/m.room.message/"))
+                .map(|req| {
+                    req.body_json::<serde_json::Value>().unwrap()["body"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect();
+            assert_eq!(messages.len(), expected_messages, "{messages:?}");
+            let token = messages[0]
+                .strip_prefix("APPROVAL REQUIRED [")
+                .and_then(|rest| rest.split(']').next())
+                .unwrap();
+            let typed = crate::util::build_approve_deny_reply_instruction(token);
+            assert!(
+                messages[0].contains(&zeroclaw_runtime::i18n::get_required_cli_string(
+                    "channel-approval-react-instruction"
+                ))
+            );
+            assert_eq!(
+                messages[0].contains(&typed),
+                typed_instructions,
+                "{messages:?}"
+            );
+            if !typed_instructions {
+                assert_eq!(messages[1], typed);
+            }
+            let annotations: Vec<serde_json::Value> = requests
+                .iter()
+                .filter(|req| req.url.path().contains("/send/m.reaction/"))
+                .map(|req| req.body_json::<serde_json::Value>().unwrap()["m.relates_to"].clone())
+                .collect();
+            assert!(
+                (rejected as usize..=3).contains(&annotations.len()),
+                "{annotations:?}"
+            );
+            for (annotation, key) in annotations.iter().zip(["✅", "🔁", "❌"]) {
+                assert_eq!(
+                    annotation,
+                    &serde_json::json!({"rel_type":"m.annotation","event_id":"$prompt:localhost","key":key})
+                );
+            }
+        }
+
         #[tokio::test]
         async fn pending_approval_requires_allowed_user_and_origin_room() {
-            let pending = tokio::sync::Mutex::new(std::collections::HashMap::new());
+            let pending = tokio::sync::Mutex::new(crate::matrix::approval::State::default());
             let (tx, rx) = tokio::sync::oneshot::channel();
-            pending.lock().await.insert(
+            pending.lock().await.pending.insert(
                 "APPROVAL".to_string(),
-                crate::util::PendingApproval {
+                crate::matrix::approval::Pending {
+                    registration: std::sync::Arc::new(()),
+                    message_id: None,
                     sender: tx,
                     destination: "!origin:example.invalid".to_string(),
-                    tool_name: "tool".to_string(),
                 },
             );
 
@@ -6277,8 +10071,7 @@ mod tests {
                 ChannelApprovalResponse::AlwaysApprove,
             ] {
                 assert_eq!(
-                    crate::util::resolve_pending_approval(
-                        &pending,
+                    pending.lock().await.resolve(
                         "APPROVAL",
                         response,
                         super::super::allowlist::user_allowed(
@@ -6286,16 +10079,14 @@ mod tests {
                             "@other:example.invalid",
                         ),
                         "!origin:example.invalid",
-                    )
-                    .await,
+                    ),
                     crate::util::PendingApprovalResolution::Rejected,
                 );
-                assert!(pending.lock().await.contains_key("APPROVAL"));
+                assert!(pending.lock().await.pending.contains_key("APPROVAL"));
             }
 
             assert_eq!(
-                crate::util::resolve_pending_approval(
-                    &pending,
+                pending.lock().await.resolve(
                     "APPROVAL",
                     ChannelApprovalResponse::Approve,
                     super::super::allowlist::user_allowed(
@@ -6303,15 +10094,13 @@ mod tests {
                         "@operator:example.invalid",
                     ),
                     "!other:example.invalid",
-                )
-                .await,
+                ),
                 crate::util::PendingApprovalResolution::Rejected,
             );
-            assert!(pending.lock().await.contains_key("APPROVAL"));
+            assert!(pending.lock().await.pending.contains_key("APPROVAL"));
 
             assert_eq!(
-                crate::util::resolve_pending_approval(
-                    &pending,
+                pending.lock().await.resolve(
                     "APPROVAL",
                     ChannelApprovalResponse::AlwaysApprove,
                     super::super::allowlist::user_allowed(
@@ -6319,24 +10108,23 @@ mod tests {
                         "@operator:example.invalid",
                     ),
                     "!origin:example.invalid",
-                )
-                .await,
+                ),
                 crate::util::PendingApprovalResolution::Resolved,
             );
             assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::AlwaysApprove);
 
             let (approve_tx, approve_rx) = tokio::sync::oneshot::channel();
-            pending.lock().await.insert(
+            pending.lock().await.pending.insert(
                 "APPROVE2".to_string(),
-                crate::util::PendingApproval {
+                crate::matrix::approval::Pending {
+                    registration: std::sync::Arc::new(()),
+                    message_id: None,
                     sender: approve_tx,
                     destination: "!origin:example.invalid".to_string(),
-                    tool_name: "tool".to_string(),
                 },
             );
             assert_eq!(
-                crate::util::resolve_pending_approval(
-                    &pending,
+                pending.lock().await.resolve(
                     "APPROVE2",
                     ChannelApprovalResponse::Approve,
                     super::super::allowlist::user_allowed(
@@ -6344,11 +10132,238 @@ mod tests {
                         "@operator:example.invalid",
                     ),
                     "!origin:example.invalid",
-                )
-                .await,
+                ),
                 crate::util::PendingApprovalResolution::Resolved,
             );
             assert_eq!(approve_rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        }
+
+        #[tokio::test]
+        async fn prompt_binding_resolves_only_its_registered_event() {
+            use super::super::approval::State;
+            use crate::util::PendingApprovalResolution;
+            use std::sync::Arc;
+            let mut state = State::default();
+            let registration = Arc::new(());
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            let token = state
+                .register(
+                    sender,
+                    "!room:example.invalid".into(),
+                    Arc::clone(&registration),
+                    || "APPROVAL".into(),
+                )
+                .unwrap();
+            assert!(Arc::ptr_eq(
+                &state.pending[&token].registration,
+                &registration
+            ));
+            assert!(!state.bind(&token, &Arc::new(()), "$wrong:example.invalid".into()));
+            assert!(state.bind(&token, &registration, "$prompt:example.invalid".into()));
+            assert_eq!(
+                state.resolve_reaction(
+                    "$other:example.invalid",
+                    ChannelApprovalResponse::Approve,
+                    true,
+                    "!room:example.invalid"
+                ),
+                PendingApprovalResolution::NotFound
+            );
+            assert_eq!(
+                state.resolve_reaction(
+                    "$prompt:example.invalid",
+                    ChannelApprovalResponse::Approve,
+                    true,
+                    "!room:example.invalid"
+                ),
+                PendingApprovalResolution::Resolved
+            );
+            assert_eq!(receiver.await.unwrap(), ChannelApprovalResponse::Approve);
+        }
+
+        #[tokio::test]
+        async fn stale_registration_guard_preserves_reused_token() {
+            use super::super::approval::{Guard, RETIRED_TOKEN_CAP, State};
+            use std::sync::Arc;
+            for contended in [false, true] {
+                let state = Arc::new(tokio::sync::Mutex::new(State::default()));
+                let original = Arc::new(());
+                let (sender, receiver) = tokio::sync::oneshot::channel();
+                let token = state
+                    .lock()
+                    .await
+                    .register(
+                        sender,
+                        "!room:example.invalid".into(),
+                        Arc::clone(&original),
+                        || "APPROVAL".into(),
+                    )
+                    .unwrap();
+                let mut guard =
+                    Guard::new(Arc::clone(&state), token.clone(), Arc::clone(&original));
+                assert!(state.lock().await.resolve_reply(
+                    &token,
+                    ChannelApprovalResponse::Approve,
+                    true,
+                    "!room:example.invalid"
+                ));
+                assert_eq!(receiver.await.unwrap(), ChannelApprovalResponse::Approve);
+                // Let this token age out of the bounded race buffer, then reuse
+                // it while its original cancellation guard is still alive.
+                for index in 0..RETIRED_TOKEN_CAP {
+                    let (sender, _receiver) = tokio::sync::oneshot::channel();
+                    let mut entries = state.lock().await;
+                    let next = entries
+                        .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
+                            format!("T{index:07}")
+                        })
+                        .unwrap();
+                    assert!(entries.resolve_reply(
+                        &next,
+                        ChannelApprovalResponse::Deny,
+                        true,
+                        "!room:example.invalid"
+                    ));
+                }
+                let replacement = Arc::new(());
+                let (sender, mut receiver) = tokio::sync::oneshot::channel();
+                assert_eq!(
+                    state
+                        .lock()
+                        .await
+                        .register(
+                            sender,
+                            "!room:example.invalid".into(),
+                            Arc::clone(&replacement),
+                            || token.clone()
+                        )
+                        .unwrap(),
+                    token
+                );
+                if contended {
+                    let entries = state.lock().await;
+                    drop(guard);
+                    drop(entries);
+                    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                        while Arc::strong_count(&original) != 1 {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                } else {
+                    guard.remove().await;
+                    drop(guard);
+                }
+                let mut entries = state.lock().await;
+                assert!(Arc::ptr_eq(
+                    &entries.pending[&token].registration,
+                    &replacement
+                ));
+                assert!(!entries.bind(&token, &original, "$stale:example.invalid".into()));
+                assert!(entries.bind(&token, &replacement, "$replacement:example.invalid".into()));
+                assert!(matches!(
+                    receiver.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                ));
+                assert!(entries.resolve_reply(
+                    &token,
+                    ChannelApprovalResponse::Deny,
+                    true,
+                    "!room:example.invalid"
+                ));
+                assert_eq!(receiver.await.unwrap(), ChannelApprovalResponse::Deny);
+            }
+        }
+
+        #[tokio::test]
+        async fn registration_excludes_live_and_recent_tokens_with_bounded_retention() {
+            use super::super::approval::{RETIRED_TOKEN_CAP, State};
+            use std::sync::Arc;
+            let mut state = State::default();
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            state
+                .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
+                    "RETIRED1".into()
+                })
+                .unwrap();
+            assert!(state.resolve_reply(
+                "RETIRED1",
+                ChannelApprovalResponse::Approve,
+                true,
+                "!room:example.invalid"
+            ));
+            assert_eq!(receiver.await.unwrap(), ChannelApprovalResponse::Approve);
+            let (sender, _receiver) = tokio::sync::oneshot::channel();
+            state
+                .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
+                    "LIVE0001".into()
+                })
+                .unwrap();
+            let (sender, _receiver) = tokio::sync::oneshot::channel();
+            let mut tokens = ["RETIRED1", "LIVE0001", "FRESH001"].into_iter();
+            assert_eq!(
+                state
+                    .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
+                        tokens.next().unwrap().into()
+                    })
+                    .unwrap(),
+                "FRESH001"
+            );
+            let (sender, mut receiver) = tokio::sync::oneshot::channel();
+            let mut attempts = 0;
+            assert!(
+                state
+                    .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
+                        attempts += 1;
+                        "LIVE0001".into()
+                    })
+                    .is_err()
+            );
+            assert_eq!(attempts, 16);
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ));
+            assert_eq!(state.pending.len(), 2);
+            for index in 0..RETIRED_TOKEN_CAP {
+                let (sender, receiver) = tokio::sync::oneshot::channel();
+                drop(receiver);
+                let token = state
+                    .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
+                        format!("T{index:07}")
+                    })
+                    .unwrap();
+                assert_eq!(
+                    state.resolve(
+                        &token,
+                        ChannelApprovalResponse::Deny,
+                        true,
+                        "!room:example.invalid"
+                    ),
+                    crate::util::PendingApprovalResolution::ReceiverClosed
+                );
+            }
+            assert!(!state.resolve_reply(
+                "RETIRED1",
+                ChannelApprovalResponse::Approve,
+                true,
+                "!room:example.invalid"
+            ));
+            for index in 0..RETIRED_TOKEN_CAP {
+                assert!(state.resolve_reply(
+                    &format!("T{index:07}"),
+                    ChannelApprovalResponse::Approve,
+                    true,
+                    "!room:example.invalid"
+                ));
+            }
+            assert!(!state.resolve_reply(
+                "UNKNOWN1",
+                ChannelApprovalResponse::Approve,
+                true,
+                "!room:example.invalid"
+            ));
         }
 
         #[test]
@@ -6426,13 +10441,34 @@ mod tests {
         }
 
         #[test]
+        fn approval_prompt_message_suppresses_voice() {
+            let prompt = crate::util::build_approve_deny_approval_prompt(
+                &generate_token_default(),
+                "shell",
+                "ls -la",
+                None,
+            );
+
+            let message = build_prompt_message(prompt.clone(), "!room:example.invalid");
+
+            assert_eq!(message.recipient, "!room:example.invalid");
+            assert_eq!(message.content, prompt);
+            assert!(
+                message.suppress_voice,
+                "the approval prompt must suppress voice synthesis"
+            );
+            assert!(!message.force_voice);
+        }
+
+        #[test]
         fn localized_request_approval_prompt_still_parses_via_matrix_own_parser() {
             // Localization must not desync the (possibly translated) prompt
             // prose from Matrix's own approve/deny/always parser: the
             // keywords the prompt shows must remain the literal ASCII words
             // `parse_reply` expects, whatever locale is active.
             let token = generate_token_default();
-            let prompt = crate::util::build_approve_deny_approval_prompt(&token, "shell", "ls -la");
+            let prompt =
+                crate::util::build_approve_deny_approval_prompt(&token, "shell", "ls -la", None);
             assert!(
                 prompt.contains(&token),
                 "prompt should echo the token verbatim; got {prompt:?}"
@@ -6591,7 +10627,7 @@ mod tests {
     }
 
     mod allowlist {
-        use super::super::allowlist::{room_allowed_static, user_allowed};
+        use super::super::allowlist::{room_allowed_static, unmatched_allowed_rooms, user_allowed};
 
         #[test]
         fn empty_user_list_denies_all() {
@@ -6646,6 +10682,52 @@ mod tests {
                 &["!ok:server".to_string()],
                 "!nope:server"
             ));
+        }
+
+        #[test]
+        fn empty_allowed_rooms_nothing_unmatched() {
+            // Empty allowlist admits every room, so startup validation has
+            // nothing to flag.
+            assert!(unmatched_allowed_rooms(&[], &["!a:b".to_string()]).is_empty());
+        }
+
+        #[test]
+        fn all_entries_matched_nothing_unmatched() {
+            let allowed = vec!["!ok:server".to_string(), "!also:server".to_string()];
+            let joined = vec!["!ok:server".to_string(), "!also:server".to_string()];
+            assert!(unmatched_allowed_rooms(&allowed, &joined).is_empty());
+        }
+
+        #[test]
+        fn suffix_entry_against_suffixless_room_is_unmatched() {
+            // Room IDs created through the Admin/Client API with a custom
+            // localpart carry no `:server` part; an entry written with a
+            // suffix is the exact misconfiguration that silenced a channel.
+            let allowed = vec!["!room:server.tld".to_string()];
+            let joined = vec!["!room".to_string()];
+            assert_eq!(
+                unmatched_allowed_rooms(&allowed, &joined),
+                vec!["!room:server.tld".to_string()]
+            );
+        }
+
+        #[test]
+        fn typo_entry_is_unmatched() {
+            let allowed = vec!["!ok:server".to_string(), "!typo:server".to_string()];
+            let joined = vec!["!ok:server".to_string()];
+            assert_eq!(
+                unmatched_allowed_rooms(&allowed, &joined),
+                vec!["!typo:server".to_string()]
+            );
+        }
+
+        #[test]
+        fn unmatched_match_is_case_insensitive() {
+            // Same rule as the inbound gate: ASCII case must not flag a
+            // correctly configured entry.
+            let allowed = vec!["!Room:Server".to_string()];
+            let joined = vec!["!room:server".to_string()];
+            assert!(unmatched_allowed_rooms(&allowed, &joined).is_empty());
         }
     }
 
@@ -8305,7 +12387,7 @@ mod tests {
                 first.clone(),
                 MultiDraft {
                     thread_anchor: None,
-                    sent_so_far: 5,
+                    confirmed_prefix: "one\n\n".to_string(),
                 },
             )
             .expect("multi state accepts first draft");
@@ -8314,25 +12396,25 @@ mod tests {
                 second.clone(),
                 MultiDraft {
                     thread_anchor: None,
-                    sent_so_far: 0,
+                    confirmed_prefix: String::new(),
                 },
             )
             .expect("multi state accepts second draft");
 
             streaming::multi_for_update(&mut state, &second)
                 .expect("second multi-message draft remains addressable")
-                .sent_so_far = 12;
+                .confirmed_prefix = "second one\n\n".to_string();
 
             assert_eq!(
                 streaming::multi_for_update(&mut state, &first)
                     .expect("first multi-message draft remains isolated")
-                    .sent_so_far,
-                5
+                    .confirmed_prefix,
+                "one\n\n"
             );
 
             let finalized = streaming::take_multi(&mut state, &second)
                 .expect("finalize removes only the addressed multi-message draft");
-            assert_eq!(finalized.sent_so_far, 12);
+            assert_eq!(finalized.confirmed_prefix, "second one\n\n");
             assert!(multi_contains(&state, &first));
             assert!(!multi_contains(&state, &second));
 
@@ -8341,13 +12423,13 @@ mod tests {
                 canceled.clone(),
                 MultiDraft {
                     thread_anchor: None,
-                    sent_so_far: 3,
+                    confirmed_prefix: "c\n\n".to_string(),
                 },
             )
             .expect("multi state accepts canceled draft");
             let canceled_draft = streaming::take_multi(&mut state, &canceled)
                 .expect("cancel removes only the addressed multi-message draft");
-            assert_eq!(canceled_draft.sent_so_far, 3);
+            assert_eq!(canceled_draft.confirmed_prefix, "c\n\n");
             assert!(multi_contains(&state, &first));
             assert!(!multi_contains(&state, &canceled));
         }
@@ -8823,6 +12905,7 @@ mod tests {
                 recovery_key: None,
                 password: password.map(String::from),
                 approval_timeout_secs: 300,
+                approval_typed_instructions: true,
                 reply_in_thread: true,
                 ack_reactions: Some(true),
                 excluded_tools: vec![],
@@ -10044,6 +14127,7 @@ mod tests {
         fn resolver_yields_a_manager_when_enabled() {
             let resolver = legacy_transcription_resolver(TranscriptionConfig {
                 local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
+                    model: None,
                     url: "http://127.0.0.1:9999/v1/transcribe".to_string(),
                     bearer_token: None,
                     max_audio_bytes: 10 * 1024 * 1024,
@@ -10190,6 +14274,612 @@ mod tests {
             assert_eq!(
                 info_size(info),
                 UInt::try_from(image_marker_with_file_mime.data.len()).ok()
+            );
+        }
+    }
+
+    /// A voice note has to carry its own length or clients render it as a
+    /// `00:00` bubble with no seek bar. ZeroClaw reads that length out of the
+    /// Ogg container rather than decoding the audio, so these cover the parse
+    /// itself, the layouts it refuses to guess at, and the event the send path
+    /// actually puts on the wire.
+    mod outbound_voice_duration {
+        use std::time::Duration;
+
+        use matrix_sdk::attachment::AttachmentInfo;
+        use matrix_sdk::ruma::{event_id, mxc_uri, room_id};
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use zeroclaw_api::media::MediaAttachment;
+
+        use super::super::outbound::{
+            AttachmentKind, attachment_config_for, opus_duration, upload_attachment,
+        };
+
+        /// One second of tone encoded by `opusenc`, so the parser is measured
+        /// against a real encoder rather than against our own idea of the
+        /// format. `opusinfo` reports its playback length as `0m:01.000s`, and
+        /// its `OpusTags` carry only encoder strings.
+        const VOICE_NOTE: &[u8] = include_bytes!("testdata/voice_note.ogg");
+        /// The fixture's length, on the 48 kHz granule clock.
+        const VOICE_NOTE_SAMPLES: u64 = 48_000;
+
+        // ---- helpers over real encoded bytes ------------------------------
+
+        /// Ogg's page checksum: polynomial `0x04c1_1db7`, no reflection, zero
+        /// initial value, no final inversion.
+        fn ogg_crc(page: &[u8]) -> u32 {
+            let mut crc = 0u32;
+            for &byte in page {
+                crc ^= u32::from(byte) << 24;
+                for _ in 0..8 {
+                    crc = if crc & 0x8000_0000 == 0 {
+                        crc << 1
+                    } else {
+                        (crc << 1) ^ 0x04c1_1db7
+                    };
+                }
+            }
+            crc
+        }
+
+        /// Split a stream into its pages, as `(offset, end)` pairs.
+        fn page_bounds(bytes: &[u8]) -> Vec<(usize, usize)> {
+            let mut bounds = Vec::new();
+            let mut cursor = 0usize;
+            while cursor < bytes.len() {
+                let segments = usize::from(bytes[cursor + 26]);
+                let body_start = cursor + 27 + segments;
+                let body_len: usize = bytes[cursor + 27..body_start]
+                    .iter()
+                    .map(|&n| usize::from(n))
+                    .sum();
+                let end = body_start + body_len;
+                bounds.push((cursor, end));
+                cursor = end;
+            }
+            bounds
+        }
+
+        /// Rebuild every page with a new serial and/or a shifted granule,
+        /// restoring each checksum so the result is a file a decoder would
+        /// accept, not merely one this parser happens to walk.
+        fn rewrite_pages(bytes: &[u8], serial: Option<u32>, granule_offset: u64) -> Vec<u8> {
+            let mut out = Vec::with_capacity(bytes.len());
+            for (start, end) in page_bounds(bytes) {
+                let mut page = bytes[start..end].to_vec();
+                let granule =
+                    u64::from_le_bytes(page[6..14].try_into().expect("eight granule bytes"));
+                if granule != u64::MAX {
+                    page[6..14].copy_from_slice(&(granule + granule_offset).to_le_bytes());
+                }
+                if let Some(serial) = serial {
+                    page[14..18].copy_from_slice(&serial.to_le_bytes());
+                }
+                page[22..26].copy_from_slice(&0u32.to_le_bytes());
+                let crc = ogg_crc(&page);
+                page[22..26].copy_from_slice(&crc.to_le_bytes());
+                out.extend_from_slice(&page);
+            }
+            out
+        }
+
+        /// Whether every page in a stream carries the checksum of its contents.
+        fn checksums_hold(bytes: &[u8]) -> bool {
+            page_bounds(bytes).into_iter().all(|(start, end)| {
+                let mut page = bytes[start..end].to_vec();
+                let stored =
+                    u32::from_le_bytes(page[22..26].try_into().expect("four checksum bytes"));
+                page[22..26].copy_from_slice(&0u32.to_le_bytes());
+                ogg_crc(&page) == stored
+            })
+        }
+
+        /// Rebuild a stream with all of its audio on one page, keeping the
+        /// final granule and recomputing the checksum.
+        ///
+        /// This is the layout `opusenc` emits for any clip shorter than about a
+        /// second: a single audio page that also ends the stream, whose granule
+        /// trims the tail of the last packet and so sits *below* the samples
+        /// completing on it. `header_type` lets a test build the same page
+        /// without the end-of-stream flag, which is the invalid form.
+        fn repaged_onto_one_audio_page(bytes: &[u8], header_type: u8, granule: u64) -> Vec<u8> {
+            let bounds = page_bounds(bytes);
+            let (headers, audio) = bounds.split_at(2);
+            let mut out: Vec<u8> = headers
+                .iter()
+                .flat_map(|&(start, end)| bytes[start..end].to_vec())
+                .collect();
+
+            let mut table = Vec::new();
+            let mut body = Vec::new();
+            for &(start, end) in audio {
+                let page = &bytes[start..end];
+                assert_eq!(
+                    page[5] & 0x01,
+                    0,
+                    "a packet spanning pages cannot be merged naively"
+                );
+                let segments = usize::from(page[26]);
+                table.extend_from_slice(&page[27..27 + segments]);
+                body.extend_from_slice(&page[27 + segments..]);
+            }
+            assert!(table.len() <= 255, "one page holds at most 255 segments");
+
+            let first = &bytes[audio[0].0..audio[0].1];
+            let mut page = Vec::from(*b"OggS");
+            page.push(0);
+            page.push(header_type);
+            page.extend_from_slice(&granule.to_le_bytes());
+            page.extend_from_slice(&first[14..22]); // serial and sequence
+            page.extend_from_slice(&0u32.to_le_bytes()); // checksum
+            page.push(u8::try_from(table.len()).expect("segment count below 256"));
+            page.extend_from_slice(&table);
+            page.extend_from_slice(&body);
+            let crc = ogg_crc(&page);
+            page[22..26].copy_from_slice(&crc.to_le_bytes());
+
+            out.extend_from_slice(&page);
+            out
+        }
+
+        // ---- helpers building streams byte by byte ------------------------
+        //
+        // These carry zero checksums. The parser does not read them, and these
+        // fixtures exist to pin down which byte makes a stream unreadable.
+
+        /// Header-type bit for a page opening mid-packet.
+        const CONTINUED: u8 = 0x01;
+        /// Header-type bit for a page beginning a logical stream.
+        const BOS: u8 = 0x02;
+        /// Header-type bit for a page ending a logical stream.
+        const EOS: u8 = 0x04;
+        const PRE_SKIP: u16 = 312;
+        const SERIAL: u32 = 0x5a43_0001;
+        /// Table of contents for 20 ms of SILK wideband, one frame per packet.
+        const AUDIO_TOC: u8 = 0x08;
+        /// Samples one `AUDIO_TOC` packet decodes to at 48 kHz.
+        const PACKET_SAMPLES: u64 = 960;
+
+        /// `OpusHead` identification packet. Only the magic and `pre_skip`
+        /// matter to the parser; the rest is spec-shaped filler.
+        fn opus_head(pre_skip: u16) -> Vec<u8> {
+            let mut head = Vec::from(*b"OpusHead");
+            head.push(1); // version
+            head.push(1); // channel count
+            head.extend_from_slice(&pre_skip.to_le_bytes());
+            head.extend_from_slice(&48_000u32.to_le_bytes()); // input sample rate
+            head.extend_from_slice(&0u16.to_le_bytes()); // output gain
+            head.push(0); // channel mapping family
+            head
+        }
+
+        /// `OpusTags` comment packet with an empty vendor string and no
+        /// comments.
+        fn opus_tags() -> Vec<u8> {
+            let mut tags = Vec::from(*b"OpusTags");
+            tags.extend_from_slice(&0u32.to_le_bytes()); // vendor string length
+            tags.extend_from_slice(&0u32.to_le_bytes()); // user comment count
+            tags
+        }
+
+        /// An audio packet worth `PACKET_SAMPLES`.
+        fn audio_packet() -> Vec<u8> {
+            vec![AUDIO_TOC, 0x00, 0x00, 0x00]
+        }
+
+        /// One Ogg page with a segment table that really describes `packets`.
+        fn page(granule: u64, header_type: u8, packets: &[Vec<u8>]) -> Vec<u8> {
+            let mut table = Vec::new();
+            let mut body = Vec::new();
+            for packet in packets {
+                let mut remaining = packet.len();
+                while remaining >= 255 {
+                    table.push(255u8);
+                    remaining -= 255;
+                }
+                table.push(u8::try_from(remaining).expect("lacing value below 255"));
+                body.extend_from_slice(packet);
+            }
+            raw_page(granule, header_type, SERIAL, &table, &body)
+        }
+
+        /// A page with an arbitrary segment table, so tests can claim a body
+        /// length the buffer does not actually hold.
+        fn raw_page(
+            granule: u64,
+            header_type: u8,
+            serial: u32,
+            table: &[u8],
+            body: &[u8],
+        ) -> Vec<u8> {
+            let mut out = Vec::from(*b"OggS");
+            out.push(0); // stream structure version
+            out.push(header_type);
+            out.extend_from_slice(&granule.to_le_bytes());
+            out.extend_from_slice(&serial.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes()); // page sequence
+            out.extend_from_slice(&0u32.to_le_bytes()); // checksum
+            out.push(u8::try_from(table.len()).expect("segment count below 256"));
+            out.extend_from_slice(table);
+            out.extend_from_slice(body);
+            out
+        }
+
+        /// The two header pages every Opus stream opens with.
+        fn header_pages() -> Vec<u8> {
+            let mut bytes = page(0, BOS, &[opus_head(PRE_SKIP)]);
+            bytes.extend_from_slice(&page(0, 0, &[opus_tags()]));
+            bytes
+        }
+
+        /// A spec-shaped stream running `samples` of audio: `OpusHead` alone on
+        /// a beginning-of-stream page, then `OpusTags`, then audio. The final
+        /// page's granule trims the tail of its packet, which is how an encoder
+        /// expresses a length that does not land on a packet boundary.
+        fn stream(samples: u64) -> Vec<u8> {
+            let final_granule = samples + u64::from(PRE_SKIP);
+            let whole_packets = final_granule / PACKET_SAMPLES;
+            let packets: Vec<Vec<u8>> = (0..whole_packets).map(|_| audio_packet()).collect();
+
+            let mut bytes = header_pages();
+            bytes.extend_from_slice(&page(whole_packets * PACKET_SAMPLES, 0, &packets));
+            bytes.extend_from_slice(&page(final_granule, EOS, &[audio_packet()]));
+            bytes
+        }
+
+        // ---- the parse ----------------------------------------------------
+
+        #[test]
+        fn a_real_encoded_stream_measures_its_playback_length() {
+            assert!(
+                checksums_hold(VOICE_NOTE),
+                "the fixture must be a checksum-valid Ogg stream"
+            );
+            assert_eq!(opus_duration(VOICE_NOTE), Some(Duration::from_secs(1)));
+        }
+
+        #[test]
+        fn elapsed_time_is_measured_from_the_clip_start_not_the_timeline_origin() {
+            // A clip cropped out of a longer recording keeps the granule
+            // positions of its source, so the final granule is a timestamp
+            // rather than a sample count. One minute of origin must not become
+            // one minute of playback.
+            let origin = 60 * 48_000;
+            let cropped = rewrite_pages(VOICE_NOTE, None, origin);
+
+            assert!(
+                checksums_hold(&cropped),
+                "the shifted stream must stay checksum-valid"
+            );
+            assert_eq!(opus_duration(&cropped), opus_duration(VOICE_NOTE));
+            assert_eq!(opus_duration(&cropped), Some(Duration::from_secs(1)));
+        }
+
+        #[test]
+        fn a_lone_end_of_stream_audio_page_may_trim_below_its_packet_samples() {
+            // `opusenc` emits this for any clip under about a second: one audio
+            // page that also ends the stream, whose granule sits below the
+            // samples completing on it because the tail is trimmed. The origin
+            // is zero rather than something to derive by working backwards.
+            let trimmed = repaged_onto_one_audio_page(VOICE_NOTE, 0x04, 48_312);
+
+            assert!(checksums_hold(&trimmed), "the repaged stream stays valid");
+            assert_eq!(opus_duration(&trimmed), opus_duration(VOICE_NOTE));
+            assert_eq!(opus_duration(&trimmed), Some(Duration::from_secs(1)));
+        }
+
+        #[test]
+        fn chained_streams_with_distinct_serials_report_no_duration() {
+            // Concatenated logical streams each restart their own granule
+            // timeline, so no single duration describes the result.
+            let mut chained = VOICE_NOTE.to_vec();
+            chained.extend_from_slice(&rewrite_pages(VOICE_NOTE, Some(0x0bad_f00d), 0));
+
+            assert!(checksums_hold(&chained));
+            assert_eq!(opus_duration(&chained), None);
+        }
+
+        /// Kept apart from the distinct-serial case on purpose: with both in
+        /// one test the serial check answers first and this guard is never
+        /// the assertion that fires.
+        #[test]
+        fn a_chain_reusing_the_serial_is_still_a_chain() {
+            let mut chained = VOICE_NOTE.to_vec();
+            chained.extend_from_slice(VOICE_NOTE);
+
+            // Every page carries the opening stream's serial, so only the
+            // second stream's beginning-of-stream page marks the boundary.
+            assert!(checksums_hold(&chained));
+            assert_eq!(opus_duration(&chained), None);
+        }
+
+        #[test]
+        fn duration_spans_the_granule_positions_less_the_priming_samples() {
+            assert_eq!(
+                opus_duration(&stream(144_000)),
+                Some(Duration::from_secs(3))
+            );
+            assert_eq!(
+                opus_duration(&stream(72_000)),
+                Some(Duration::from_millis(1_500))
+            );
+            assert_eq!(opus_duration(&stream(720)), Some(Duration::from_millis(15)));
+        }
+
+        #[test]
+        fn a_length_between_milliseconds_lands_exactly() {
+            // A lone audio page holds 960 samples, 312 of which are priming:
+            // 648 samples, or 13.5 ms.
+            let mut bytes = header_pages();
+            bytes.extend_from_slice(&page(PACKET_SAMPLES, EOS, &[audio_packet()]));
+
+            assert_eq!(opus_duration(&bytes), Some(Duration::from_micros(13_500)));
+        }
+
+        #[test]
+        fn last_page_granule_wins() {
+            let mut bytes = header_pages();
+            bytes.extend_from_slice(&page(PACKET_SAMPLES, 0, &[audio_packet()]));
+            bytes.extend_from_slice(&page(96_312, 0, &[audio_packet()]));
+            bytes.extend_from_slice(&page(240_312, EOS, &[audio_packet()]));
+
+            assert_eq!(opus_duration(&bytes), Some(Duration::from_secs(5)));
+        }
+
+        #[test]
+        fn unknown_granule_pages_are_skipped_but_still_advance() {
+            let mut bytes = header_pages();
+            bytes.extend_from_slice(&page(PACKET_SAMPLES, 0, &[audio_packet()]));
+            // `u64::MAX` means "no granule for this page", not "zero length".
+            bytes.extend_from_slice(&page(u64::MAX, 0, &[audio_packet()]));
+            bytes.extend_from_slice(&page(48_312, EOS, &[audio_packet()]));
+
+            assert_eq!(opus_duration(&bytes), Some(Duration::from_secs(1)));
+        }
+
+        #[test]
+        fn empty_body_page_does_not_stall_the_walk() {
+            let mut bytes = header_pages();
+            bytes.extend_from_slice(&page(PACKET_SAMPLES, 0, &[audio_packet()]));
+            bytes.extend_from_slice(&page(u64::MAX, 0, &[]));
+            bytes.extend_from_slice(&raw_page(u64::MAX, 0, SERIAL, &[], b""));
+            bytes.extend_from_slice(&page(96_312, EOS, &[audio_packet()]));
+
+            assert_eq!(opus_duration(&bytes), Some(Duration::from_secs(2)));
+        }
+
+        #[test]
+        fn unreadable_streams_report_no_duration_instead_of_guessing() {
+            let valid = stream(144_000);
+
+            let mut short_header = Vec::from(*b"OggS");
+            short_header.extend_from_slice(&[0u8; 8]);
+
+            let mut table_overruns = header_pages();
+            table_overruns.extend_from_slice(&raw_page(48_312, 0, SERIAL, &[255], b"five!"));
+
+            let mut below_pre_skip = header_pages();
+            below_pre_skip.extend_from_slice(&page(PACKET_SAMPLES, 0, &[audio_packet()]));
+            below_pre_skip.extend_from_slice(&page(
+                u64::from(PRE_SKIP) - 1,
+                EOS,
+                &[audio_packet()],
+            ));
+
+            let mut head_too_short = page(0, BOS, &[opus_head(PRE_SKIP)[..9].to_vec()]);
+            head_too_short.extend_from_slice(&page(0, 0, &[opus_tags()]));
+            head_too_short.extend_from_slice(&page(48_312, EOS, &[audio_packet()]));
+
+            let mut opens_mid_packet = header_pages();
+            opens_mid_packet.extend_from_slice(&page(48_312, CONTINUED, &[audio_packet()]));
+
+            let mut first_audio_granule_unknown = header_pages();
+            first_audio_granule_unknown.extend_from_slice(&page(u64::MAX, 0, &[audio_packet()]));
+            first_audio_granule_unknown.extend_from_slice(&page(48_312, EOS, &[audio_packet()]));
+
+            let mut zero_frame_count = header_pages();
+            // Table-of-contents code 3 reads its frame count from the next
+            // byte, and a packet of no frames has no length.
+            zero_frame_count.extend_from_slice(&page(48_312, EOS, &[vec![AUDIO_TOC | 0x03, 0x00]]));
+
+            let mut packet_too_long = header_pages();
+            // 60 ms frames, 48 of them: four times what a packet may hold.
+            packet_too_long.extend_from_slice(&page(48_312, EOS, &[vec![0x1b, 48]]));
+
+            let mut audio_shares_the_tags_page = page(0, BOS, &[opus_head(PRE_SKIP)]);
+            audio_shares_the_tags_page.extend_from_slice(&page(
+                48_312,
+                EOS,
+                &[opus_tags(), audio_packet()],
+            ));
+
+            // The same trimmed page without the end-of-stream flag: a granule
+            // below the page's samples is only legal on a page ending the
+            // stream.
+            let trims_without_ending_the_stream =
+                repaged_onto_one_audio_page(VOICE_NOTE, 0, 48_312);
+            // Ending the stream does not license a granule below `pre_skip`:
+            // that would skip more samples than the stream contains.
+            let trimmed_below_pre_skip =
+                repaged_onto_one_audio_page(VOICE_NOTE, 0x04, u64::from(PRE_SKIP) - 1);
+
+            let mut head_shares_its_page = page(0, BOS, &[opus_head(PRE_SKIP), opus_tags()]);
+            head_shares_its_page.extend_from_slice(&page(48_312, EOS, &[audio_packet()]));
+
+            let mut not_beginning_of_stream = page(0, 0, &[opus_head(PRE_SKIP)]);
+            not_beginning_of_stream.extend_from_slice(&page(0, 0, &[opus_tags()]));
+            not_beginning_of_stream.extend_from_slice(&page(48_312, EOS, &[audio_packet()]));
+
+            let cases: [(&str, Vec<u8>); 20] = [
+                ("empty", Vec::new()),
+                ("garbage", b"not an ogg file, just some plain text".to_vec()),
+                ("header shorter than a page header", short_header),
+                ("truncated mid body", valid[..valid.len() - 3].to_vec()),
+                ("trailing junk after the last page", {
+                    let mut b = valid.clone();
+                    b.extend_from_slice(b"tail");
+                    b
+                }),
+                ("first packet is not OpusHead", {
+                    let mut b = page(0, BOS, &[b"VorbisHead padding bytes".to_vec()]);
+                    b.extend_from_slice(&page(48_312, EOS, &[audio_packet()]));
+                    b
+                }),
+                ("OpusHead truncated before pre_skip", head_too_short),
+                ("OpusHead sharing its page", head_shares_its_page),
+                (
+                    "audio sharing the OpusTags page",
+                    audio_shares_the_tags_page,
+                ),
+                (
+                    "first page not marked beginning-of-stream",
+                    not_beginning_of_stream,
+                ),
+                ("segment table claims more than exists", table_overruns),
+                ("span shorter than pre_skip", below_pre_skip),
+                (
+                    "granule below the page's samples without ending the stream",
+                    trims_without_ending_the_stream,
+                ),
+                (
+                    "end-of-stream granule below pre_skip",
+                    trimmed_below_pre_skip,
+                ),
+                ("first audio page opens mid-packet", opens_mid_packet),
+                (
+                    "first audio page has no granule",
+                    first_audio_granule_unknown,
+                ),
+                ("packet claiming no frames", zero_frame_count),
+                ("packet claiming more than 120 ms", packet_too_long),
+                (
+                    "every granule unknown",
+                    page(u64::MAX, BOS, &[opus_head(PRE_SKIP)]),
+                ),
+                ("header pages but no audio", header_pages()),
+            ];
+
+            for (label, bytes) in cases {
+                assert_eq!(
+                    opus_duration(&bytes),
+                    None,
+                    "{label} must not yield a duration"
+                );
+            }
+        }
+
+        // ---- the event that ships -----------------------------------------
+
+        fn voice_attachment(data: Vec<u8>) -> MediaAttachment {
+            MediaAttachment {
+                file_name: "voice.ogg".to_string(),
+                data,
+                mime_type: Some("audio/ogg".to_string()),
+                marker: None,
+            }
+        }
+
+        fn info_duration(info: AttachmentInfo) -> Option<Duration> {
+            match info {
+                AttachmentInfo::Audio(info) | AttachmentInfo::Voice(info) => info.duration,
+                _ => panic!("unexpected attachment info kind {info:?}"),
+            }
+        }
+
+        /// The voice arm of `attachment_info_for` is what the SDK send path
+        /// hands to `send_attachment`, so the measured length has to land here.
+        #[test]
+        fn voice_attachment_info_reports_the_measured_length() {
+            let att = voice_attachment(VOICE_NOTE.to_vec());
+            let mime = super::super::outbound::attachment_mime(&att);
+
+            let config = attachment_config_for(&att, AttachmentKind::Voice, &mime, None);
+            let info = config.info.expect("attachment info is populated");
+
+            assert!(matches!(info, AttachmentInfo::Voice(_)));
+            assert_eq!(info_duration(info), Some(Duration::from_secs(1)));
+        }
+
+        #[test]
+        fn unmeasurable_voice_attachment_keeps_the_zero_fallback() {
+            let att = voice_attachment(b"OggS-fake-opus-payload".to_vec());
+            let mime = super::super::outbound::attachment_mime(&att);
+
+            let config = attachment_config_for(&att, AttachmentKind::Voice, &mime, None);
+            let info = config.info.expect("attachment info is populated");
+
+            // Still `Some`: the SDK only emits `org.matrix.msc1767.audio` when
+            // duration and waveform are both present.
+            assert_eq!(info_duration(info), Some(Duration::ZERO));
+        }
+
+        /// Voice attachments go out through the SDK's shared attachment path,
+        /// with `AttachmentInfo::Voice` carrying the measured length, so the
+        /// proof belongs on the event that reaches the homeserver: both
+        /// duration fields must carry the clip's length, next to the
+        /// `org.matrix.msc3245.voice` flag that marks it a voice note.
+        #[tokio::test]
+        async fn the_sent_event_carries_the_measured_length() {
+            let matrix = MatrixMockServer::new().await;
+            let client = matrix.client_builder().build().await;
+            matrix.mock_room_state_encryption().plain().mount().await;
+            let room = matrix
+                .sync_joined_room(&client, room_id!("!room:localhost"))
+                .await;
+
+            matrix
+                .mock_authenticated_media_config()
+                .ok_default()
+                .mount()
+                .await;
+            matrix
+                .mock_upload()
+                .ok(mxc_uri!("mxc://localhost/voicenote"))
+                .mount()
+                .await;
+            matrix
+                .mock_room_send()
+                .ok(event_id!("$voicenote"))
+                .expect(1)
+                .mount()
+                .await;
+
+            let att = voice_attachment(VOICE_NOTE.to_vec());
+            upload_attachment(&room, &att, AttachmentKind::Voice, None)
+                .await
+                .expect("the voice note is sent");
+
+            let sent = matrix
+                .server()
+                .received_requests()
+                .await
+                .expect("the mock server records requests")
+                .into_iter()
+                .filter(|req| req.url.path().contains("/send/"))
+                .map(|req| req.body_json::<serde_json::Value>().expect("a JSON event"))
+                .next_back()
+                .expect("the voice event reached the homeserver");
+
+            assert_eq!(sent["msgtype"], serde_json::json!("m.audio"));
+            assert!(sent.get("org.matrix.msc3245.voice").is_some());
+            assert_eq!(sent["info"]["duration"], serde_json::json!(1_000));
+            assert_eq!(
+                sent["org.matrix.msc1767.audio"]["duration"],
+                serde_json::json!(1_000)
+            );
+        }
+
+        #[test]
+        fn the_fixture_is_the_length_the_tests_assert() {
+            // Guards the fixture against being replaced by a clip of another
+            // length without the expectations moving with it.
+            assert_eq!(
+                opus_duration(VOICE_NOTE),
+                Some(Duration::new(
+                    VOICE_NOTE_SAMPLES / 48_000,
+                    u32::try_from((VOICE_NOTE_SAMPLES % 48_000) * 1_000_000_000 / 48_000)
+                        .expect("a remainder below one second")
+                ))
             );
         }
     }

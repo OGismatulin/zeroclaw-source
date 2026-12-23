@@ -103,6 +103,7 @@ impl ModelProvider for CapturingCompactionModelProvider {
                     input_tokens: Some(120),
                     output_tokens: Some(30),
                     cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
                 }),
                 reasoning_content: None,
             });
@@ -121,6 +122,7 @@ impl ModelProvider for CapturingCompactionModelProvider {
                 input_tokens: Some(input_tokens),
                 output_tokens: Some(50),
                 cached_input_tokens: None,
+                cache_creation_input_tokens: None,
             }
         });
 
@@ -177,6 +179,7 @@ fn compaction_test_delegate(
                 mode: DelegationMode::Allow,
             },
             allowed_tools: vec!["echo_tool".to_string()],
+            auto_approve: vec!["echo_tool".to_string()],
             ..Default::default()
         },
     );
@@ -439,6 +442,7 @@ async fn delegate_compaction_preserves_multi_tool_text_utf8_images_exempt_and_re
         model_provider: &provider,
         provider_name: "test",
         model: "test-model",
+        dispatch_model: "test-model",
         temperature: None,
     };
 
@@ -604,6 +608,7 @@ async fn delegate_compaction_cancellation_fallback_and_cost_metering() {
                     input_tokens: Some(333),
                     output_tokens: Some(77),
                     cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
                 }),
                 reasoning_content: None,
             })
@@ -640,6 +645,7 @@ async fn delegate_compaction_cancellation_fallback_and_cost_metering() {
         model_provider: &slow_provider,
         provider_name: "custom",
         model: "m",
+        dispatch_model: "m",
         temperature: None,
     };
     let token = CancellationToken::new();
@@ -672,6 +678,7 @@ async fn delegate_compaction_cancellation_fallback_and_cost_metering() {
         model_provider: &err_provider,
         provider_name: "custom",
         model: "m",
+        dispatch_model: "m",
         temperature: None,
     };
     let mut err_history = make_history();
@@ -711,6 +718,7 @@ async fn delegate_compaction_cancellation_fallback_and_cost_metering() {
         model_provider: &metered_provider,
         provider_name: "custom",
         model: "m",
+        dispatch_model: "m",
         temperature: None,
     };
     let mut metered_history = make_history();
@@ -764,6 +772,7 @@ async fn delegate_control_rejects_incompatible_canonical_mirror() {
                 model_provider: &provider,
                 provider_name: "test",
                 model: "m",
+                dispatch_model: "m",
                 temperature: None,
             },
             ResolvedIo {
@@ -777,6 +786,7 @@ async fn delegate_control_rejects_incompatible_canonical_mirror() {
                 activated_tools: None,
                 model_switch_callback: None,
                 receipt_generator: None,
+                security: None,
             },
             ResolvedRuntimeKnobs {
                 max_tool_iterations: 5,
@@ -786,12 +796,20 @@ async fn delegate_control_rejects_incompatible_canonical_mirror() {
                 strict_tool_parsing: false,
                 parallel_tools: false,
                 max_tool_result_chars: 1000,
-                context_token_budget: 10_000,
+                keep_tool_context_turns: usize::MAX,
+                context_limits: zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(
+                    10_000,
+                ),
+                context_limits_resolver: None,
                 knobs: &knobs,
             },
         ),
+        served_route_sink: None,
+        capability_binding: None,
         final_response_min_chars: None,
         history: &mut history,
+        history_has_trim_breadcrumb: &mut false,
+        injected_memory_preamble: &mut None,
         channel_name: "delegate",
         channel_reply_target: None,
         cancellation_token: None,
@@ -942,6 +960,7 @@ async fn delegate_final_failure_empty_and_long_tool_timeout_remain_failed() {
                     input_tokens: Some(100),
                     output_tokens: Some(10),
                     cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
                 }),
                 reasoning_content: None,
             })

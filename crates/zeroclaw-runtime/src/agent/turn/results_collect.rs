@@ -2,10 +2,7 @@
 //! feed the pattern-based loop detector, and run the time-gated
 //! identical-output abort.
 
-use crate::agent::history::{
-    append_or_merge_system_message, canonicalize_tool_result_media_markers_for,
-    truncate_tool_result,
-};
+use crate::agent::history::{append_or_merge_system_message, truncate_tool_result_with_metadata};
 use crate::agent::loop_detector::LoopDetector;
 use crate::agent::tool_execution::ToolExecutionOutcome;
 use anyhow::Result;
@@ -13,6 +10,8 @@ use std::collections::HashSet;
 use std::fmt::Write;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use zeroclaw_api::media::RenderedMarker;
+use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode};
 use zeroclaw_config::schema::PacingConfig;
 use zeroclaw_providers::ChatMessage;
 use zeroclaw_tool_call_parser::ParsedToolCall;
@@ -57,11 +56,24 @@ fn is_wait_poll_call(tool: &str, args: &serde_json::Value) -> bool {
     }
 }
 
+/// One tool result of a round as it reaches history: the call id, the
+/// verbatim model-facing text, and the attachments the tool declared for it.
+/// Nothing is inferred from the text: a bare image path a tool printed is
+/// text, not an attachment — the attachment-identity boundary, nothing in
+/// tool text promoted unless the tool declared it.
+#[derive(Debug, Clone)]
+pub(crate) struct ToolRoundResult {
+    pub(crate) tool_call_id: Option<String>,
+    pub(crate) output: String,
+    pub(crate) attachments: Vec<RenderedMarker>,
+}
+
 /// One round's collected tool results.
 pub(crate) struct CollectedResults {
-    /// Per-call `(tool_call_id, output)` so native-mode history can emit one
-    /// `role=tool` message per call with the correct ID.
-    pub(crate) individual_results: Vec<(Option<String>, String)>,
+    /// Per-call results so native-mode history can emit one `role=tool`
+    /// message per call with the correct ID, and prompt-mode history can
+    /// aggregate the round's attachments into one count header.
+    pub(crate) individual_results: Vec<ToolRoundResult>,
     /// XML `<tool_result>` blocks for prompt-mode history.
     pub(crate) tool_results: String,
     /// Concatenated non-ignored outputs feeding the identical-output hash.
@@ -69,6 +81,11 @@ pub(crate) struct CollectedResults {
     pub(crate) loop_error: Option<anyhow::Error>,
 }
 
+/// Collect this round's tool results (upstream loop body, results-collection
+/// section): feed the loop detector (Warning/Block append system messages;
+/// Break returns `loop_error`), resolve each result's attachments (the tool's declarations
+/// alone), truncate, append receipts, and build the per-call and XML result
+/// forms.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_tool_results(
     ordered_results: Vec<Option<(String, Option<String>, ToolExecutionOutcome)>>,
@@ -83,7 +100,7 @@ pub(crate) fn collect_tool_results(
     turn_id: &str,
 ) -> Result<CollectedResults> {
     let mut tool_results = String::new();
-    let mut individual_results: Vec<(Option<String>, String)> = Vec::new();
+    let mut individual_results: Vec<ToolRoundResult> = Vec::new();
     let mut detection_relevant_output = String::new();
     let mut loop_error = None;
     // Use enumerate *before* filter_map so result_index stays aligned with
@@ -180,7 +197,11 @@ pub(crate) fn collect_tool_results(
                         "loop_detector_circuit_breaker"
                     );
                     loop_error.get_or_insert_with(|| {
-                        anyhow::Error::msg(format!("Agent loop aborted by loop detector: {msg}"))
+                        TurnStop::close_out(
+                            TurnStopCode::LoopDetector,
+                            format!("Agent loop aborted by loop detector: {msg}"),
+                        )
+                        .into()
                     });
                 }
             }
@@ -201,9 +222,28 @@ pub(crate) fn collect_tool_results(
             loop_detector.record_wait(&tool_name, args, &outcome.output);
         }
 
-        let canonical_output =
-            canonicalize_tool_result_media_markers_for(&tool_name, &outcome.output);
-        let mut result_output = truncate_tool_result(&canonical_output, max_tool_result_chars);
+        // Attachments are the tool's declarations alone: nothing in the
+        // output text is promoted, so a shell result that prints an image
+        // path stays text and attaches nothing.
+        let attachments = outcome.attachments.clone();
+        let truncation = truncate_tool_result_with_metadata(&outcome.output, max_tool_result_chars);
+        if truncation.was_truncated() {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_category(::zeroclaw_log::EventCategory::Tool)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({
+                        "tool_call_id": tool_call_id,
+                        "original_bytes": truncation.original_bytes,
+                        "retained_bytes": truncation.retained_bytes,
+                        "elided_bytes": truncation.elided_bytes,
+                        "limit_bytes": max_tool_result_chars,
+                    })),
+                "tool_result_truncated"
+            );
+        }
+        let mut result_output = truncation.output;
         // Append HMAC receipt to tool result when receipts are enabled
         if let Some(ref receipt) = outcome.receipt {
             ::zeroclaw_log::record!(
@@ -220,7 +260,11 @@ pub(crate) fn collect_tool_results(
                 v.push(format!("{tool_name}: {receipt}"));
             }
         }
-        individual_results.push((tool_call_id, result_output.clone()));
+        individual_results.push(ToolRoundResult {
+            tool_call_id,
+            output: result_output.clone(),
+            attachments,
+        });
         let _ = writeln!(
             tool_results,
             "<tool_result name=\"{}\">\n{}\n</tool_result>",
@@ -283,10 +327,14 @@ pub(crate) fn check_identical_output_abort(
                     })),
                 "tool_loop_identical_output_abort"
             );
-            anyhow::bail!(
-                "Agent loop aborted: identical tool output detected {} consecutive times",
-                *consecutive_identical_outputs
-            );
+            return Err(TurnStop::close_out(
+                TurnStopCode::IdenticalOutput,
+                format!(
+                    "Agent loop aborted: identical tool output detected {} consecutive times",
+                    *consecutive_identical_outputs
+                ),
+            )
+            .into());
         }
     }
     Ok(())
@@ -296,6 +344,7 @@ pub(crate) fn check_identical_output_abort(
 mod tests {
     use super::*;
     use crate::agent::loop_detector::LoopDetectorConfig;
+    use zeroclaw_api::turn_stop::turn_stop;
 
     const RATE_LIMIT_ERR: &str = "Rate limit exceeded: too many actions in the last hour";
 
@@ -391,6 +440,7 @@ mod tests {
             error_reason: None,
             duration: std::time::Duration::from_secs(0),
             receipt: None,
+            attachments: Vec::new(),
         };
         let ordered = vec![Some((tool.to_string(), Some("id".to_string()), outcome))];
         let mut history = Vec::new();
@@ -545,26 +595,24 @@ mod tests {
     }
 
     #[test]
-    fn a_real_identical_result_loop_still_breaks() {
+    fn a_real_identical_result_loop_is_still_blocked() {
         let mut det = detector();
-        let mut bailed = false;
+        let mut verdict = crate::agent::loop_detector::LoopDetectionResult::Ok;
         for i in 0..8 {
             // real work: shell with a non-sleep command, DIFFERENT args each
             // round, IDENTICAL output -> detect_no_progress must fire.
-            let r = run_round(
-                &mut det,
+            verdict = det.record(
                 "shell",
-                serde_json::json!({"command": format!("ls /x/{i}")}),
+                &serde_json::json!({"command": format!("ls /x/{i}")}),
                 "same output",
             );
-            if r.is_err() {
-                bailed = true;
-                break;
-            }
         }
         assert!(
-            bailed,
-            "real no-progress loop must still trip the circuit breaker"
+            matches!(
+                verdict,
+                crate::agent::loop_detector::LoopDetectionResult::Block(_)
+            ),
+            "real no-progress loop must still be blocked"
         );
     }
 
@@ -581,13 +629,19 @@ mod tests {
             duration: Duration::from_millis(1),
             receipt: None,
             output_data: None,
+            attachments: Vec::new(),
         }
     }
 
     /// Run one results-collection pass over `n` `file_read` calls that each use
     /// different args but return an identical `output` string, with the given
     /// `success` flag.
-    fn run(n: usize, output: &str, success: bool) -> Result<CollectedResults> {
+    fn run_with_limit(
+        n: usize,
+        output: &str,
+        success: bool,
+        max_tool_result_chars: usize,
+    ) -> Result<(CollectedResults, Vec<ChatMessage>)> {
         // Historical no-progress threshold (5) so `run(8, ...)` still trips the
         // breaker after the production default was raised to 8.
         let mut detector = LoopDetector::new(LoopDetectorConfig {
@@ -611,23 +665,74 @@ mod tests {
                 outcome(output, success),
             )));
         }
-        let results = collect_tool_results(
+        let mut collected = collect_tool_results(
             ordered,
             &tool_calls,
             &mut history,
             &mut detector,
             &ignore,
-            10_000,
+            max_tool_result_chars,
             None,
             "test-model",
             0,
             "turn-test",
         )?;
-        if let Some(error) = results.loop_error {
-            Err(error)
-        } else {
-            Ok(results)
+        match collected.loop_error.take() {
+            Some(error) => Err(error),
+            None => Ok((collected, history)),
         }
+    }
+
+    fn run(n: usize, output: &str, success: bool) -> Result<(CollectedResults, Vec<ChatMessage>)> {
+        run_with_limit(n, output, success, 10_000)
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn truncation_emits_content_free_measurements() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+
+        while rx.try_recv().is_ok() {}
+        run_with_limit(1, &"x".repeat(100), true, 30).unwrap();
+
+        let record = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                match rx.recv().await {
+                    Ok(value)
+                        if value.get("message").and_then(|v| v.as_str())
+                            == Some("tool_result_truncated") =>
+                    {
+                        break value;
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        panic!("broadcast closed before truncation record arrived")
+                    }
+                }
+            }
+        })
+        .await
+        .expect("truncation record should arrive");
+
+        let attrs = record.get("attributes").expect("record carries attributes");
+        assert_eq!(
+            attrs.get("original_bytes").and_then(|v| v.as_u64()),
+            Some(100)
+        );
+        assert_eq!(
+            attrs.get("retained_bytes").and_then(|v| v.as_u64()),
+            Some(30)
+        );
+        assert_eq!(attrs.get("elided_bytes").and_then(|v| v.as_u64()), Some(70));
+        assert_eq!(attrs.get("limit_bytes").and_then(|v| v.as_u64()), Some(30));
+
+        assert!(
+            attrs.get("output").is_none(),
+            "logs must not retain tool output"
+        );
     }
 
     #[test]
@@ -637,17 +742,6 @@ mod tests {
         // "no progress" exploration loop. Regression for the circuit breaker
         // firing on `file_read` "called N times ... identical results".
         assert!(run(8, RATE_LIMIT_ERR, false).is_ok());
-    }
-
-    #[test]
-    fn successful_identical_results_still_trip_no_progress_breaker() {
-        // Identical *successful* output across different args is the genuine
-        // stuck-loop signaland must still hard-abort the turn.
-        let err = match run(8, "byte-identical successful output", true) {
-            Ok(_) => panic!("expected the no-progress circuit breaker to abort the turn"),
-            Err(e) => e.to_string(),
-        };
-        assert!(err.contains("loop detector"), "got: {err}");
     }
 
     #[test]
@@ -761,6 +855,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn successful_identical_results_block_but_do_not_abort_the_turn() {
+        // Identical *successful* output across different args is ambiguous —
+        // empty search results and idempotent reads look exactly like this — so
+        // the detector blocks and feeds the model a system message, but the turn
+        // survives. A genuinely stuck agent still ends at max_tool_iterations.
+        let (_, history) = run(8, "byte-identical successful output", true)
+            .expect("no-progress must not abort the turn");
+        let blocked = history
+            .iter()
+            .filter(|m| m.content.contains("[Loop Detection — BLOCKED]"))
+            .count();
+        assert!(
+            blocked > 0,
+            "expected a BLOCKED system message, got history: {history:?}"
+        );
+    }
+
+    #[test]
+    fn no_progress_never_aborts_however_long_it_runs() {
+        // The Block cap holds well past the old Break threshold.
+        assert!(run(20, "identical successful output", true).is_ok());
+    }
+
     fn run_hash_path(n: usize, output: &str, success: bool) -> Result<()> {
         // `Some(0)` => loop detection active immediately (`elapsed() >= 0s`).
         let pacing = PacingConfig {
@@ -816,5 +934,119 @@ mod tests {
     #[test]
     fn failed_identical_outputs_do_not_trip_hash_based_abort() {
         assert!(run_hash_path(8, RATE_LIMIT_ERR, false).is_ok());
+    }
+
+    #[test]
+    fn shell_result_printing_an_image_path_declares_no_attachments() {
+        // The attachment-identity boundary: nothing in a tool's output is
+        // promoted to an attachment unless the tool declared it. A shell
+        // result from `cat source.txt` that prints one existing PNG path
+        // stays verbatim text with zero attachments.
+        let temp = tempfile::tempdir().unwrap();
+        let image = temp.path().join("quoted.png");
+        std::fs::write(&image, [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n']).unwrap();
+        let output = format!("source example: {}", image.display());
+
+        let mut detector = LoopDetector::new(LoopDetectorConfig::default());
+        let ignore: HashSet<&str> = HashSet::new();
+        let mut history: Vec<ChatMessage> = Vec::new();
+        let tool_calls = vec![ParsedToolCall {
+            name: "shell".to_string(),
+            arguments: serde_json::json!({ "command": "cat source.txt" }),
+            tool_call_id: None,
+        }];
+        let ordered = vec![Some(("shell".to_string(), None, outcome(&output, true)))];
+        let collected = collect_tool_results(
+            ordered,
+            &tool_calls,
+            &mut history,
+            &mut detector,
+            &ignore,
+            10_000,
+            None,
+            "test-model",
+            0,
+            "turn-test",
+        )
+        .unwrap();
+
+        assert_eq!(collected.individual_results.len(), 1);
+        let result = &collected.individual_results[0];
+        assert!(
+            result.attachments.is_empty(),
+            "a bare image path in tool text must not become an attachment"
+        );
+        assert_eq!(result.output, output, "the tool text stays verbatim");
+        assert!(
+            collected
+                .tool_results
+                .contains(&image.display().to_string()),
+            "the path stays visible to the model as text"
+        );
+    }
+
+    #[test]
+    fn loop_detector_break_carries_a_typed_stop() {
+        // Identical tool + identical args is the unambiguous pattern; it still
+        // breaks, and the bail now carries its code.
+        let mut detector = LoopDetector::new(LoopDetectorConfig::default());
+        let ignore: HashSet<&str> = HashSet::new();
+        let mut history: Vec<ChatMessage> = Vec::new();
+        let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
+        let mut ordered: Vec<Option<(String, Option<String>, ToolExecutionOutcome)>> = Vec::new();
+        for _ in 0..6 {
+            tool_calls.push(ParsedToolCall {
+                name: "shell".to_string(),
+                arguments: serde_json::json!({ "command": "ls" }),
+                tool_call_id: None,
+            });
+            ordered.push(Some(("shell".to_string(), None, outcome("same", true))));
+        }
+        let err = collect_tool_results(
+            ordered,
+            &tool_calls,
+            &mut history,
+            &mut detector,
+            &ignore,
+            10_000,
+            None,
+            "test-model",
+            0,
+            "turn-test",
+        );
+        let err = err
+            .expect("collection keeps the round's results")
+            .loop_error
+            .expect("identical tool+args must break the turn");
+
+        assert_eq!(
+            turn_stop(&err).expect("break must be typed").code,
+            TurnStopCode::LoopDetector
+        );
+        assert!(
+            err.to_string()
+                .starts_with("Agent loop aborted by loop detector:"),
+            "the message must not change: {err}"
+        );
+    }
+
+    #[test]
+    fn identical_output_abort_carries_a_typed_stop() {
+        let err = run_hash_path(8, "byte-identical successful output", true)
+            .expect_err("identical successful output must abort");
+        assert_eq!(
+            turn_stop(&err).expect("abort must be typed").code,
+            TurnStopCode::IdenticalOutput
+        );
+        assert!(
+            err.to_string()
+                .starts_with("Agent loop aborted: identical tool output detected"),
+            "the message must not change: {err}"
+        );
+    }
+
+    #[test]
+    fn a_plain_error_stays_untyped_for_the_string_fallback() {
+        assert!(turn_stop(&anyhow::Error::msg("upstream returned 500")).is_none());
     }
 }

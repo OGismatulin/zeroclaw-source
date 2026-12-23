@@ -365,9 +365,9 @@ class DailyAuditIssueContractTest(unittest.TestCase):
         )
         scan = step(workflow, "Run advisory scan")
         self.assertIn("        continue-on-error: true\n", scan)
-        self.assertIn(
-            "cargo deny check advisories 2>&1 | tee /tmp/advisory-output.txt", scan
-        )
+        self.assertIn("cargo deny check advisories || scan_exit_code=1\n", scan)
+        self.assertIn("cargo audit || scan_exit_code=1\n", scan)
+        self.assertIn("} 2>&1 | tee /tmp/advisory-output.txt\n", scan)
         self.assertIn('exit "${PIPESTATUS[0]}"', scan)
         script = propagate.split("        run: |\n", 1)[1]
         script = "\n".join(line[10:] for line in script.splitlines())

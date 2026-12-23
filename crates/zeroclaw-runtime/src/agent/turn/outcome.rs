@@ -1,15 +1,36 @@
 //! Turn-loop control-flow outcomes: cancellation and model-switch errors.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 /// Callback type for checking if model has been switched during tool execution.
 /// Returns Some((model_provider, model)) if a switch was requested, None otherwise.
 pub type ModelSwitchCallback = Arc<Mutex<Option<(String, String)>>>;
 
+/// The provider/model and resolved limits that actually served the most recent
+/// LLM call in a tool loop. Written every dispatching iteration so the last
+/// value is the FINAL serving route — including a per-call vision switch that
+/// differs from the turn's selected text route.
+#[derive(Clone, Debug)]
+pub struct ServedRoute {
+    pub provider_name: String,
+    pub model: String,
+    pub context_limits: zeroclaw_config::schema::ResolvedContextLimits,
+}
+
+/// Shared sink a caller hands the loop to observe the final serving route.
+/// `None` on paths that do not return serving-route metadata (tests, sub-turns).
+pub type ServedRouteSink = Arc<Mutex<Option<ServedRoute>>>;
+
 tokio::task_local! {
     /// Pending model switch for one active tool loop. The loop owns this state;
     /// tools only borrow the current task-local handle while they execute.
     static MODEL_SWITCH_REQUEST: ModelSwitchCallback;
+
+    /// Provider profiles that a model-issued switch may target in this tool
+    /// loop. This is separate from the general provider-attempt scope so
+    /// unrelated tools keep their own network and provider policies.
+    static MODEL_SWITCH_PROVIDER_ALLOWLIST: Option<Arc<HashSet<String>>>;
 }
 
 pub(crate) fn current_model_switch_state() -> anyhow::Result<ModelSwitchCallback> {
@@ -23,6 +44,26 @@ where
     F: std::future::Future,
 {
     MODEL_SWITCH_REQUEST.scope(state, future).await
+}
+
+pub(crate) fn model_switch_provider_allowed(provider_ref: &str) -> bool {
+    MODEL_SWITCH_PROVIDER_ALLOWLIST
+        .try_with(|allowed| {
+            allowed
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(provider_ref))
+        })
+        .unwrap_or(true)
+}
+
+pub(crate) async fn scope_model_switch_provider_allowlist<F>(
+    allowed: Option<Arc<HashSet<String>>>,
+    future: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    MODEL_SWITCH_PROVIDER_ALLOWLIST.scope(allowed, future).await
 }
 
 #[derive(Debug)]
@@ -40,6 +81,92 @@ pub fn is_tool_loop_cancelled(err: &anyhow::Error) -> bool {
     err.chain().any(|source| source.is::<ToolLoopCancelled>())
 }
 
+/// The provider repeatedly emitted malformed internal tool-call protocol.
+///
+/// This is a semantic turn failure: the transport completed, but the requested
+/// tool work could not be parsed and therefore was not executed.
+#[derive(Debug)]
+pub struct MalformedToolProtocolExhausted;
+
+impl std::fmt::Display for MalformedToolProtocolExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("provider exhausted malformed tool-protocol retries")
+    }
+}
+
+impl std::error::Error for MalformedToolProtocolExhausted {}
+
+/// The complete provider-facing request cannot fit the active model's capacity.
+#[derive(Debug)]
+pub struct ContextWindowExceeded {
+    /// The count the refusal was decided on: the raw estimate, scaled up by
+    /// the calibration ratio when provider-reported usage supplied one.
+    pub estimated_tokens: usize,
+    pub model_context_window: usize,
+    /// The same request's raw estimate, before calibration. The shares below
+    /// are parts of this total, never of `estimated_tokens`.
+    pub raw_estimated_tokens: usize,
+    /// Raw estimate of the leading system messages' share of the request.
+    pub system_tokens: usize,
+    /// Raw estimate of the native tool schemas' share of the request; `0`
+    /// when the request carried no native tools.
+    pub tool_schema_tokens: usize,
+}
+
+impl ContextWindowExceeded {
+    /// Operator-facing account of what filled the window.
+    ///
+    /// The `Display` text is the localized user-facing remediation and
+    /// deliberately carries no numbers, which left the operator's own log line
+    /// empty: the one place the cause should be recoverable said nothing.
+    ///
+    /// Every share is in raw-estimate units and the conversation share is the
+    /// remainder of the raw total. Calibration against provider-reported usage
+    /// is shown as its own term instead of being folded into any share: folded
+    /// into the conversation, a 2x correction on a schema-heavy request would
+    /// report a long conversation and point the operator at the wrong fix.
+    #[must_use]
+    pub fn breakdown(&self) -> String {
+        let conversation = self
+            .raw_estimated_tokens
+            .saturating_sub(self.system_tokens)
+            .saturating_sub(self.tool_schema_tokens);
+        let calibration = self
+            .estimated_tokens
+            .saturating_sub(self.raw_estimated_tokens);
+        let calibration = if calibration > 0 {
+            format!(", calibration +{calibration}")
+        } else {
+            String::new()
+        };
+        format!(
+            "context window exceeded: ~{} tokens against a {}-token window \
+             (system prompt ~{}, tool schemas ~{}, conversation ~{}{}); request not sent",
+            self.estimated_tokens,
+            self.model_context_window,
+            self.system_tokens,
+            self.tool_schema_tokens,
+            conversation,
+            calibration,
+        )
+    }
+}
+
+impl std::fmt::Display for ContextWindowExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&crate::i18n::get_required_cli_string(
+            "turn-context-window-exceeded-error",
+        ))
+    }
+}
+
+impl std::error::Error for ContextWindowExceeded {}
+
+pub fn context_window_exceeded_from_error(err: &anyhow::Error) -> Option<&ContextWindowExceeded> {
+    err.chain()
+        .find_map(|source| source.downcast_ref::<ContextWindowExceeded>())
+}
+
 #[derive(Debug)]
 pub(crate) struct StreamInterruptedAfterOutput {
     pub(crate) partial_text: String,
@@ -55,29 +182,6 @@ impl std::fmt::Display for StreamInterruptedAfterOutput {
 }
 
 impl std::error::Error for StreamInterruptedAfterOutput {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.cause)
-    }
-}
-
-/// A transport stream failure before user-visible output. The cumulative usage
-/// snapshot is retained so Reliable recovery can bill the exact selected
-/// stream attempt once.
-#[derive(Debug)]
-pub(crate) struct StreamErrorWithUsage {
-    pub(crate) message: String,
-    pub(crate) usage: Option<zeroclaw_providers::traits::TokenUsage>,
-    pub(crate) replay_safe: bool,
-    pub(crate) cause: zeroclaw_providers::ReliableProviderTerminalFailure,
-}
-
-impl std::fmt::Display for StreamErrorWithUsage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for StreamErrorWithUsage {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.cause)
     }
@@ -237,6 +341,16 @@ fn terminal_completion_error_message_with_renderer(
     agent_name: Option<&str>,
     render: CliStringRenderer,
 ) -> Option<String> {
+    if context_window_exceeded_from_error(err).is_some() {
+        return Some(render("turn-context-window-exceeded-error", &[]));
+    }
+    // A refusal that is still the final cause sits beneath Reliable's
+    // envelopes; it needs safety-specific guidance rather than the generic
+    // provider-failure projection. A later non-refusal failure replaces it as
+    // the final cause and keeps the generic projection below.
+    if zeroclaw_providers::model_refusal_from_error(err).is_some() {
+        return Some(render("cli-agent-error-provider-refusal", &[]));
+    }
     if let Some(failure) = err.chain().find_map(|source| {
         source.downcast_ref::<zeroclaw_providers::ReliableProviderTerminalFailure>()
     }) {
@@ -249,13 +363,19 @@ fn terminal_completion_error_message_with_renderer(
             agent_name, render,
         ));
     }
+    if err
+        .chain()
+        .any(|source| source.is::<MalformedToolProtocolExhausted>())
+    {
+        return Some(render("channel-runtime-malformed-tool-output", &[]));
+    }
     err.chain()
         .any(|source| source.is::<StreamPreExecutedToolsWithoutFinalResponse>())
         .then(|| pre_executed_tools_without_final_response_message(agent_name, render))
 }
 
 #[cfg(test)]
-fn terminal_completion_error_message_in_english(
+pub(crate) fn terminal_completion_error_message_in_english(
     err: &anyhow::Error,
     agent_name: Option<&str>,
 ) -> Option<String> {
@@ -264,6 +384,39 @@ fn terminal_completion_error_message_in_english(
         agent_name,
         crate::i18n::get_english_cli_string_with_args,
     )
+}
+
+/// Render a safeguard fallback as display-only text at a runtime delivery
+/// boundary. The provider-owned notice is the canonical accepted-route fact;
+/// this helper only resolves its localized presentation when a caller needs a
+/// text surface (direct Agent, CLI, RPC, or ACP).
+pub fn append_safeguard_fallback_notice(
+    mut response: String,
+    notice: Option<&zeroclaw_providers::SafeguardFallbackNotice>,
+) -> String {
+    let Some(notice) = notice else {
+        return response;
+    };
+    let key = match notice.kind {
+        zeroclaw_providers::SafeguardFallbackKind::ServerSide => {
+            "channel-runtime-safeguard-footer-server"
+        }
+        zeroclaw_providers::SafeguardFallbackKind::ClientSide => {
+            "channel-runtime-safeguard-footer-client"
+        }
+        zeroclaw_providers::SafeguardFallbackKind::ClientAndServer => {
+            "channel-runtime-safeguard-footer-client-server"
+        }
+    };
+    response.push_str("\n\n---\n");
+    response.push_str(&crate::i18n::get_required_cli_string_with_args(
+        key,
+        &[
+            ("requested", notice.requested_model.as_str()),
+            ("served", notice.served_model.as_str()),
+        ],
+    ));
+    response
 }
 
 #[derive(Debug)]
@@ -345,6 +498,26 @@ impl std::fmt::Display for ModelSwitchRequested {
 
 impl std::error::Error for ModelSwitchRequested {}
 
+/// A loop running with `LoopKnobs::yield_to_steering` stopped after a tool
+/// round because steering is waiting. The round's messages are already in the
+/// canonical buffer; `display_text` is the text the round showed, for the
+/// caller to commit before it starts the steered round. `reported_usage` is
+/// the last request's provider-reported usage, for the caller to hand to the
+/// resumed run so its token calibration carries over.
+#[derive(Debug)]
+pub(crate) struct SteeringPending {
+    pub(crate) display_text: String,
+    pub(crate) reported_usage: Option<super::ReportedRequestUsage>,
+}
+
+impl std::fmt::Display for SteeringPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("tool loop yielded to pending steering")
+    }
+}
+
+impl std::error::Error for SteeringPending {}
+
 pub fn is_model_switch_requested(err: &anyhow::Error) -> Option<(String, String)> {
     err.chain()
         .filter_map(|source| source.downcast_ref::<ModelSwitchRequested>())
@@ -355,6 +528,101 @@ pub fn is_model_switch_requested(err: &anyhow::Error) -> Option<(String, String)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_window_error_preserves_its_typed_cause_and_localized_projection() {
+        let error = anyhow::Error::new(ContextWindowExceeded {
+            estimated_tokens: 40_000,
+            model_context_window: 32_768,
+            raw_estimated_tokens: 40_000,
+            system_tokens: 6_000,
+            tool_schema_tokens: 9_000,
+        })
+        .context("private prompt and provider diagnostics");
+        let exceeded = context_window_exceeded_from_error(&error).expect("typed inner cause");
+        assert_eq!(exceeded.estimated_tokens, 40_000);
+        assert_eq!(exceeded.model_context_window, 32_768);
+        assert_eq!(
+            exceeded.to_string(),
+            crate::i18n::get_required_cli_string("turn-context-window-exceeded-error"),
+        );
+        let delivered = terminal_completion_error_message(&error, Some("delegate-a"))
+            .expect("typed capacity failure must have a safe terminal projection");
+        assert_eq!(
+            delivered,
+            crate::i18n::get_required_cli_string("turn-context-window-exceeded-error")
+        );
+        assert!(!delivered.contains("private prompt"));
+        let untyped = anyhow::Error::msg("context window exceeded");
+        assert!(context_window_exceeded_from_error(&untyped).is_none());
+        assert!(terminal_completion_error_message(&untyped, None).is_none());
+    }
+
+    /// The operator line must say what filled the window. An empty cause is
+    /// what made a long-running failure unrecoverable from the journal.
+    #[test]
+    fn context_window_breakdown_names_every_share_and_the_window() {
+        let exceeded = ContextWindowExceeded {
+            estimated_tokens: 132_000,
+            model_context_window: 131_072,
+            raw_estimated_tokens: 132_000,
+            system_tokens: 13_400,
+            tool_schema_tokens: 11_000,
+        };
+        let line = exceeded.breakdown();
+        for expected in [
+            "~132000 tokens",
+            "131072-token window",
+            "system prompt ~13400",
+            "tool schemas ~11000",
+            "conversation ~107600",
+            "request not sent",
+        ] {
+            assert!(line.contains(expected), "missing {expected:?} in {line:?}");
+        }
+        assert!(
+            !line.contains("calibration"),
+            "an uncalibrated count has no correction to show: {line:?}"
+        );
+    }
+
+    /// A calibrated total must not be attributed to the conversation. On a
+    /// schema-heavy request, a 2x correction folded into the remainder would
+    /// report a long conversation and point the operator at the wrong fix.
+    #[test]
+    fn context_window_breakdown_shows_calibration_apart_from_every_share() {
+        let exceeded = ContextWindowExceeded {
+            estimated_tokens: 49_000,
+            model_context_window: 32_768,
+            raw_estimated_tokens: 24_500,
+            system_tokens: 13_400,
+            tool_schema_tokens: 11_000,
+        };
+        let line = exceeded.breakdown();
+        for expected in [
+            "~49000 tokens",
+            "system prompt ~13400",
+            "tool schemas ~11000",
+            "conversation ~100",
+            "calibration +24500",
+        ] {
+            assert!(line.contains(expected), "missing {expected:?} in {line:?}");
+        }
+    }
+
+    /// Raw shares that exceed the raw total, which only inconsistent inputs
+    /// could produce, must clamp rather than underflow.
+    #[test]
+    fn context_window_breakdown_never_underflows() {
+        let exceeded = ContextWindowExceeded {
+            estimated_tokens: 100,
+            model_context_window: 50,
+            raw_estimated_tokens: 100,
+            system_tokens: 80,
+            tool_schema_tokens: 80,
+        };
+        assert!(exceeded.breakdown().contains("conversation ~0"));
+    }
 
     #[test]
     fn tool_loop_cancelled_display() {
@@ -628,5 +896,78 @@ mod tests {
             None,
         ));
         assert!(is_tool_loop_cancelled(&e));
+    }
+
+    const REFUSAL_GUIDANCE: &str = "The model's safety system declined this request. Rephrase it, \
+                                    or configure fallback_models on the provider to auto-switch \
+                                    models.";
+
+    fn private_refusal() -> zeroclaw_api::model_provider::ModelRefusalError {
+        zeroclaw_api::model_provider::ModelRefusalError {
+            requested_model: "claude-primary".into(),
+            category: Some("private-category".into()),
+            usage: None,
+            attempted_candidate: None,
+            attempted_candidate_index: None,
+        }
+    }
+
+    #[test]
+    fn refusal_final_cause_projects_safety_guidance_beneath_reliable_envelopes() {
+        use zeroclaw_providers::{
+            ReliableProviderTerminalFailure, ReliableProviderTerminalFailureKind,
+        };
+
+        // Production shape: Reliable classifies the refusal as an ordinary
+        // terminal failure and keeps the typed refusal as its cause.
+        let error = anyhow::Error::new(
+            ReliableProviderTerminalFailure::new(
+                ReliableProviderTerminalFailureKind::Other,
+                None,
+                "All model providers/models failed after 1 failure event(s).".to_string(),
+            )
+            .with_terminal_cause(anyhow::Error::new(private_refusal())),
+        );
+
+        let message = terminal_completion_error_message_in_english(&error, None)
+            .expect("an exhausted refusal must project a user-facing message");
+        assert_eq!(message, REFUSAL_GUIDANCE);
+        assert!(!message.contains("private-category"));
+    }
+
+    #[test]
+    fn later_non_refusal_final_cause_keeps_generic_projection() {
+        use zeroclaw_providers::{
+            ReliableProviderTerminalFailure, ReliableProviderTerminalFailureKind,
+        };
+
+        let error = anyhow::Error::new(
+            ReliableProviderTerminalFailure::new(
+                ReliableProviderTerminalFailureKind::Other,
+                None,
+                "All model providers/models failed after 2 failure event(s).".to_string(),
+            )
+            .with_terminal_cause(anyhow::Error::msg("500 later provider failure")),
+        );
+
+        assert_eq!(
+            terminal_completion_error_message_in_english(&error, None),
+            Some(crate::i18n::get_english_cli_string_with_args(
+                "cli-agent-error-provider-generic",
+                &[]
+            ))
+        );
+    }
+
+    #[test]
+    fn streamed_refusal_cause_projects_safety_guidance() {
+        let error = anyhow::Error::new(zeroclaw_api::model_provider::StreamError::ModelRefusal(
+            Box::new(private_refusal()),
+        ));
+
+        let message = terminal_completion_error_message_in_english(&error, None)
+            .expect("a streamed refusal must project a user-facing message");
+        assert_eq!(message, REFUSAL_GUIDANCE);
+        assert!(!message.contains("private-category"));
     }
 }
