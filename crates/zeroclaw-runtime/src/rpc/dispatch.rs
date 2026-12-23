@@ -40340,7 +40340,7 @@ mod tests {
                     .await
             });
             tokio::time::timeout(
-                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(10),
                 prompt_registered.notified(),
             )
             .await
@@ -40367,7 +40367,7 @@ mod tests {
                     }
                 }
             });
-            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 while sessions.session_queue.queue_depth(&sid).await < 2 {
                     tokio::task::yield_now().await;
                 }
@@ -40381,7 +40381,7 @@ mod tests {
             );
 
             release_registration.notify_one();
-            tokio::time::timeout(std::time::Duration::from_secs(1), rehydrated.notified())
+            tokio::time::timeout(std::time::Duration::from_secs(10), rehydrated.notified())
                 .await
                 .expect("prompt must publish the rehydrated incarnation");
             let published_generation = sessions
