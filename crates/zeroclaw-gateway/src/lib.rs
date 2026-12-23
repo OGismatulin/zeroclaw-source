@@ -19768,8 +19768,7 @@ data: [DONE]\n\n";
 
         let root_provider = Arc::new(DelegateRootProvider::default());
         let provider: Arc<dyn ModelProvider> = root_provider.clone();
-        let state =
-            fresh_model_test_state(provider, Arc::new(MockMemory), "mock", "root-model");
+        let state = fresh_model_test_state(provider, Arc::new(MockMemory), "mock", "root-model");
         let mut config = test_config();
         config.data_dir = tmp.path().join("data");
         config.config_path = tmp.path().join("config.toml");
