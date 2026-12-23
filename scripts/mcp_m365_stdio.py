@@ -363,10 +363,14 @@ def _search_chat(key: str, chat_id: str, after: datetime.datetime,
             if sent is None:
                 report["unparsed_items"] += 1
                 continue
-            if str(item["id"]) in found:
+            message_id = str(item["id"])
+            if message_id in found:
                 report["duplicates"] += 1
+                # The chat page keeps its text; only search knows email and edit time.
+                for name, value in _message(item, "search").items():
+                    found[message_id][1].setdefault(name, value)
                 continue
-            found[str(item["id"])] = (sent, _message(item, "search"))
+            found[message_id] = (sent, _message(item, "search"))
         if not more:
             report["exhausted"] = True
             return report

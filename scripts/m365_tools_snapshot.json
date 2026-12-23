@@ -1,5 +1,5 @@
 {
-  "captured_at": "2026-10-29T13:53:55+00:00",
+  "captured_at": "2026-12-23T09:08:34+00:00",
   "source": "https://microsoft365.mcp.claude.com/mcp",
   "tools": [
     {
@@ -7,35 +7,36 @@
       "description": "Read full content of any Microsoft Graph resource by URI. Use this tool after search tools return URIs. Returns complete resource data including: email bodies, file contents, calendar event details, folder listings, chat messages, etc. Each resource type returns different fields based on what's available.",
       "inputSchema": {
         "type": "object",
+        "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
           "uri": {
             "type": "string",
             "description": "The URI of the resource to read. Supported formats:        'file:///{driveId}/{itemId}' or 'file:///{driveId}/{folder path}/{file name}' (SharePoint/OneDrive files; the path is relative to the drive root — when adapting a SharePoint web URL, omit the document-library segment such as \"Shared Documents\"; web URLs (https://) are NOT supported),        'site:///{siteId}/{groupId}' (SharePoint sites),        'mail:///messages/{messageId}[?owner={email}]' (Outlook emails; owner for shared/delegated mailboxes),        'mail:///folders/{folderId}' (Outlook folders),        'calendar:///events/{eventId}[?owner={email}]' (Calendar events; owner for delegated calendars),        'page:///sites/{siteId}/pages/{pageId}' (SharePoint pages),        'drive:///{entityType}/{entityId}' (OneDrive drives; entityType must be one of: users, groups, sites. Use entityType=users with entityId=me for the signed-in user's drives),        'meeting-transcript:///events/{joinUrlToken}[?start={iso}&end={iso}]' (Teams meeting transcripts — pass the meetingTranscriptUrl field from a calendar event read verbatim; the token is an opaque base64url encoding of the join URL; start/end scope a recurring series to one occurrence, omit to receive the most recent transcripts of the series (capped)),        'teams:///chats/{chatId}/messages/{messageId}' (Teams chat messages),        'teams:///teams/{teamId}/channels/{channelId}/messages/{messageId}' (Teams channel messages)"
           },
           "startPage": {
+            "description": "For paginated file:/// (SharePoint/OneDrive) reads only: 1-based page number to start from. Applies to PDFs and Office formats that the connector reads via Graph's PDF conversion (e.g. docx, pptx), where a page is a document page; to .xlsx workbooks, where a page is a worksheet, numbered as in the list at the top of the text (hidden sheets count; if the text instead begins by saying the workbook was read through its PDF conversion, a page is a PDF page); and to plain-text files (.txt, .csv, .tsv, .json, .md, .xml, .html, .htm, .log), where a page is as many whole lines as fit in one call and each call returns one page (for .csv/.tsv a line is a record — a line break inside a double-quoted field does not end it — and the header line is repeated on every page after the first). When more remains, the text ends with a footer like '[truncated: pages 1-14 of 16 — re-call with startPage=15]', '[Sheets 3–20 were not read; call again with startPage=3 to continue from sheet 3 (\"Budget\").]' or '[page 1 — lines 1–590 of a 6800000-byte file — more follows; re-call with startPage=2]'; follow that hint to read later pages. A plain-text file returned with no footer is complete; otherwise its final page ends in 'last page'. Applies also to a folder listing, where a page is 200 entries and each call returns one page; a final 'Note:' line says when to re-call with the next startPage. Each call can return up to ~200k characters of text, so many pages may fill the context window quickly. Ignored for every other URI scheme and for image reads.",
             "type": "integer",
             "minimum": 1,
-            "maximum": 100000,
-            "description": "For paginated file:/// (SharePoint/OneDrive) reads only: 1-based page number to start from. Applies to PDFs and Office formats that the connector reads via Graph's PDF conversion (e.g. docx, pptx), where a page is a document page; to .xlsx workbooks, where a page is a worksheet, numbered as in the list at the top of the text (hidden sheets count; if the text instead begins by saying the workbook was read through its PDF conversion, a page is a PDF page); and to plain-text files (.txt, .csv, .tsv, .json, .md, .xml, .html, .htm, .log), where a page is as many whole lines as fit in one call and each call returns one page (for .csv/.tsv a line is a record — a line break inside a double-quoted field does not end it — and the header line is repeated on every page after the first). When more remains, the text ends with a footer like '[truncated: pages 1-14 of 16 — re-call with startPage=15]', '[Sheets 3–20 were not read; call again with startPage=3 to continue from sheet 3 (\"Budget\").]' or '[page 1 — lines 1–590 of a 6800000-byte file — more follows; re-call with startPage=2]'; follow that hint to read later pages. A plain-text file returned with no footer is complete; otherwise its final page ends in 'last page'. Applies also to a folder listing, where a page is 200 entries and each call returns one page; a final 'Note:' line says when to re-call with the next startPage. Each call can return up to ~200k characters of text, so many pages may fill the context window quickly. Ignored for every other URI scheme and for image reads."
+            "maximum": 100000
           },
           "endPage": {
+            "description": "1-based last page to extract, inclusive (for .xlsx workbooks, the last worksheet). Must be >= startPage. Same applicability as startPage; plain-text reads and folder listings return one page per call, so it has no effect on them.",
             "type": "integer",
             "minimum": 1,
-            "maximum": 100000,
-            "description": "1-based last page to extract, inclusive (for .xlsx workbooks, the last worksheet). Must be >= startPage. Same applicability as startPage; plain-text reads and folder listings return one page per call, so it has no effect on them."
+            "maximum": 100000
+          },
+          "brief": {
+            "description": "For meeting-transcript:/// reads only: set true to get the transcript as plain lines with the time, speaker and text, which are much shorter than the full caption format.",
+            "type": "boolean"
           }
         },
         "required": [
           "uri"
         ],
-        "additionalProperties": false,
-        "$schema": "http://json-schema.org/draft-07/schema#"
+        "additionalProperties": false
       },
       "annotations": {
         "readOnlyHint": true
-      },
-      "execution": {
-        "taskSupport": "forbidden"
       }
     },
     {
@@ -43,6 +44,7 @@
       "description": "Search SharePoint documents and pages by content, filename, or metadata. Returns document metadata - use read_resource tool with returned URIs for full content. Filters use AND logic (must match ALL criteria). Use sharepoint_folder_search tool to find folders. Returns max 50 documents per request. If the response includes a final item with `nextOffset`, there are more results — pass that value as the `offset` parameter to fetch the next page. Always start with offset: 0. When a reliable total is available, that item also includes `totalResultCount` (the number of results across all pages).",
       "inputSchema": {
         "type": "object",
+        "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
           "query": {
             "type": "string",
@@ -50,49 +52,45 @@
             "description": "Text to search for in document content, filename, or metadata. Required field"
           },
           "offset": {
+            "description": "Number of results to skip for pagination. Start at 0 and pass the `nextOffset` value from the prior response to fetch the next page. Default: 0",
             "type": "number",
             "minimum": 0,
-            "maximum": 1000,
-            "description": "Number of results to skip for pagination. Start at 0 and pass the `nextOffset` value from the prior response to fetch the next page. Default: 0"
+            "maximum": 1000
           },
           "limit": {
+            "description": "Maximum number of documents to return. Default: 10, Max: 50",
             "type": "number",
             "minimum": 1,
-            "maximum": 50,
-            "description": "Maximum number of documents to return. Default: 10, Max: 50"
+            "maximum": 50
           },
           "fileType": {
-            "type": "string",
-            "description": "Filter by file extension (e.g., 'pdf', 'docx', 'xlsx'). Omit to search all file types"
+            "description": "Filter by file extension (e.g., 'pdf', 'docx', 'xlsx'). Omit to search all file types",
+            "type": "string"
           },
           "folderName": {
-            "type": "string",
-            "description": "Filter by folder name. Searches within folders matching this name (partial match supported)"
+            "description": "Filter by folder name. Searches within folders matching this name (partial match supported)",
+            "type": "string"
           },
           "author": {
-            "type": "string",
-            "description": "Filter by document author name or email (partial match supported)"
+            "description": "Filter by document author name or email (partial match supported)",
+            "type": "string"
           },
           "afterDateTime": {
-            "type": "string",
-            "description": "Return documents modified after this date/time. Accepts natural language: 'yesterday', 'last week', 'March 15 2024', ISO dates, etc."
+            "description": "Return documents modified after this date/time. Accepts natural language: 'yesterday', 'last week', 'March 15 2024', ISO dates, etc.",
+            "type": "string"
           },
           "beforeDateTime": {
-            "type": "string",
-            "description": "Return documents modified before this date/time. Accepts natural language: 'today', 'next month', ISO dates, etc."
+            "description": "Return documents modified before this date/time. Accepts natural language: 'today', 'next month', ISO dates, etc.",
+            "type": "string"
           }
         },
         "required": [
           "query"
         ],
-        "additionalProperties": false,
-        "$schema": "http://json-schema.org/draft-07/schema#"
+        "additionalProperties": false
       },
       "annotations": {
         "readOnlyHint": true
-      },
-      "execution": {
-        "taskSupport": "forbidden"
       }
     },
     {
@@ -100,6 +98,7 @@
       "description": "Search SharePoint folders by name (partial match supported). Returns folder metadata and URIs - use read_resource tool with returned URIs to list folder contents. Case-insensitive search. Returns max 50 folders per request. If the response includes a final item with `nextOffset`, there are more results — pass that value as the `offset` parameter to fetch the next page. Always start with offset: 0. When a reliable total is available, that item also includes `totalResultCount` (the number of results across all pages).",
       "inputSchema": {
         "type": "object",
+        "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
           "name": {
             "type": "string",
@@ -107,165 +106,167 @@
             "description": "Name or partial name of the folder to search for. Case-insensitive partial matching supported"
           },
           "offset": {
+            "description": "Number of results to skip for pagination. Start at 0 and pass the `nextOffset` value from the prior response to fetch the next page. Default: 0",
             "type": "number",
             "minimum": 0,
-            "maximum": 1000,
-            "description": "Number of results to skip for pagination. Start at 0 and pass the `nextOffset` value from the prior response to fetch the next page. Default: 0"
+            "maximum": 1000
           },
           "limit": {
+            "description": "Maximum number of folders to return. Default: 10, Max: 50",
             "type": "number",
             "minimum": 1,
-            "maximum": 50,
-            "description": "Maximum number of folders to return. Default: 10, Max: 50"
+            "maximum": 50
           }
         },
         "required": [
           "name"
         ],
-        "additionalProperties": false,
-        "$schema": "http://json-schema.org/draft-07/schema#"
+        "additionalProperties": false
       },
       "annotations": {
         "readOnlyHint": true
-      },
-      "execution": {
-        "taskSupport": "forbidden"
       }
     },
     {
       "name": "outlook_email_search",
-      "description": "Search Outlook mail by text, sender, recipient, date, folder or shared mailbox. Read full emails with the read_resource tool on the returned URIs. Filters combine with AND, except three combinations that are rejected. When a request would need one, drop a parameter instead of sending it. (1) `order: \"oldest\"` with `query` or `recipient`. For the earliest, drop `order` and compare dates across all pages. `order: \"newest\"` with either is accepted but not applied: for the latest emails about a topic send `query` (add `afterDateTime` only if the user gave a time window; never invent an old date) and sort the returned dates yourself, checking later pages. (2) With `folderName`: a date (`afterDateTime`/`beforeDateTime`) together with `query` or `recipient`. In the user's own mailbox, omit `folderName`, search all folders, and tell the user you did. (3) With `mailboxOwnerEmail`: any `recipient`, or `query` together with `sender` or a date. Keep `mailboxOwnerEmail` (and any `folderName`), drop `recipient` and `query`, send any `sender`/date filters, and check the returned subjects and recipients; retry with `query` alone (no `sender` or dates) only if nothing useful comes back. For 'emails I sent to X' or 'the last thing I emailed X', send `recipient` with no `folderName` or `order`, keep hits whose `sender` is the user or starts with `/O=`, pick the newest, and narrow with `afterDateTime` if the page is full. Send at least one of `query`, `sender`, `recipient`, a date, `folderName`, `mailboxOwnerEmail` or `order`; for the newest Inbox emails, send `order: \"newest\"` alone. If the response includes a final item with `nextOffset`, there are more results — pass that value as the `offset` parameter to fetch the next page. Always start with offset: 0. When a reliable total is available, that item also includes `totalResultCount` (the number of results across all pages). If the final item includes `nextCursor` instead of `nextOffset`, pass that value as the `cursor` parameter (and omit `offset`). Always start with no cursor.",
+      "description": "Search Outlook mail by text, sender, recipient, date, flag, folder or shared mailbox. Read full emails with the read_resource tool on the returned URIs. Filters combine with AND, except four rejected combinations. If a request needs one, drop a parameter instead. (1) `order: \"oldest\"` with `query` or `recipient`. For the earliest, drop `order` and compare dates across all pages. `order: \"newest\"` with either is accepted but not applied: for the latest emails about a topic send `query` (add `afterDateTime` only if the user gave a time window; never invent an old date) and sort the returned dates yourself, checking later pages. (2) With `folderName`: a date together with `query` or `recipient`. In the user's own mailbox, omit `folderName`, search all folders, and tell the user you did. (3) With `mailboxOwnerEmail`: any `recipient`, or `query` together with `sender` or a date. Keep `mailboxOwnerEmail` (and any `folderName`), drop `recipient` and `query`, send any `sender`/date filters, and check the returned subjects and recipients; retry with `query` alone (no `sender` or dates) only if nothing useful comes back. (4) `flagStatus` with `query` or `recipient`. For 'emails I sent to X' or 'the last thing I emailed X', send `recipient` with no `folderName` or `order`, keep hits whose `sender` is the user or starts with `/O=`, pick the newest, and narrow with `afterDateTime` if the page is full. Send at least one of `query`, `sender`, `recipient`, a date, `folderName`, `mailboxOwnerEmail`, `order` or `flagStatus`; for the newest Inbox emails, send `order: \"newest\"` alone. If the response includes a final item with `nextOffset`, there are more results — pass that value as the `offset` parameter to fetch the next page. Always start with offset: 0. When a reliable total is available, that item also includes `totalResultCount` (the number of results across all pages). If the final item includes `nextCursor` instead of `nextOffset`, pass that value as the `cursor` parameter (and omit `offset`). Always start with no cursor.",
       "inputSchema": {
         "type": "object",
+        "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
           "query": {
-            "type": "string",
-            "description": "Text to search for in email subject, body, or attachments. Omit it, or send '*', to search by the other parameters only. The text must have balanced ( ) and an even number of \" — wrap a phrase in double quotes (e.g. '\"thanks :)\"') to search literal parentheses — unless it is sent with `folderName` or `mailboxOwnerEmail` and no `sender` or `recipient`; then it is not checked and its double quotes are removed. Refused with `order: \"oldest\"` (leave out `order`), with a date when `folderName` or `mailboxOwnerEmail` is set, and with `sender` when `mailboxOwnerEmail` is set; then leave out `query` in a shared mailbox, `folderName` in the user's own."
+            "description": "Text to search for in email subject, body, or attachments. Omit it, or send '*', to search by the other parameters only. The text must have balanced ( ) and an even number of \" — wrap a phrase in double quotes (e.g. '\"thanks :)\"') to search literal parentheses — unless it is sent with `folderName` or `mailboxOwnerEmail` and no `sender` or `recipient`; then it is not checked and its double quotes are removed. Refused with `order: \"oldest\"` (leave out `order`), with `flagStatus` (leave out `query`), with a date when `folderName` or `mailboxOwnerEmail` is set, and with `sender` when `mailboxOwnerEmail` is set; then leave out `query` in a shared mailbox, `folderName` in the user's own.",
+            "type": "string"
           },
           "folderName": {
-            "type": "string",
-            "description": "Name of a specific Outlook mail folder to search in (case-insensitive). Common folders 'Inbox', 'Sent Items', 'Drafts', 'Deleted Items', 'Archive', 'Junk Email', 'Outbox' are recognized directly (locale-independent; works for delegated mailboxes). Any other name is looked up by enumerating the mailbox's folders. Use ONLY when the user explicitly names a mail folder. Do NOT use this to filter by a person's name — use 'sender' or 'recipient' instead. Omit to search all folders (with `order`, see its Inbox default). With it, a date (`afterDateTime`/`beforeDateTime`) is refused if `query` or `recipient` is also sent: in the user's own mailbox, leave out `folderName` then."
+            "description": "Name of a specific Outlook mail folder to search in (case-insensitive). Common folders 'Inbox', 'Sent Items', 'Drafts', 'Deleted Items', 'Archive', 'Junk Email', 'Outbox' are recognized directly (locale-independent; works for delegated mailboxes). Any other name is looked up by enumerating the mailbox's folders. Use ONLY when the user explicitly names a mail folder. Do NOT use this to filter by a person's name — use 'sender' or 'recipient' instead. Omit to search all folders (with `order`, see its Inbox default). With it, a date (`afterDateTime`/`beforeDateTime`) is refused if `query` or `recipient` is also sent: in the user's own mailbox, leave out `folderName` then.",
+            "type": "string"
           },
           "mailboxOwnerEmail": {
+            "description": "Email address of a shared mailbox or another user's mailbox you have delegated access to. Omit to search your own mailbox. Requires Mail.Read.Shared permission. Refused with any `recipient`, and with `query` plus `sender` or a date: keep this and leave out `recipient`, and `query` when a `sender` or date is sent.",
             "type": "string",
-            "format": "email",
-            "description": "Email address of a shared mailbox or another user's mailbox you have delegated access to. Omit to search your own mailbox. Requires Mail.Read.Shared permission. Refused with any `recipient`, and with `query` plus `sender` or a date: keep this and leave out `recipient`, and `query` when a `sender` or date is sent."
+            "format": "email"
           },
           "sender": {
-            "type": "string",
-            "description": "Sender to filter by: an email address, a domain, or a full display name. With `folderName`, `mailboxOwnerEmail` or `order` and no `query` or `recipient`, it matches any part of the sender's email address and never a display name. Otherwise it goes to the search index, where a full address or the full display name is the safest form and a fragment such as the first letters of an address may not match. A full address can miss some mail from someone in the user's own organization. If results from the user's own mailbox look incomplete, also try the display name without `folderName` and `order`; in a shared mailbox only the address form works. With `mailboxOwnerEmail`, it is refused together with `query`: leave out `query`."
+            "description": "Sender to filter by: an email address, a domain, or a full display name. With `folderName`, `mailboxOwnerEmail`, `order` or `flagStatus` and no `query` or `recipient`, it matches any part of the sender's email address and never a display name. Otherwise it goes to the search index, where a full address or the full display name is the safest form and a fragment such as the first letters of an address may not match. A full address can miss some mail from someone in the user's own organization. If results from the user's own mailbox look incomplete, also try the display name without `folderName` and `order`, or, with `flagStatus`, leave out `sender` and look for the person in the returned senders; in a shared mailbox only the address form works. With `mailboxOwnerEmail`, it is refused together with `query`: leave out `query`.",
+            "type": "string"
           },
           "recipient": {
-            "type": "string",
-            "description": "Email address of a recipient to filter by. Matches TO, CC, or BCC recipients. Without `folderName` it searches every folder, including Sent Items. Refused with `mailboxOwnerEmail` (leave out `recipient`), with `order: \"oldest\"` (leave out `order`), and with a date when `folderName` is set (leave out `folderName`)."
+            "description": "Email address of a recipient to filter by. Matches TO, CC, or BCC recipients. Without `folderName` it searches every folder, including Sent Items. Refused with `mailboxOwnerEmail` (leave out `recipient`), with `order: \"oldest\"` (leave out `order`), with `flagStatus` (leave out `recipient`), and with a date when `folderName` is set (leave out `folderName`).",
+            "type": "string"
           },
           "afterDateTime": {
-            "type": "string",
-            "description": "Return emails received after this date/time. Accepts natural language: 'yesterday', 'last week', 'March 15 2024', ISO dates, etc. With `folderName` or `mailboxOwnerEmail`, it is refused together with `query` or `recipient`: keep the date and leave out `folderName` (own mailbox) or `query`/`recipient` (shared mailbox)."
+            "description": "Return emails received after this date/time. Accepts natural language: 'yesterday', 'last week', 'March 15 2024', ISO dates, etc. With `folderName` or `mailboxOwnerEmail`, it is refused together with `query` or `recipient`: keep the date and leave out `folderName` (own mailbox) or `query`/`recipient` (shared mailbox).",
+            "type": "string"
           },
           "beforeDateTime": {
-            "type": "string",
-            "description": "Return emails received before this date/time. Accepts natural language: 'today', 'next month', ISO dates, etc. With `folderName` or `mailboxOwnerEmail`, it is refused together with `query` or `recipient`: keep the date and leave out `folderName` (own mailbox) or `query`/`recipient` (shared mailbox)."
+            "description": "Return emails received before this date/time. Accepts natural language: 'today', 'next month', ISO dates, etc. With `folderName` or `mailboxOwnerEmail`, it is refused together with `query` or `recipient`: keep the date and leave out `folderName` (own mailbox) or `query`/`recipient` (shared mailbox).",
+            "type": "string"
           },
           "order": {
+            "description": "Sort results by received date: 'newest' (most recent first) or 'oldest' (earliest first). Without `query` or `recipient`, it sorts the Inbox unless `folderName` names another folder (e.g. 'Sent Items') or, with no `folderName`, `flagStatus` is sent (then every folder); with them, see the tool description. When omitted, a `folderName`, `mailboxOwnerEmail` or `flagStatus` search without `query` or `recipient` returns newest first; other searches are not guaranteed to be in date order. `\"oldest\"` is refused with `query` or `recipient`: leave out `order` then.",
             "type": "string",
             "enum": [
               "newest",
               "oldest"
-            ],
-            "description": "Sort results by received date: 'newest' (most recent first) or 'oldest' (earliest first). Without `query` or `recipient`, it sorts the Inbox unless `folderName` names another folder (e.g. 'Sent Items'); with them, see the tool description. When omitted, a `folderName` or `mailboxOwnerEmail` search without `query` or `recipient` returns newest first; other searches are not guaranteed to be in date order. `\"oldest\"` is refused with `query` or `recipient`: leave out `order` then."
+            ]
+          },
+          "flagStatus": {
+            "description": "Only emails with this Outlook follow-up flag: 'flagged' (flagged and not yet marked complete) or 'complete' (flag marked complete). Results are newest first unless `order: \"oldest\"` is sent. Without `folderName` it looks in every folder of the mailbox, Deleted Items included. Refused with `query` or `recipient`: leave out both, and look for the text or person in the returned subjects, summaries and recipients.",
+            "type": "string",
+            "enum": [
+              "flagged",
+              "complete"
+            ]
           },
           "offset": {
+            "description": "Number of results to skip; see the paging note in the tool description. Default: 0. Ignored when `cursor` is set. Searches in a folder or shared mailbox that include `query` or `recipient` page by `cursor`: leave it out or send 0 on them.",
             "type": "number",
             "minimum": 0,
-            "maximum": 1000,
-            "description": "Number of results to skip; see the paging note in the tool description. Default: 0. Ignored when `cursor` is set, and ignored by searches in a folder or shared mailbox that include `query` or `recipient`, which page by `cursor`."
+            "maximum": 1000
           },
           "cursor": {
-            "type": "string",
-            "description": "Opaque pagination cursor returned in a prior response as `nextCursor`. Pass it back unchanged to fetch the next page; other parameters, including `limit`, are ignored when set."
+            "description": "Opaque pagination cursor returned in a prior response as `nextCursor`. Pass it back unchanged to fetch the next page; other parameters, including `limit` but not `brief`, are ignored when set.",
+            "type": "string"
           },
           "limit": {
+            "description": "Maximum number of emails to return. Default: 10, Max: 25",
             "type": "number",
             "minimum": 1,
-            "maximum": 25,
-            "description": "Maximum number of emails to return. Default: 10, Max: 25"
+            "maximum": 25
+          },
+          "brief": {
+            "description": "Set true only to count emails or tally who sent them: each result then has just the sender, subject and date. Leave it out for anything else. Without the id, an email can't be opened, answered, moved or deleted.",
+            "type": "boolean"
           }
         },
-        "additionalProperties": false,
-        "$schema": "http://json-schema.org/draft-07/schema#"
+        "additionalProperties": false
       },
       "annotations": {
         "readOnlyHint": true
-      },
-      "execution": {
-        "taskSupport": "forbidden"
       }
     },
     {
       "name": "outlook_calendar_search",
-      "description": "Search Outlook calendar events with flexible filters. Returns event metadata (subject, time, attendees, etc) - use read_resource tool with returned URIs for full details. Each event's start/end are returned as {dateTime, timeZone} pairs where dateTime is a wall-clock string in the named timeZone (the user's Outlook mailbox time zone, or UTC when unavailable); present it together with the timeZone and do not re-interpret dateTime as UTC. Supports natural language dates like 'tomorrow', 'next week', 'July 4th 2024'. All filters use AND logic (must match ALL criteria). Date range: max 5 years, defaults to 1 year past to 1 year future. To search a delegated or shared calendar (e.g. an executive's calendar you have access to), pass calendarOwnerEmail with their email address. The query string is required. To search everything use the wildcard (*) operator. Returns max 25 events per request. If the response includes a final item with `nextOffset`, there are more results — pass that value as the `offset` parameter to fetch the next page. Always start with offset: 0. When a reliable total is available, that item also includes `totalResultCount` (the number of results across all pages).",
+      "description": "Search Outlook calendar events with flexible filters. Returns event metadata (subject, time, attendees, etc) - use read_resource tool with returned URIs for full details. Each event's start/end are returned as {dateTime, timeZone} pairs where dateTime is a wall-clock string in the named timeZone (the user's Outlook mailbox time zone, or UTC when unavailable); present it together with the timeZone and do not re-interpret dateTime as UTC. Supports natural language dates like 'tomorrow', 'next week', 'July 4th 2024'. All filters use AND logic (must match ALL criteria). Date range: max 5 years, defaults to 1 year past to 1 year future. When you search without a topic in query and the user gives no dates, start near today, not a year ago: for past or most recent meetings set beforeDateTime 'now' and order 'newest'; for upcoming ones set afterDateTime 'today' and order 'oldest'. To search a delegated or shared calendar (e.g. an executive's calendar you have access to), pass calendarOwnerEmail with their email address. The query string is required. To search everything use the wildcard (*) operator. Returns max 25 events per request. If the response includes a final item with `nextOffset`, there are more results — pass that value as the `offset` parameter to fetch the next page. Always start with offset: 0. When a reliable total is available, that item also includes `totalResultCount` (the number of results across all pages).",
       "inputSchema": {
         "type": "object",
+        "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
           "query": {
-            "type": "string",
-            "description": "Text to search for in event subject, body, or location. Use '*' or omit for all events. Empty string returns all events."
+            "description": "Text to search for in event subject, body, or location. Use '*' or omit for all events. Empty string returns all events.",
+            "type": "string"
           },
           "calendarName": {
-            "type": "string",
-            "description": "Name of specific calendar to search in (case-insensitive). Omit to search default calendar."
+            "description": "Name of specific calendar to search in (case-insensitive). Omit to search default calendar.",
+            "type": "string"
           },
           "calendarOwnerEmail": {
+            "description": "Email address of another user whose calendar to search (for delegated/shared calendar access). Use when the user asks about someone else's calendar (e.g. an executive's calendar that an assistant has delegate access to). Omit to search your own calendars.",
             "type": "string",
-            "format": "email",
-            "description": "Email address of another user whose calendar to search (for delegated/shared calendar access). Use when the user asks about someone else's calendar (e.g. an executive's calendar that an assistant has delegate access to). Omit to search your own calendars."
+            "format": "email"
           },
           "organizer": {
-            "type": "string",
-            "description": "Email address (full or partial) of event organizer to filter by"
+            "description": "Name or email address (full or partial) of event organizer to filter by",
+            "type": "string"
           },
           "attendee": {
-            "type": "string",
-            "description": "Email address (full or partial) of attendee to filter by. Matches any attendee in the event."
+            "description": "Name or email address (full or partial) of one person to filter by. Matches any attendee, and an organizer other than the calendar's owner.",
+            "type": "string"
           },
           "afterDateTime": {
-            "type": "string",
-            "description": "Return events starting after this date/time. Accepts natural language: 'tomorrow', 'next Monday', 'July 4th 2024', ISO dates, etc. Default: 1 year ago"
+            "description": "Return events starting after this date/time. Accepts natural language: 'tomorrow', 'next Monday', 'July 4th 2024', ISO dates, etc. Default: 1 year ago",
+            "type": "string"
           },
           "beforeDateTime": {
-            "type": "string",
-            "description": "Return events ending before this date/time. Accepts natural language: 'next week', 'December 31st', ISO dates, etc. Default: 1 year from now"
+            "description": "Return events ending before this date/time. Accepts natural language: 'next week', 'December 31st', ISO dates, etc. Default: 1 year from now",
+            "type": "string"
           },
           "order": {
+            "description": "Sort results by event start time: 'newest' (latest start first) or 'oldest' (earliest start first). When omitted, results use Graph's default ordering (chronological earliest-first when any date/calendar/organizer/attendee filter is set; relevance-ranked for pure free-text `query`). Setting `order` always uses the date-range path, so results are bounded by afterDateTime/beforeDateTime (or the 1-year-each-way default).",
             "type": "string",
             "enum": [
               "newest",
               "oldest"
-            ],
-            "description": "Sort results by event start time: 'newest' (latest start first) or 'oldest' (earliest start first). When omitted, results use Graph's default ordering (chronological earliest-first when any date/calendar/organizer/attendee filter is set; relevance-ranked for pure free-text `query`). Setting `order` always uses the date-range path, so results are bounded by afterDateTime/beforeDateTime (or the 1-year-each-way default)."
+            ]
           },
           "offset": {
+            "description": "Number of results to skip for pagination. Start at 0 and pass the `nextOffset` value from the prior response to fetch the next page. Default: 0",
             "type": "number",
             "minimum": 0,
-            "maximum": 1000,
-            "description": "Number of results to skip for pagination. Start at 0 and pass the `nextOffset` value from the prior response to fetch the next page. Default: 0"
+            "maximum": 1000
           },
           "limit": {
+            "description": "Maximum number of events to return. Default: 10, Max: 25",
             "type": "number",
             "minimum": 1,
-            "maximum": 25,
-            "description": "Maximum number of events to return. Default: 10, Max: 25"
+            "maximum": 25
           }
         },
-        "additionalProperties": false,
-        "$schema": "http://json-schema.org/draft-07/schema#"
+        "additionalProperties": false
       },
       "annotations": {
         "readOnlyHint": true
-      },
-      "execution": {
-        "taskSupport": "forbidden"
       }
     },
     {
@@ -273,14 +274,15 @@
       "description": "Find available meeting times when all participants are free. Searches within specified date range and returns best time slots based on availability. Current user is automatically included as organizer. Returns max 50 suggestions ranked by confidence. The beforeDateTime and afterDateTime inputs must be formatted in UTC. Each meetingTimeSlot in the response carries a dateTime (wall-clock) paired with the timeZone it is expressed in (the user's Outlook mailbox time zone, or UTC when that is unavailable). nowDateTimeLocalized is the current time in that same zone. When outputting these times to the user, Claude should present the dateTime together with the timeZone shown; do not apply a further UTC-to-local conversion unless the user is known to be in a different zone. When Claude receives the result, nowDateTime represents the authoritative current time (Claude's system prompt may contain an inaccurate date relative to the user's locale). If nowDateTime reveals that Claude's understanding of 'now' differs significantly from the actual current time, and if this would change how relative time references in the user's request should be interpreted (e.g., 'tomorrow', 'later today', 'next week'), Claude should make a new API request with corrected UTC date/times. For example: if Claude's system prompt says today is January 1 and the user asks for 'tomorrow', Claude would initially search January 2. But if nowDateTime reveals it's actually 6:00 AM January 2 in the user's time zone, Claude should make a new request searching January 3 instead. If Graph could not read some participants' calendars, those emails are listed in unavailableParticipants and marked 'unknown' in each slot's attendeeAvailability; treat their availability as unconfirmed.",
       "inputSchema": {
         "type": "object",
+        "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
           "participants": {
+            "minItems": 1,
             "type": "array",
             "items": {
               "type": "string",
               "format": "email"
             },
-            "minItems": 1,
             "description": "List of participant email addresses. The current user is automatically included as organizer"
           },
           "afterDateTime": {
@@ -294,23 +296,23 @@
             "description": "End of time range to search for availability (ISO 8601 format in UTC: YYYY-MM-DDTHH:mm:ssZ)"
           },
           "duration": {
+            "default": 60,
+            "description": "Meeting duration in minutes",
             "type": "number",
             "minimum": 15,
-            "maximum": 480,
-            "default": 60,
-            "description": "Meeting duration in minutes"
+            "maximum": 480
           },
           "maxCandidates": {
+            "default": 3,
+            "description": "Maximum number of time slots to return",
             "type": "number",
             "minimum": 1,
-            "maximum": 50,
-            "default": 3,
-            "description": "Maximum number of time slots to return"
+            "maximum": 50
           },
           "isOrganizerOptional": {
-            "type": "boolean",
             "default": false,
-            "description": "Whether the organizer (current user) attendance is optional"
+            "description": "Whether the organizer (current user) attendance is optional",
+            "type": "boolean"
           }
         },
         "required": [
@@ -318,14 +320,10 @@
           "afterDateTime",
           "beforeDateTime"
         ],
-        "additionalProperties": false,
-        "$schema": "http://json-schema.org/draft-07/schema#"
+        "additionalProperties": false
       },
       "annotations": {
         "readOnlyHint": true
-      },
-      "execution": {
-        "taskSupport": "forbidden"
       }
     },
     {
@@ -333,16 +331,17 @@
       "description": "Find open time slots for a meeting between the signed-in user and the given participants. Searches the given UTC date range and returns up to maxCandidates slots ranked by confidence. Each returned slot's start and end are {dateTime, timeZone} objects in exactly the shape event creation accepts, so if outlook_create_event is available a chosen slot can be passed straight to it. Inputs are UTC. Each output slot's dateTime is a wall-clock time in the paired timeZone (the user's Outlook mailbox zone, or UTC when that is unavailable); present dateTime together with its timeZone and do not apply a further UTC-to-local conversion unless the user is known to be in a different zone. The result's nowDateTime is the authoritative current time; if it differs materially from Claude's assumed 'now', re-issue the search with corrected dates before interpreting relative references like 'tomorrow'. Suggestions are NOT confined to working hours (activityDomain is unrestricted, not the Graph default of 'work'), so filter out-of-hours slots yourself if appropriate. If Graph could not read some participants' calendars, those emails are listed in unavailableParticipants and marked 'unknown' in each slot's attendeeAvailability; treat their availability as unconfirmed.",
       "inputSchema": {
         "type": "object",
+        "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
           "participants": {
+            "default": [],
+            "description": "Participant email addresses (max 50). The signed-in user is always included as organizer. Omit or pass an empty list to search the organizer's own availability.",
+            "maxItems": 50,
             "type": "array",
             "items": {
               "type": "string",
               "format": "email"
-            },
-            "maxItems": 50,
-            "default": [],
-            "description": "Participant email addresses (max 50). The signed-in user is always included as organizer. Omit or pass an empty list to search the organizer's own availability."
+            }
           },
           "afterDateTime": {
             "type": "string",
@@ -355,37 +354,33 @@
             "description": "End of the search range (ISO 8601 UTC: YYYY-MM-DDTHH:mm:ssZ)"
           },
           "durationMinutes": {
+            "default": 60,
+            "description": "Meeting duration in minutes",
             "type": "integer",
             "minimum": 15,
-            "maximum": 480,
-            "default": 60,
-            "description": "Meeting duration in minutes"
+            "maximum": 480
           },
           "maxCandidates": {
+            "default": 10,
+            "description": "Maximum number of time slots to return",
             "type": "integer",
             "minimum": 1,
-            "maximum": 50,
-            "default": 10,
-            "description": "Maximum number of time slots to return"
+            "maximum": 50
           },
           "isOrganizerOptional": {
-            "type": "boolean",
             "default": false,
-            "description": "Whether the organizer (signed-in user) attendance is optional"
+            "description": "Whether the organizer (signed-in user) attendance is optional",
+            "type": "boolean"
           }
         },
         "required": [
           "afterDateTime",
           "beforeDateTime"
         ],
-        "additionalProperties": false,
-        "$schema": "http://json-schema.org/draft-07/schema#"
+        "additionalProperties": false
       },
       "annotations": {
         "readOnlyHint": true
-      },
-      "execution": {
-        "taskSupport": "forbidden"
       }
     },
     {
@@ -393,6 +388,7 @@
       "description": "Searches Microsoft Teams messages across every 1:1 chat, group chat, meeting chat, and Teams channel the signed-in user is a member of. Results include messages sent by ANY participant in those chats and channels, not only the signed-in user — call get_me first if you need to know who the signed-in user is. Filters: sender, recipient, send-date range, and attachments. Returns max 25 messages per request. Requires the ChannelMessage.Read.All permission (with Chat.Read); without it every call fails. If the response includes a final item with `nextOffset`, there are more results — pass that value as the `offset` parameter to fetch the next page. Always start with offset: 0. When a reliable total is available, that item also includes `totalResultCount` (the number of results across all pages).",
       "inputSchema": {
         "type": "object",
+        "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
           "query": {
             "type": "string",
@@ -400,49 +396,45 @@
             "description": "Keywords to search message text, in Keyword Query Language (KQL): words, \"quoted phrases\", OR, NOT. Use '*' for NO keyword (any filters still apply). Do NOT put 'from:', 'to:', or date terms such as 'sent:' here; use sender, recipient, afterDateTime, and beforeDateTime instead."
           },
           "offset": {
+            "description": "Starting index for pagination. Start at 0 and pass the `nextOffset` value from the prior response to fetch the next page. Default: 0",
             "type": "integer",
             "minimum": 0,
-            "maximum": 1000,
-            "description": "Starting index for pagination. Start at 0 and pass the `nextOffset` value from the prior response to fetch the next page. Default: 0"
+            "maximum": 1000
           },
           "limit": {
+            "description": "Maximum number of results to return (default: 25, max: 25)",
             "type": "integer",
             "minimum": 1,
-            "maximum": 25,
-            "description": "Maximum number of results to return (default: 25, max: 25)"
+            "maximum": 25
           },
           "sender": {
-            "type": "string",
-            "description": "Filter by sender: email address, display name, or the part of the address before '@'"
+            "description": "Filter by sender: email address, display name, or the part of the address before '@'",
+            "type": "string"
           },
           "recipient": {
-            "type": "string",
-            "description": "Filter by recipient: email address, display name, or the part of the address before '@'. Channel posts have NO recipients, so this filter excludes them."
+            "description": "Filter by recipient: email address, display name, or the part of the address before '@'. Channel posts have NO recipients, so this filter excludes them.",
+            "type": "string"
           },
           "afterDateTime": {
-            "type": "string",
-            "description": "Only messages sent at or after this date/time. A date alone starts at midnight; a time without a zone uses the user's mailbox time zone. Accepts natural language: 'yesterday', 'last week', 'March 15 2024', ISO dates, etc."
+            "description": "Only messages sent at or after this date/time. A date alone starts at midnight; a time without a zone uses the user's mailbox time zone. Accepts natural language: 'yesterday', 'last week', 'March 15 2024', ISO dates, etc.",
+            "type": "string"
           },
           "beforeDateTime": {
-            "type": "string",
-            "description": "Only messages sent before this date/time. A date alone INCLUDES that whole day; a time without a zone uses the user's mailbox time zone. Accepts natural language: 'today', 'next month', ISO dates, etc."
+            "description": "Only messages sent before this date/time. A date alone INCLUDES that whole day; a time without a zone uses the user's mailbox time zone. Accepts natural language: 'today', 'next month', ISO dates, etc.",
+            "type": "string"
           },
           "hasAttachment": {
-            "type": "boolean",
-            "description": "Filter messages with or without attachments"
+            "description": "Filter messages with or without attachments",
+            "type": "boolean"
           }
         },
         "required": [
           "query"
         ],
-        "additionalProperties": false,
-        "$schema": "http://json-schema.org/draft-07/schema#"
+        "additionalProperties": false
       },
       "annotations": {
         "readOnlyHint": true
-      },
-      "execution": {
-        "taskSupport": "forbidden"
       }
     },
     {
@@ -450,42 +442,36 @@
       "description": "List the Microsoft Teams chats (1:1, group, and meeting chats) the signed-in user is a member of, with each chat's id, type, topic, last-updated time, member count, and member list (group and meeting chats show at most 20 members; see memberCount for the full total). Use this to discover chat ids for teams_send_chat_message when that write-gated tool is available, or for teams:///chats/... resource reads. Results are ordered by most recent message first; note that lastUpdatedDateTime is when the chat was renamed or its membership changed, not the last-message time. The signed-in user's own notes-to-self chat typically has the id '48:notes'; if that id is not in the list, the self-chat is the oneOnOne chat whose only member is the signed-in user (use get_me to identify them). This tool lists chats only, not Teams channels. If the response includes a final item with `nextCursor`, there are more results; pass that value as the `cursor` parameter to fetch the next page. Always start with no cursor.",
       "inputSchema": {
         "type": "object",
+        "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
           "cursor": {
-            "type": "string",
-            "description": "Opaque pagination cursor returned in a prior response as `nextCursor`. Pass it back unchanged to fetch the next page; `limit` is ignored when `cursor` is set (the cursor carries the page size). Omit on the first call."
+            "description": "Opaque pagination cursor returned in a prior response as `nextCursor`. Pass it back unchanged to fetch the next page; `limit` is ignored when `cursor` is set (the cursor carries the page size). Omit on the first call.",
+            "type": "string"
           },
           "limit": {
+            "description": "Maximum number of chats to return. Default: 25, max: 25.",
             "type": "integer",
             "minimum": 1,
-            "maximum": 25,
-            "description": "Maximum number of chats to return. Default: 25, max: 25."
+            "maximum": 25
           }
         },
-        "additionalProperties": false,
-        "$schema": "http://json-schema.org/draft-07/schema#"
+        "additionalProperties": false
       },
       "annotations": {
         "readOnlyHint": true
-      },
-      "execution": {
-        "taskSupport": "forbidden"
       }
     },
     {
       "name": "get_me",
-      "description": "Return the signed-in user's own Microsoft 365 profile (displayName, mail, userPrincipalName, id, jobTitle). Use this to learn who the current user is — for example, before filtering searches to 'my' messages or events, or when personalising a response. The mail field is the canonical primary SMTP address; it can be null for guest or unlicensed accounts, in which case userPrincipalName is the best available identifier.",
+      "description": "Return the signed-in user's own Microsoft 365 profile (displayName, mail, userPrincipalName, id, jobTitle) and, for a work or school account, their manager and direct reports. Use this to learn who the current user is — for example, before filtering searches to 'my' messages or events, or when personalising a response — and who 'my manager' or 'my team' is. manager is null when the directory names none; manager or directReports is absent when it could not be read. The mail field is the canonical primary SMTP address; it can be null for guest or unlicensed accounts, in which case userPrincipalName is the best available identifier. Call this before signing an email for the user.",
       "inputSchema": {
         "type": "object",
+        "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {},
-        "additionalProperties": false,
-        "$schema": "http://json-schema.org/draft-07/schema#"
+        "additionalProperties": false
       },
       "annotations": {
         "readOnlyHint": true
-      },
-      "execution": {
-        "taskSupport": "forbidden"
       }
     },
     {
@@ -493,6 +479,7 @@
       "description": "List the channels in a team the signed-in user is a member of. Returns each channel's id, displayName, description, membershipType, and webUrl. Use the id with teams_list_channel_messages (when available) to read the channel, or with teams_send_channel_message / teams_reply_channel_message when those write-gated tools are available.",
       "inputSchema": {
         "type": "object",
+        "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
           "teamId": {
             "type": "string",
@@ -504,21 +491,18 @@
         "required": [
           "teamId"
         ],
-        "additionalProperties": false,
-        "$schema": "http://json-schema.org/draft-07/schema#"
+        "additionalProperties": false
       },
       "annotations": {
         "readOnlyHint": true
-      },
-      "execution": {
-        "taskSupport": "forbidden"
       }
     },
     {
       "name": "teams_list_channel_messages",
-      "description": "List the messages in a Microsoft Teams channel the signed-in user is a member of: by default the channel's top-level messages (conversation roots), or, when parentMessageId is set, the replies in that conversation. Each item carries the message id, sender, timestamps, webUrl, attachments (names and links only), and a sanitized body preview of up to 1000 characters; top-level items also carry a teams:/// uri for read_resource, which returns the full body, mentions, and reactions. Top-level messages come in Graph's order, by last activity in each conversation; use createdDateTime to order replies. System event messages (member added, channel renamed, ...) have a null from and bodyPreview and a messageType other than 'message'. Use a top-level id as the messageId for teams_reply_channel_message when that write-gated tool is available. If the response includes a final item with `nextCursor`, there are more results; pass that value as the `cursor` parameter (keeping the other parameters the same) to fetch the next page. Always start with no cursor.",
+      "description": "List the messages in a Microsoft Teams channel the signed-in user is a member of: by default the channel's top-level messages (conversation roots), or, when parentMessageId is set, the replies in that conversation. Each item carries the message id, sender, timestamps, webUrl, attachments (names and links only), a sanitized body preview of up to 1000 characters, and a teams:/// uri for read_resource, which returns the full body, mentions, and reactions. Top-level messages come in Graph's order, by last activity in each conversation; use createdDateTime to order replies. System event messages (member added, channel renamed, ...) have a null from and bodyPreview and a messageType other than 'message'. Use a top-level id as the messageId for teams_reply_channel_message when that write-gated tool is available. If the response includes a final item with `nextCursor`, there are more results; pass that value as the `cursor` parameter (keeping the other parameters the same) to fetch the next page. Always start with no cursor.",
       "inputSchema": {
         "type": "object",
+        "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
           "teamId": {
             "type": "string",
@@ -533,35 +517,31 @@
             "description": "The id of the channel, typically of the form 19:...@thread.tacv2. Obtain from teams_list_channels."
           },
           "parentMessageId": {
+            "description": "Omit to list the channel's top-level messages (conversation roots). Set to a top-level message id to list the replies in that conversation instead.",
             "type": "string",
             "minLength": 1,
-            "maxLength": 512,
-            "description": "Omit to list the channel's top-level messages (conversation roots). Set to a top-level message id to list the replies in that conversation instead."
+            "maxLength": 512
           },
           "cursor": {
+            "description": "Opaque pagination cursor returned in a prior response as `nextCursor`. Pass it back unchanged, with the same teamId, channelId, and parentMessageId, to fetch the next page; `limit` is ignored when `cursor` is set. Omit on the first call.",
             "type": "string",
-            "maxLength": 4096,
-            "description": "Opaque pagination cursor returned in a prior response as `nextCursor`. Pass it back unchanged, with the same teamId, channelId, and parentMessageId, to fetch the next page; `limit` is ignored when `cursor` is set. Omit on the first call."
+            "maxLength": 4096
           },
           "limit": {
+            "description": "Maximum number of messages to return. Default: 20, max: 50.",
             "type": "integer",
             "minimum": 1,
-            "maximum": 50,
-            "description": "Maximum number of messages to return. Default: 20, max: 50."
+            "maximum": 50
           }
         },
         "required": [
           "teamId",
           "channelId"
         ],
-        "additionalProperties": false,
-        "$schema": "http://json-schema.org/draft-07/schema#"
+        "additionalProperties": false
       },
       "annotations": {
         "readOnlyHint": true
-      },
-      "execution": {
-        "taskSupport": "forbidden"
       }
     },
     {
@@ -569,15 +549,12 @@
       "description": "Return the Microsoft 365 (Microsoft Graph) delegated permissions, also called scopes, that Microsoft Entra currently grants this connector for the signed-in account, as a list of names such as Mail.Read. Use this when the user asks to test or verify the Microsoft 365 connection, asks what the connector is allowed to access for them, or is an administrator setting the connector up for their organization. If Microsoft will not issue a token for this account at all (for example, an administrator has not approved the app for the organization), the call fails with an error that says why, including the AADSTS error code and the Entra trace id an administrator can look up when Entra reported them. Read-only; takes no parameters.",
       "inputSchema": {
         "type": "object",
+        "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {},
-        "additionalProperties": false,
-        "$schema": "http://json-schema.org/draft-07/schema#"
+        "additionalProperties": false
       },
       "annotations": {
         "readOnlyHint": true
-      },
-      "execution": {
-        "taskSupport": "forbidden"
       }
     }
   ]
