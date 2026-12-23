@@ -40,14 +40,24 @@ fn invalid_semantic_completion_error(agent_name: &str) -> String {
 }
 
 fn delegate_failure_error(agent_name: &str, error: &anyhow::Error) -> String {
-    if error
-        .chain()
-        .any(|source| source.is::<zeroclaw_providers::ReliableProviderTerminalFailure>())
-    {
+    if let Some(terminal) = error.chain().find_map(|source| {
+        source.downcast_ref::<zeroclaw_providers::ReliableProviderTerminalFailure>()
+    }) {
         // Reliable's aggregate is the durable retry diagnostic for delegated
         // task records; other typed terminal failures use the delivery projection.
         // fork(#23): the aggregate rides beneath the typed record as context.
-        return format!("Agent '{agent_name}' failed: {error:#}");
+        // fork(#85): the provider's own sentence goes first, the Jira notice
+        // truncates at 300 characters. A 5xx body stays out (upstream #9544).
+        let rendered = format!("{error:#}");
+        let server_fault = terminal.kind()
+            == zeroclaw_providers::ReliableProviderTerminalFailureKind::ProviderServer;
+        return match terminal
+            .detail()
+            .filter(|detail| !server_fault && !rendered.contains(detail))
+        {
+            Some(detail) => format!("Agent '{agent_name}' failed: {detail} — {rendered}"),
+            None => format!("Agent '{agent_name}' failed: {rendered}"),
+        };
     }
 
     crate::agent::turn::outcome::terminal_completion_error_message(error, Some(agent_name))
@@ -7439,6 +7449,127 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Streams one typed refusal, as a provider without a fallback does when it
+    /// declines the request (out of funds, bad key).
+    struct RefusingStreamProvider;
+
+    #[async_trait]
+    impl ModelProvider for RefusingStreamProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("unused")
+        }
+
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        fn supports_streaming_tool_events(&self) -> bool {
+            true
+        }
+
+        fn delegate_turns_should_stream(&self) -> bool {
+            true
+        }
+
+        fn stream_chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+            _options: zeroclaw_providers::traits::StreamOptions,
+        ) -> futures_util::stream::BoxStream<
+            'static,
+            zeroclaw_providers::traits::StreamResult<zeroclaw_providers::traits::StreamEvent>,
+        > {
+            use futures_util::StreamExt as _;
+            futures_util::stream::iter(vec![Err(
+                zeroclaw_providers::traits::StreamError::ModelProviderFailure(anyhow::Error::new(
+                    zeroclaw_providers::ReliableProviderTerminalFailure::new(
+                        zeroclaw_providers::ReliableProviderTerminalFailureKind::ClientRequest,
+                        None,
+                        "model_provider stream error".to_string(),
+                    )
+                    .with_detail(Some("Upstream request failed: Insufficient account funds")),
+                )),
+            )])
+            .boxed()
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for RefusingStreamProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "RefusingStreamProvider"
+        }
+    }
+
+    #[test]
+    fn delegate_failure_does_not_repeat_the_provider_reason() {
+        let error = anyhow::Error::new(
+            zeroclaw_providers::ReliableProviderTerminalFailure::new(
+                zeroclaw_providers::ReliableProviderTerminalFailureKind::ClientRequest,
+                None,
+                "refused: Insufficient account funds".to_string(),
+            )
+            .with_detail(Some("Insufficient account funds")),
+        );
+        assert_eq!(
+            delegate_failure_error("agentic", &error),
+            "Agent 'agentic' failed: refused: Insufficient account funds"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_refusal_without_fallback_names_the_provider_reason() {
+        let reliable = zeroclaw_providers::reliable::ReliableModelProvider::new(
+            "test",
+            vec![(
+                "primary".to_string(),
+                Box::new(RefusingStreamProvider) as Box<dyn ModelProvider>,
+            )],
+            0,
+            1,
+        );
+        let tool = DelegateTool::new(HashMap::new(), None, test_security())
+            .with_runtime_profiles(agentic_runtime_profiles(10))
+            .with_risk_profiles(agentic_risk_profiles(Vec::new()));
+        let result = tool
+            .execute_agentic(
+                "agentic",
+                &agentic_agent_config(),
+                "opencode",
+                "model-test",
+                &reliable,
+                "run",
+                Some(0.2),
+            )
+            .await
+            .unwrap();
+        let error = result.error.expect("delegate must fail");
+        assert!(
+            error.starts_with(
+                "Agent 'agentic' failed: Upstream request failed: Insufficient account funds"
+            ),
+            "got: {error}"
+        );
     }
 
     #[tokio::test]
