@@ -272,6 +272,12 @@ pub(crate) async fn maintain_context_after_round(
             channel: Some(ctx.channel_name.to_string()),
             agent_alias: ctx.agent_alias.map(str::to_string),
             turn_id: Some(ctx.turn_id.to_string()),
+            token_budget: Some(threshold as u64),
+            tokens_before: Some(outcome.tokens_before as u64),
+            tokens_after: Some(outcome.tokens_after as u64),
+            tokens_before_source: Some(zeroclaw_api::agent::TokenCountSource::Estimated),
+            tokens_after_source: Some(zeroclaw_api::agent::TokenCountSource::Estimated),
+            unsatisfiable_floor: None,
         });
     }
 

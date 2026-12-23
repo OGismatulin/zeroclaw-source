@@ -1,4 +1,3 @@
-#![allow(clippy::to_string_in_format_args)]
 //! Memory subsystem: backends, embeddings, consolidation, retrieval.
 //!
 //! ## Reserved Key Prefixes
@@ -34,7 +33,7 @@ pub mod conflict;
 pub mod consolidation;
 pub mod decay;
 pub mod dedup;
-pub mod embeddings;
+use zeroclaw_providers::embedding as embeddings;
 pub mod hygiene;
 pub mod importance;
 pub mod knowledge_graph;
@@ -49,7 +48,9 @@ pub mod policy;
 pub mod policy_gate;
 #[cfg(feature = "memory-postgres")]
 pub mod postgres;
+pub mod principal_plane;
 pub mod qdrant;
+pub mod rag;
 pub mod redact;
 pub mod rerank;
 pub mod response_cache;
@@ -57,45 +58,40 @@ pub mod retrieval;
 pub mod scanned;
 pub mod snapshot;
 pub mod sqlite;
+mod sqlite_permissions;
 pub mod threat;
 pub mod traits;
 pub mod vector;
 
-pub use agent_scoped::AgentScopedMemory;
+pub use agent_scoped::{AgentMemoryGrant, AgentScopedMemory};
 pub use agent_scoped_markdown::{AgentScopedMarkdownMemory, MarkdownPeer};
+use anyhow::Context;
 pub use audit::AuditedMemory;
-#[allow(unused_imports)]
 pub use backend::{
     MemoryBackendKind, MemoryBackendProfile, classify_memory_backend, default_memory_backend_key,
     memory_backend_profile, selectable_memory_backends,
 };
-#[allow(unused_imports)]
-pub use embeddings::EmbeddingIdentity;
 pub use lucid::LucidMemory;
 pub use markdown::MarkdownMemory;
 pub use none::NoneMemory;
-#[allow(unused_imports)]
 pub use policy::PolicyEnforcer;
 #[cfg(feature = "memory-postgres")]
-#[allow(unused_imports)]
 pub use postgres::PostgresMemory;
+pub use principal_plane::PrincipalPlaneMemory;
 pub use qdrant::QdrantMemory;
 pub use rerank::{RerankConfig, RerankStrategy};
 pub use response_cache::ResponseCache;
-#[allow(unused_imports)]
 pub use retrieval::{RetrievalConfig, RetrievalPipeline};
 pub use scanned::ScannedMemory;
 pub use sqlite::SqliteMemory;
+use std::path::Path;
+use std::sync::Arc;
 pub use traits::Memory;
-#[allow(unused_imports)]
 pub use traits::{
     ExportFilter, MemoryCategory, MemoryEntry, ProceduralMessage, is_recent_recall_query,
     normalize_recent_recall_query,
 };
-
-use anyhow::Context;
-use std::path::Path;
-use std::sync::Arc;
+pub use zeroclaw_api::embedding::EmbeddingIdentity;
 use zeroclaw_config::providers::ModelProviders;
 use zeroclaw_config::schema::{
     ActiveStorage, Config, EmbeddingRouteConfig, MemoryConfig, MemoryPolicyConfig,
@@ -712,22 +708,50 @@ pub fn create_memory_with_storage_and_routes(
         }
     }
 
+    build_memory_with_storage(
+        config,
+        active_storage,
+        workspace_dir,
+        Some(&resolved_embedding),
+    )
+}
+
+/// Build the selected backend without the runtime startup maintenance above.
+/// Operator commands use this path without runtime startup maintenance.
+/// SQLite/Lucid imports omit the configured embedder so they cannot reconcile
+/// vectors or send embedding requests.
+fn build_memory_with_storage(
+    config: &MemoryConfig,
+    active_storage: ActiveStorage<'_>,
+    workspace_dir: &Path,
+    resolved_embedding: Option<&ResolvedEmbeddingConfig>,
+) -> anyhow::Result<Box<dyn Memory>> {
+    let backend_name = backend_kind_from_dotted(&config.backend);
+    let backend_kind = classify_memory_backend(&backend_name);
+
+    fn create_embedder(
+        resolved_embedding: Option<&ResolvedEmbeddingConfig>,
+    ) -> Arc<dyn zeroclaw_api::embedding::EmbeddingProvider> {
+        match resolved_embedding {
+            Some(resolved) => Arc::from(embeddings::create_embedding_provider(
+                &resolved.model_provider,
+                resolved.api_key.as_deref(),
+                &resolved.model,
+                resolved.dimensions,
+            )),
+            None => Arc::new(embeddings::NoopEmbedding),
+        }
+    }
+
     fn build_sqlite_memory(
         config: &MemoryConfig,
         sqlite_open_timeout_secs: Option<u64>,
         workspace_dir: &Path,
-        resolved_embedding: &ResolvedEmbeddingConfig,
+        resolved_embedding: Option<&ResolvedEmbeddingConfig>,
     ) -> anyhow::Result<SqliteMemory> {
-        let embedder: Arc<dyn embeddings::EmbeddingProvider> =
-            Arc::from(embeddings::create_embedding_provider(
-                &resolved_embedding.model_provider,
-                resolved_embedding.api_key.as_deref(),
-                &resolved_embedding.model,
-                resolved_embedding.dimensions,
-            ));
+        let embedder = create_embedder(resolved_embedding);
         let has_embedder = embedder.dimensions() > 0;
 
-        #[allow(clippy::cast_possible_truncation)]
         let mem = SqliteMemory::with_embedder(
             "sqlite",
             workspace_dir,
@@ -737,12 +761,15 @@ pub fn create_memory_with_storage_and_routes(
             config.embedding_cache_size,
             sqlite_open_timeout_secs,
             config.search_mode.clone(),
-        )?;
+        )?
+        .with_query_prefix(config.embedding_query_prefix.clone());
 
-        if has_embedder {
+        if let Some(resolved_embedding) = resolved_embedding
+            && has_embedder
+        {
             reconcile_embedding_identity(
                 &mem,
-                &embeddings::EmbeddingIdentity {
+                &zeroclaw_api::embedding::EmbeddingIdentity {
                     provider: resolved_embedding.model_provider.clone(),
                     model: resolved_embedding.model.clone(),
                     dimensions: resolved_embedding.dimensions,
@@ -775,13 +802,7 @@ pub fn create_memory_with_storage_and_routes(
             .context("Qdrant memory backend requires `url` in [storage.qdrant.<alias>]")?;
         let collection = qdrant_cfg.collection.clone();
         let qdrant_api_key = qdrant_cfg.api_key.clone().filter(|s| !s.trim().is_empty());
-        let embedder: Arc<dyn embeddings::EmbeddingProvider> =
-            Arc::from(embeddings::create_embedding_provider(
-                &resolved_embedding.model_provider,
-                resolved_embedding.api_key.as_deref(),
-                &resolved_embedding.model,
-                resolved_embedding.dimensions,
-            ));
+        let embedder = create_embedder(resolved_embedding);
         ::zeroclaw_log::record!(
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
@@ -791,7 +812,8 @@ pub fn create_memory_with_storage_and_routes(
             )
         );
         return wrap_scanned_and_audit(
-            QdrantMemory::new_lazy("qdrant", &url, &collection, qdrant_api_key, embedder),
+            QdrantMemory::new_lazy("qdrant", &url, &collection, qdrant_api_key, embedder)
+                .with_query_prefix(config.embedding_query_prefix.clone()),
             &config.policy,
             workspace_dir,
             config.audit_enabled,
@@ -826,7 +848,7 @@ pub fn create_memory_with_storage_and_routes(
             config,
             sqlite_open_timeout_secs,
             workspace_dir,
-            &resolved_embedding,
+            resolved_embedding,
         )?;
         return wrap_scanned_and_audit(
             build_lucid_memory(workspace_dir, local, active_storage),
@@ -844,7 +866,7 @@ pub fn create_memory_with_storage_and_routes(
                 config,
                 sqlite_open_timeout_secs,
                 workspace_dir,
-                &resolved_embedding,
+                resolved_embedding,
             )
         },
         "",
@@ -872,7 +894,7 @@ enum EmbeddingIdentityOutcome {
 
 fn reconcile_embedding_identity(
     mem: &SqliteMemory,
-    current: &embeddings::EmbeddingIdentity,
+    current: &zeroclaw_api::embedding::EmbeddingIdentity,
     auto_reindex: bool,
 ) -> EmbeddingIdentityOutcome {
     let stored = match mem.stored_embedding_identity() {
@@ -997,31 +1019,37 @@ pub fn create_memory_for_migration(config: &Config) -> anyhow::Result<Box<dyn Me
     // (`create_memory_with_storage_and_routes`) applies the configured
     // `[memory.policy]`, so flagged rows remain withheld from recall
     // wherever `threat_scan_load_time` is enabled.
-    let policy = MemoryPolicyConfig {
+    //
+    // Migration writes also bypass the audit trail: the imported rows are
+    // bulk history, not live memory operations.
+    //
+    // Share storage-aware backend construction with the runtime, but not its
+    // hygiene or snapshot startup behavior. Qdrant needs the configured
+    // dimensions to initialize a fresh collection for operator reads; the
+    // import caller rejects Qdrant, so only SQLite/Lucid omit the embedder.
+    let mut operator_config = config.memory.clone();
+    operator_config.policy = MemoryPolicyConfig {
         threat_scan_on_hit: "block-on-read".into(),
         threat_scan_load_time: false,
         ..MemoryPolicyConfig::default()
     };
+    operator_config.audit_enabled = false;
 
-    // Migration writes bypass the audit trail: the imported rows are bulk
-    // history, not live memory operations.
-    if matches!(classify_memory_backend(&backend), MemoryBackendKind::Lucid) {
-        let local = SqliteMemory::new("sqlite", &config.data_dir)?;
-        return wrap_scanned_and_audit(
-            build_lucid_memory(&config.data_dir, local, config.resolve_active_storage()),
-            &policy,
-            &config.data_dir,
-            false,
-        );
-    }
+    let qdrant_embedding = matches!(classify_memory_backend(&backend), MemoryBackendKind::Qdrant)
+        .then(|| {
+            resolve_embedding_config(
+                &operator_config,
+                &config.embedding_routes,
+                None,
+                Some(&config.providers.models),
+            )
+        });
 
-    create_memory_with_builders(
-        &backend,
+    build_memory_with_storage(
+        &operator_config,
+        config.resolve_active_storage(),
         &config.data_dir,
-        || SqliteMemory::new("sqlite", &config.data_dir),
-        " during migration",
-        &policy,
-        false,
+        qdrant_embedding.as_ref(),
     )
 }
 
@@ -1042,6 +1070,47 @@ fn wrap_in_retrieval_pipeline(memory: Arc<dyn Memory>, config: &MemoryConfig) ->
             ..RetrievalConfig::default()
         },
     ))
+}
+
+/// Local Markdown and disabled agents bypass the install-wide backend.
+enum AgentMemorySource {
+    WorkspaceMarkdown,
+    Disabled,
+    InstallWide,
+}
+
+impl AgentMemorySource {
+    fn for_backend(backend: zeroclaw_config::multi_agent::MemoryBackendKind) -> Self {
+        use zeroclaw_config::multi_agent::MemoryBackendKind as Backend;
+        match backend {
+            Backend::Markdown => Self::WorkspaceMarkdown,
+            Backend::None => Self::Disabled,
+            Backend::Sqlite | Backend::Postgres | Backend::Qdrant | Backend::Lucid => {
+                Self::InstallWide
+            }
+        }
+    }
+}
+
+/// Describe the backend selected for an agent without opening its store or running maintenance.
+pub fn configured_memory_backend(config: &Config, agent_alias: Option<&str>) -> String {
+    let source = agent_alias
+        .and_then(|alias| config.agents.get(alias))
+        .map_or(AgentMemorySource::InstallWide, |agent| {
+            AgentMemorySource::for_backend(agent.memory.backend)
+        });
+    match source {
+        AgentMemorySource::WorkspaceMarkdown => "markdown".into(),
+        AgentMemorySource::Disabled => "none".into(),
+        AgentMemorySource::InstallWide => {
+            let key = backend_kind_from_dotted(&config.memory.backend);
+            if classify_memory_backend(&key) == MemoryBackendKind::Unknown {
+                "markdown".into()
+            } else {
+                key
+            }
+        }
+    }
 }
 
 /// Build the per-agent memory wrapper for `agent_alias`.
@@ -1072,6 +1141,20 @@ pub async fn create_memory_for_agent(
         .get(agent_alias)
         .with_context(|| format!("agents.{agent_alias} is not configured"))?;
     let backend_kind = agent_cfg.memory.backend;
+
+    // Config::validate rejects duplicate source grants, but boot deliberately
+    // remains validation-resilient so operators can repair malformed config
+    // through the dashboard. Refuse the ambiguous grant set at the runtime
+    // boundary before any wrapper can resolve it with order-dependent policy.
+    let mut seen_grants = std::collections::HashSet::new();
+    for grant in &agent_cfg.workspace.read_memory_from {
+        if !seen_grants.insert(grant.as_str()) {
+            anyhow::bail!(
+                "agents.{agent_alias}.workspace.read_memory_from contains duplicate grant for agent {:?}; combine categories into one grant",
+                grant.as_str()
+            );
+        }
+    }
 
     // Typed-memory producers are SQLite-only. Config::validate already
     // rejects this combination on every save path, but boot is
@@ -1105,15 +1188,26 @@ pub async fn create_memory_for_agent(
     // shared backend. Skip the inner-backend factory entirely, but still
     // apply the install-wide policy decorator to own and peer Markdown
     // stores before composition.
-    if matches!(backend_kind, ConfigBackend::Markdown) {
+    let source = AgentMemorySource::for_backend(backend_kind);
+    if matches!(source, AgentMemorySource::WorkspaceMarkdown) {
+        if agent_cfg
+            .workspace
+            .read_memory_from
+            .iter()
+            .any(|grant| grant.categories().is_some())
+        {
+            anyhow::bail!(
+                "agents.{agent_alias}.workspace.read_memory_from contains a category-scoped grant, but Markdown memory does not preserve per-row categories; use an unrestricted grant or a backend with category attribution"
+            );
+        }
         let own_workspace = config.agent_workspace_dir(agent_alias);
         let own: Arc<dyn Memory> = Arc::new(ScannedMemory::new(
             MarkdownMemory::new("markdown", &own_workspace),
             &config.memory.policy,
         ));
         let mut peers: Vec<agent_scoped_markdown::MarkdownPeer> = Vec::new();
-        for peer in &agent_cfg.workspace.read_memory_from {
-            let peer_alias = peer.as_str();
+        for grant in &agent_cfg.workspace.read_memory_from {
+            let peer_alias = grant.as_str();
             let peer_workspace = config.agent_workspace_dir(peer_alias);
             peers.push(agent_scoped_markdown::MarkdownPeer {
                 alias: peer_alias.to_string(),
@@ -1121,6 +1215,9 @@ pub async fn create_memory_for_agent(
                     MarkdownMemory::new("markdown", &peer_workspace),
                     &config.memory.policy,
                 )),
+                allowed_categories: grant
+                    .categories()
+                    .map(|categories| categories.iter().cloned().collect()),
             });
         }
         let scoped = AgentScopedMarkdownMemory::new(agent_alias, own, peers);
@@ -1144,7 +1241,7 @@ pub async fn create_memory_for_agent(
     // attempted store/recall operations on the no-op backend; the
     // install-wide factory wraps `NoneMemory` the same way, and opt-in
     // audit coverage must not become backend/path-dependent.
-    if matches!(backend_kind, ConfigBackend::None) {
+    if matches!(source, AgentMemorySource::Disabled) {
         return Ok(Arc::from(wrap_audit(
             NoneMemory::new("none"),
             &config.data_dir,
@@ -1156,13 +1253,18 @@ pub async fn create_memory_for_agent(
     let inner_arc: Arc<dyn Memory> = Arc::from(inner);
 
     let bound_id = inner_arc.ensure_agent_uuid(agent_alias).await?;
-    let mut allowlist_ids = Vec::with_capacity(agent_cfg.workspace.read_memory_from.len());
-    for peer in &agent_cfg.workspace.read_memory_from {
-        let uuid = inner_arc.ensure_agent_uuid(peer.as_str()).await?;
-        allowlist_ids.push(uuid);
+    let mut grants = Vec::with_capacity(agent_cfg.workspace.read_memory_from.len());
+    for grant in &agent_cfg.workspace.read_memory_from {
+        let uuid = inner_arc.ensure_agent_uuid(grant.as_str()).await?;
+        grants.push(AgentMemoryGrant {
+            agent_id: uuid,
+            categories: grant
+                .categories()
+                .map(|categories| categories.iter().cloned().collect()),
+        });
     }
 
-    let scoped = AgentScopedMemory::new(inner_arc, bound_id, allowlist_ids);
+    let scoped = AgentScopedMemory::new_with_grants(inner_arc, bound_id, grants);
     Ok(wrap_in_retrieval_pipeline(Arc::new(scoped), &config.memory))
 }
 
@@ -1239,7 +1341,9 @@ mod tests {
 
     #[tokio::test]
     async fn per_agent_markdown_factory_applies_memory_policy() {
-        use zeroclaw_config::multi_agent::{AgentAlias, AgentMemoryConfig, MemoryBackendKind};
+        use zeroclaw_config::multi_agent::{
+            AgentAlias, AgentMemoryConfig, MemoryBackendKind, MemoryGrant,
+        };
         use zeroclaw_config::schema::{AliasedAgentConfig, Config};
 
         let tmp = TempDir::new().unwrap();
@@ -1254,7 +1358,7 @@ mod tests {
         alpha
             .workspace
             .read_memory_from
-            .push(AgentAlias::new("beta"));
+            .push(MemoryGrant::Agent(AgentAlias::new("beta")));
         alpha.memory = AgentMemoryConfig {
             backend: MemoryBackendKind::Markdown,
         };
@@ -1309,13 +1413,55 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn per_agent_markdown_factory_rejects_scoped_grant() {
+        use zeroclaw_config::multi_agent::{
+            AgentAlias, AgentMemoryConfig, MemoryBackendKind, MemoryGrant,
+        };
+        use zeroclaw_config::schema::{AliasedAgentConfig, Config};
+
+        let tmp = TempDir::new().unwrap();
+        let alpha_dir = tmp.path().join("alpha");
+        let beta_dir = tmp.path().join("beta");
+        std::fs::create_dir_all(&alpha_dir).unwrap();
+        std::fs::create_dir_all(&beta_dir).unwrap();
+
+        let mut config = Config::default();
+        let mut alpha = AliasedAgentConfig::default();
+        alpha.workspace.path = Some(alpha_dir);
+        alpha.workspace.read_memory_from.push(MemoryGrant::Scoped {
+            agent: AgentAlias::new("beta"),
+            categories: Some(vec!["core".to_string()]),
+        });
+        alpha.memory = AgentMemoryConfig {
+            backend: MemoryBackendKind::Markdown,
+        };
+        let mut beta = AliasedAgentConfig::default();
+        beta.workspace.path = Some(beta_dir);
+        beta.memory = AgentMemoryConfig {
+            backend: MemoryBackendKind::Markdown,
+        };
+        config.agents.insert("alpha".into(), alpha);
+        config.agents.insert("beta".into(), beta);
+
+        let err = match create_memory_for_agent(&config, "alpha", None).await {
+            Ok(_) => panic!("Markdown factory must fail closed for scoped grants"),
+            Err(error) => error,
+        };
+        assert!(
+            err.to_string()
+                .contains("Markdown memory does not preserve per-row categories"),
+            "expected Markdown factory backstop explanation, got: {err}"
+        );
+    }
+
     // ── Embedding identity reconciliation policy────
 
     /// Embedder returning fixed vectors so store() persists real embeddings.
     struct StaticEmbedding(usize);
 
     #[async_trait::async_trait]
-    impl embeddings::EmbeddingProvider for StaticEmbedding {
+    impl zeroclaw_api::embedding::EmbeddingProvider for StaticEmbedding {
         fn name(&self) -> &str {
             "static"
         }
@@ -1341,8 +1487,12 @@ mod tests {
         .unwrap()
     }
 
-    fn ident(provider: &str, model: &str, dimensions: usize) -> embeddings::EmbeddingIdentity {
-        embeddings::EmbeddingIdentity {
+    fn ident(
+        provider: &str,
+        model: &str,
+        dimensions: usize,
+    ) -> zeroclaw_api::embedding::EmbeddingIdentity {
+        zeroclaw_api::embedding::EmbeddingIdentity {
             provider: provider.into(),
             model: model.into(),
             dimensions,
@@ -2203,28 +2353,81 @@ store_timeout_ms = 40000
         );
     }
 
-    /// Regression for the builder-only factory: `qdrant` must never silently
-    /// degrade to the Markdown fallback. On the pre-fix code this returned a
-    /// working handle named "markdown"; now it is an explicit error naming
-    /// supported targets without exposing an internal factory function.
+    /// Regression for the migration/CLI factory: `qdrant` without a resolved
+    /// `[storage.qdrant.<alias>]` entry must never silently degrade to the
+    /// Markdown fallback. Historically (builder-only path) this returned a
+    /// working handle named "markdown"; now the migration factory is routed
+    /// through the same storage-aware resolution as the runtime, so it gives
+    /// the same explicit "needs a storage alias" error instead.
     #[test]
-    fn builder_only_factory_rejects_qdrant_instead_of_markdown_fallback() {
+    fn migration_factory_rejects_qdrant_without_storage_alias_instead_of_markdown_fallback() {
         let tmp = TempDir::new().unwrap();
         let mut config = Config::default();
         config.memory.backend = "qdrant".into();
         config.data_dir = tmp.path().to_path_buf();
         let error = create_memory_for_migration(&config)
             .err()
-            .expect("backend=qdrant must be rejected by the builder-only factory");
+            .expect("backend=qdrant without a storage alias must be rejected");
         let message = error.to_string();
         assert!(
-            message.contains("not supported")
-                && message.contains("sqlite")
-                && message.contains("lucid")
-                && message.contains("markdown"),
-            "error should direct operators to supported targets: {message}"
+            message.contains("storage.qdrant") && message.contains("alias"),
+            "error should direct operators to configure a storage alias: {message}"
         );
-        assert!(!message.contains("create_memory_"));
+        // `.err().expect(...)` above already proves this returned an error
+        // rather than an `Ok` handle of any kind (markdown fallback included).
+    }
+
+    /// The migration/CLI factory (used by `zeroclaw memory
+    /// list`/`get`/`stats`/`clear`) must support Postgres and Qdrant, not
+    /// just sqlite/lucid/markdown — those two backends need resolved
+    /// `[storage.*]` config that the old sqlite-only builder path had no way
+    /// to supply, so `create_memory_for_migration` used to follow the
+    /// `create_memory_with_builders` postgres/qdrant bail arms. Qdrant
+    /// construction is lazy (no server contact),
+    /// so this exercises success end-to-end without a live server; Postgres
+    /// connects eagerly and is covered instead by
+    /// `migration_factory_postgres_without_storage_alias_errors` below,
+    /// which proves it takes the storage-aware error path rather than the
+    /// old unconditional "requires storage config" bail.
+    #[test]
+    fn migration_factory_builds_qdrant_with_storage_config() {
+        let tmp = TempDir::new().unwrap();
+        let raw = r#"
+[memory]
+backend = "qdrant.default"
+
+[storage.qdrant.default]
+url = "http://localhost:6333"
+"#;
+        let mut config: Config = toml::from_str(raw).expect("parse qdrant storage alias");
+        config.data_dir = tmp.path().to_path_buf();
+
+        let mem = create_memory_for_migration(&config)
+            .expect("migration factory must build Qdrant when a storage alias resolves");
+        assert_eq!(mem.name(), "qdrant");
+    }
+
+    /// Companion to the Qdrant case above: without `memory-postgres`
+    /// compiled in, or without a `[storage.postgres.<alias>]` entry, the
+    /// migration factory now surfaces the same storage-aware error the
+    /// runtime gives — not the old unconditional "postgres backend requires
+    /// storage config; call create_memory_with_storage_and_routes instead"
+    /// bail that made `zeroclaw memory list` unusable for every Postgres
+    /// user regardless of config.
+    #[test]
+    fn migration_factory_postgres_without_storage_alias_errors() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config::default();
+        config.memory.backend = "postgres".into();
+        config.data_dir = tmp.path().to_path_buf();
+        let error = create_memory_for_migration(&config)
+            .err()
+            .expect("backend=postgres without a storage alias must be rejected");
+        let message = error.to_string();
+        assert!(
+            !message.contains("call create_memory_with_storage_and_routes"),
+            "must not surface the internal builder-only factory error: {message}"
+        );
     }
 
     /// The storage-aware factory still accepts Qdrant when a
@@ -2252,6 +2455,42 @@ store_timeout_ms = 40000
         )
         .expect("qdrant with resolved storage config must still construct");
         assert_eq!(mem.name(), "qdrant");
+    }
+
+    #[tokio::test]
+    async fn configured_memory_backend_matches_the_opened_agent_store() {
+        use zeroclaw_config::multi_agent::{AgentMemoryConfig, MemoryBackendKind as AgentBackend};
+        use zeroclaw_config::schema::AliasedAgentConfig;
+
+        for (agent_backend, shared_backend, expected) in [
+            (AgentBackend::Markdown, "none", "markdown"),
+            (AgentBackend::None, "sqlite", "none"),
+            (AgentBackend::Postgres, "sqlite.default", "sqlite"),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let mut config = Config {
+                config_path: dir.path().join("config.toml"),
+                data_dir: dir.path().join("data"),
+                ..Config::default()
+            };
+            config.memory.backend = shared_backend.into();
+            config.agents.insert(
+                "worker".into(),
+                AliasedAgentConfig {
+                    memory: AgentMemoryConfig {
+                        backend: agent_backend,
+                    },
+                    ..AliasedAgentConfig::default()
+                },
+            );
+
+            let name = configured_memory_backend(&config, Some("worker"));
+            let memory = create_memory_for_agent(&config, "worker", None)
+                .await
+                .unwrap();
+            assert_eq!(name, expected);
+            assert_eq!(memory.name(), name);
+        }
     }
 
     #[test]
@@ -2821,7 +3060,6 @@ store_timeout_ms = 40000
         assert_eq!(embedder.name(), "openai");
     }
 
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn resolve_embedding_config_no_endpoint_emits_loud_warning() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
@@ -2922,6 +3160,159 @@ store_timeout_ms = 40000
             .unwrap();
         let fresh = handle_a.recall("fact", 10, None, None, None).await.unwrap();
         assert_eq!(fresh.len(), 3, "the decorator must preserve direct recall");
+    }
+
+    #[tokio::test]
+    async fn named_agent_supersession_preserves_history_and_write_ownership() -> anyhow::Result<()>
+    {
+        use zeroclaw_config::multi_agent::MemoryGrant;
+        let tmp = TempDir::new().unwrap();
+        let mut config = agent_config(&tmp);
+        config.memory.audit_enabled = true;
+        config.memory.retrieval_stages = vec!["cache".into()];
+        config.agents.insert("peer".into(), Default::default());
+        config
+            .agents
+            .get_mut("ops")
+            .unwrap()
+            .workspace
+            .read_memory_from = vec![MemoryGrant::Agent("peer".into())];
+        let owner = create_memory_for_agent(&config, "ops", None).await?;
+        let peer = create_memory_for_agent(&config, "peer", None).await?;
+        for (mem, key, text) in [
+            (&owner, "previous", "Parcel pickup at the amber gate"),
+            (&owner, "current", "Parcel pickup at the cobalt gate"),
+            (&peer, "current", "Parcel pickup at the crimson gate"),
+        ] {
+            mem.store(key, text, MemoryCategory::Core, None).await?;
+        }
+        let old = owner.get("previous").await?.unwrap();
+        let new = owner.get("current").await?.unwrap();
+        let foreign = peer.get("current").await?.unwrap();
+        let hits = owner.recall("parcel", 10, None, None, None).await?;
+        assert!(
+            hits.iter().any(|e| e.id == foreign.id),
+            "read grant is live"
+        );
+        // Even a forced-low threshold must not promote ordinary search ranks
+        // to evidence. Both compatible facts remain current without an explicit link.
+        assert!(
+            conflict::check_and_resolve_conflicts(
+                &*owner,
+                "later",
+                "Parcel delivery on Tuesday",
+                &MemoryCategory::Core,
+                0.0
+            )
+            .await?
+            .is_empty()
+        );
+        let scope = zeroclaw_api::memory_traits::PrincipalScope::new("principal")
+            .with_agent(Some("ops".into()));
+        owner
+            .store_for_principal(
+                &scope,
+                "private",
+                "Private parcel locker",
+                MemoryCategory::Core,
+                None,
+            )
+            .await?;
+        let private = owner.get_for_principal(&scope, "private").await?.unwrap();
+        // A replacement that names one row by ID and another by key is ambiguous.
+        owner
+            .store(&new.id, "unrelated fact", MemoryCategory::Core, None)
+            .await?;
+        assert!(
+            owner
+                .supersede(std::slice::from_ref(&old.id), &new.id)
+                .await
+                .is_err()
+        );
+        assert!(owner.forget(&new.id).await?);
+        for (losers, successor) in [
+            (vec![old.id.clone(), foreign.id.clone()], &new.id),
+            (vec![old.id.clone()], &foreign.id),
+            (vec![new.id.clone()], &new.id),
+            (vec![private.id.clone()], &new.id),
+            (vec![old.id.clone()], &private.id),
+        ] {
+            assert!(owner.supersede(&losers, successor).await.is_err());
+        }
+        assert!(
+            owner
+                .get("previous")
+                .await?
+                .unwrap()
+                .superseded_by
+                .is_none()
+        );
+        // Warm this handle after the last rejected write; check it again before
+        // another operation can clear the cache or a reopen can replace it.
+        let before = owner.recall("parcel", 10, None, None, None).await?;
+        assert!(before.iter().any(|e| e.id == old.id));
+        owner
+            .supersede(std::slice::from_ref(&old.id), &new.key)
+            .await?;
+        let after = owner.recall("parcel", 10, None, None, None).await?;
+        assert!(
+            !after.iter().any(|e| e.id == old.id),
+            "stale recall after supersede"
+        );
+        assert!(after.iter().any(|e| e.id == new.id));
+        assert!(after.iter().any(|e| e.id == foreign.id));
+        assert!(
+            owner
+                .supersede(std::slice::from_ref(&new.id), &old.id)
+                .await
+                .is_err()
+        );
+        drop(owner);
+        drop(peer);
+        let reopened = create_memory_for_agent(&config, "ops", None).await?;
+        let history = reopened.get("previous").await?.unwrap();
+        assert_eq!(history.id, old.id);
+        assert_eq!(history.superseded_by.as_deref(), Some(new.id.as_str()));
+        let hits = reopened.recall("parcel", 10, None, None, None).await?;
+        assert!(!hits.iter().any(|e| e.id == old.id));
+        assert!(hits.iter().any(|e| e.id == new.id));
+        assert!(hits.iter().any(|e| e.id == foreign.id));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_memory_for_agent_rejects_duplicate_grants_before_wrapper() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = agent_config(&tmp);
+        config.agents.insert(
+            "beta".to_string(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+        );
+        let scoped = zeroclaw_config::multi_agent::MemoryGrant::Scoped {
+            agent: zeroclaw_config::multi_agent::AgentAlias::new("beta"),
+            categories: Some(vec!["core".to_string()]),
+        };
+        let unrestricted = zeroclaw_config::multi_agent::MemoryGrant::Agent(
+            zeroclaw_config::multi_agent::AgentAlias::new("beta"),
+        );
+
+        for grants in [
+            [scoped.clone(), unrestricted.clone()],
+            [unrestricted, scoped],
+        ] {
+            let mut candidate = config.clone();
+            candidate
+                .agents
+                .get_mut("ops")
+                .unwrap()
+                .workspace
+                .read_memory_from = grants.into();
+            let error = match create_memory_for_agent(&candidate, "ops", None).await {
+                Ok(_) => panic!("ambiguous duplicate grants must fail closed"),
+                Err(error) => error,
+            };
+            assert!(error.to_string().contains("duplicate grant"));
+        }
     }
 
     /// The reserved `"fts"` / `"vector"` stage names do not enable caching, so

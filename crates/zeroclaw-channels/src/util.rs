@@ -1,3 +1,91 @@
+#[cfg(any(
+    test,
+    feature = "channel-discord",
+    feature = "channel-lark",
+    feature = "channel-signal",
+    feature = "channel-slack",
+    feature = "channel-telegram"
+))]
+use std::{collections::HashMap, sync::Arc};
+
+/// Removes a pending approval if its requesting future is cancelled.
+///
+/// The guard is armed immediately after registration. Normal cleanup removes
+/// the entry before disarming so cancellation while waiting for the map lock
+/// cannot leave a stale token behind.
+#[cfg(any(
+    test,
+    feature = "channel-discord",
+    feature = "channel-lark",
+    feature = "channel-signal",
+    feature = "channel-slack",
+    feature = "channel-telegram"
+))]
+pub(crate) struct PendingApprovalGuard<V: Send + 'static> {
+    pending: Arc<tokio::sync::Mutex<HashMap<String, V>>>,
+    token: Option<String>,
+}
+
+#[cfg(any(
+    test,
+    feature = "channel-discord",
+    feature = "channel-lark",
+    feature = "channel-signal",
+    feature = "channel-slack",
+    feature = "channel-telegram"
+))]
+impl<V: Send + 'static> PendingApprovalGuard<V> {
+    pub(crate) fn new(pending: Arc<tokio::sync::Mutex<HashMap<String, V>>>, token: String) -> Self {
+        Self {
+            pending,
+            token: Some(token),
+        }
+    }
+
+    /// The inbound handler removed the entry, or cleanup removed it normally.
+    pub(crate) fn disarm(&mut self) {
+        self.token = None;
+    }
+
+    /// Remove the pending entry before disarming the cancellation guard.
+    pub(crate) async fn remove(&mut self) {
+        let Some(token) = self.token.as_deref() else {
+            return;
+        };
+        self.pending.lock().await.remove(token);
+        self.token = None;
+    }
+}
+
+#[cfg(any(
+    test,
+    feature = "channel-discord",
+    feature = "channel-lark",
+    feature = "channel-signal",
+    feature = "channel-slack",
+    feature = "channel-telegram"
+))]
+impl<V: Send + 'static> Drop for PendingApprovalGuard<V> {
+    fn drop(&mut self) {
+        let Some(token) = self.token.take() else {
+            return;
+        };
+        let pending = Arc::clone(&self.pending);
+        let removed = if let Ok(mut entries) = pending.try_lock() {
+            entries.remove(&token);
+            true
+        } else {
+            false
+        };
+        if removed {
+            return;
+        }
+        zeroclaw_spawn::spawn!(async move {
+            pending.lock().await.remove(&token);
+        });
+    }
+}
+
 #[cfg(any(feature = "channel-slack", feature = "channel-telegram"))]
 use zeroclaw_api::channel::ProgressEvent;
 
@@ -39,9 +127,209 @@ pub fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     s.floor_char_boundary(max_bytes)
 }
 
+#[cfg(any(test, feature = "channel-qq", feature = "channel-telegram"))]
+pub(crate) struct OpenedWorkspaceAttachment {
+    pub file_name: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Open a local attachment strictly relative to `workspace_dir` using a
+/// capability-scoped `cap_std::fs::Dir` handle, verify it is a regular file
+/// before and after opening (preventing FIFO blocking and TOCTOU swaps below
+/// the workspace root), and read its bytes directly from that handle while
+/// enforcing `max_bytes`.
+#[cfg(any(test, feature = "channel-qq", feature = "channel-telegram"))]
+pub(crate) fn read_workspace_attachment_limited(
+    workspace_dir: Option<&std::path::Path>,
+    raw_target: &str,
+    max_bytes: u64,
+) -> anyhow::Result<OpenedWorkspaceAttachment> {
+    use anyhow::Context;
+    use cap_std::ambient_authority;
+    use cap_std::fs::Dir;
+    use std::io::Read;
+    use std::path::{Component, Path, PathBuf};
+
+    fn normalize_lexical(path: &Path) -> PathBuf {
+        let mut normalized = PathBuf::new();
+        for comp in path.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    normalized.pop();
+                }
+                other => normalized.push(other.as_os_str()),
+            }
+        }
+        normalized
+    }
+
+    let workspace_dir = workspace_dir.ok_or_else(|| {
+        anyhow::Error::msg(
+            "workspace directory is not configured; cannot send local attachment path",
+        )
+    })?;
+    let workspace_norm = normalize_lexical(workspace_dir);
+    let workspace_canon = std::fs::canonicalize(workspace_dir).with_context(|| {
+        format!(
+            "workspace_dir {} could not be canonicalized",
+            workspace_dir.display()
+        )
+    })?;
+    let root_dir =
+        Dir::open_ambient_dir(&workspace_canon, ambient_authority()).with_context(|| {
+            format!(
+                "workspace_dir {} could not be opened",
+                workspace_canon.display()
+            )
+        })?;
+
+    let target = raw_target.trim();
+    let target = target.strip_prefix("file://").unwrap_or(target);
+
+    let rel_path: PathBuf = if let Some(rel) = target.strip_prefix("/workspace/") {
+        let candidate = normalize_lexical(&workspace_canon.join(rel));
+        candidate
+            .strip_prefix(&workspace_canon)
+            .map(Path::to_path_buf)
+            .map_err(|_| {
+                anyhow::Error::msg(format!(
+                    "attachment path {raw_target} resolves outside workspace {}",
+                    workspace_canon.display()
+                ))
+            })?
+    } else {
+        let raw_path = Path::new(target);
+        if raw_path.is_absolute() {
+            // Try matching against both the canonical workspace prefix and the
+            // lexically normalized configured workspace prefix so symlinked
+            // workspaces (e.g. macOS `/var` -> `/private/var`, bind mounts) and
+            // Windows `\\?\C:\...` vs `C:\...` paths resolve cleanly before
+            // `cap-std` enforces strict handle confinement.
+            let norm_abs = normalize_lexical(raw_path);
+            norm_abs
+                .strip_prefix(&workspace_canon)
+                .or_else(|_| norm_abs.strip_prefix(&workspace_norm))
+                .map(Path::to_path_buf)
+                .or_else(|_| {
+                    let canon = std::fs::canonicalize(&norm_abs)?;
+                    canon
+                        .strip_prefix(&workspace_canon)
+                        .map(Path::to_path_buf)
+                        .map_err(anyhow::Error::from)
+                })
+                .map_err(|_| {
+                    anyhow::Error::msg(format!(
+                        "attachment path {raw_target} resolves outside workspace {}",
+                        workspace_canon.display()
+                    ))
+                })?
+        } else {
+            let candidate = normalize_lexical(&workspace_canon.join(raw_path));
+            candidate
+                .strip_prefix(&workspace_canon)
+                .map(Path::to_path_buf)
+                .map_err(|_| {
+                    anyhow::Error::msg(format!(
+                        "attachment path {raw_target} resolves outside workspace {}",
+                        workspace_canon.display()
+                    ))
+                })?
+        }
+    };
+
+    if rel_path.as_os_str().is_empty() {
+        anyhow::bail!("attachment path is not a regular file: {raw_target}");
+    }
+
+    // Open strictly through the capability-scoped Dir handle (`cap-std` rejects
+    // symlinks or traversals escaping `root_dir`) using `O_NONBLOCK` on Unix so
+    // a pre-existing or concurrently swapped FIFO/special file always returns
+    // promptly without blocking a worker thread, then verify `is_file()` and
+    // read bounded bytes directly from that exact file handle.
+    let mut open_opts = cap_std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = root_dir.open_with(&rel_path, &open_opts).with_context(|| {
+        format!("attachment path {raw_target} cannot be opened within workspace")
+    })?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("failed to stat attachment handle for {raw_target}"))?;
+    if !metadata.is_file() {
+        anyhow::bail!("attachment path is not a regular file: {raw_target}");
+    }
+    if metadata.len() > max_bytes {
+        anyhow::bail!(
+            "attachment too large ({} bytes, max {}): {raw_target}",
+            metadata.len(),
+            max_bytes
+        );
+    }
+
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read attachment handle for {raw_target}"))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+        anyhow::bail!(
+            "attachment grew past limit ({} bytes, max {}): {raw_target}",
+            bytes.len(),
+            max_bytes
+        );
+    }
+
+    let file_name = rel_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("file")
+        .to_string();
+
+    Ok(OpenedWorkspaceAttachment { file_name, bytes })
+}
+
+/// Pull at most `max_bytes` of the response body, returning what was read and
+/// whether the body continued past the limit.
+///
+/// The limit is applied while reading, so a server that keeps streaming cannot
+/// grow the buffer past `max_bytes`; callers that want the rest of the body
+/// rejected must use [`read_response_body_limited`].
+pub(crate) async fn read_response_body_capped(
+    mut response: reqwest::Response,
+    max_bytes: u64,
+) -> anyhow::Result<(Vec<u8>, bool)> {
+    let mut body = Vec::new();
+
+    while let Some(chunk) = response.chunk().await? {
+        let remaining = max_bytes.saturating_sub(u64::try_from(body.len()).unwrap_or(u64::MAX));
+        let room = usize::try_from(remaining).unwrap_or(usize::MAX);
+        if chunk.len() > room {
+            body.extend_from_slice(&chunk[..room]);
+            return Ok((body, true));
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    Ok((body, false))
+}
+
+/// Read at most `max_bytes` of the response body, dropping anything past the limit.
+pub(crate) async fn read_response_body_truncated(
+    response: reqwest::Response,
+    max_bytes: u64,
+) -> anyhow::Result<Vec<u8>> {
+    let (body, _truncated) = read_response_body_capped(response, max_bytes).await?;
+    Ok(body)
+}
+
 #[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
 pub(crate) async fn read_response_body_limited(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     max_bytes: u64,
 ) -> anyhow::Result<Vec<u8>> {
     if let Some(content_length) = response.content_length()
@@ -52,23 +340,15 @@ pub(crate) async fn read_response_body_limited(
         );
     }
 
-    let mut body = Vec::new();
-
-    while let Some(chunk) = response.chunk().await? {
-        let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-        let next_len = u64::try_from(body.len())
-            .unwrap_or(u64::MAX)
-            .saturating_add(chunk_len);
-        if next_len > max_bytes {
-            anyhow::bail!("response body exceeds {max_bytes}-byte limit");
-        }
-        body.extend_from_slice(&chunk);
+    let (body, truncated) = read_response_body_capped(response, max_bytes).await?;
+    if truncated {
+        anyhow::bail!("response body exceeds {max_bytes}-byte limit");
     }
 
     Ok(body)
 }
 
-#[cfg(all(test, any(feature = "channel-mattermost", feature = "channel-qq")))]
+#[cfg(test)]
 pub(crate) async fn spawn_raw_http_response(
     raw_response: Vec<u8>,
     hold_open: bool,
@@ -93,178 +373,10 @@ pub(crate) async fn spawn_raw_http_response(
 
 pub const BLOCK_KIT_PREFIX: &str = "__ZEROCLAW_BLOCK_KIT__";
 
+/// Strip tool-call envelopes (`<tool_call>`, `<function_calls>` and the other
+/// dialects the orchestrator recognises) from text before a channel delivers it.
 pub fn strip_tool_call_tags(message: &str) -> String {
-    const TOOL_CALL_OPEN_TAGS: [&str; 7] = [
-        "<function_calls>",
-        "<function_call>",
-        "<tool_call>",
-        "<toolcall>",
-        "<tool-call>",
-        "<tool>",
-        "<invoke>",
-    ];
-
-    fn find_first_tag<'a>(haystack: &str, tags: &'a [&'a str]) -> Option<(usize, &'a str)> {
-        tags.iter()
-            .filter_map(|tag| haystack.find(tag).map(|idx| (idx, *tag)))
-            .min_by_key(|(idx, _)| *idx)
-    }
-
-    fn matching_close_tag(open_tag: &str) -> Option<&'static str> {
-        match open_tag {
-            "<function_calls>" => Some("</function_calls>"),
-            "<function_call>" => Some("</function_call>"),
-            "<tool_call>" => Some("</tool_call>"),
-            "<toolcall>" => Some("</toolcall>"),
-            "<tool-call>" => Some("</tool-call>"),
-            "<tool>" => Some("</tool>"),
-            "<invoke>" => Some("</invoke>"),
-            _ => None,
-        }
-    }
-
-    fn extract_first_json_end(input: &str) -> Option<usize> {
-        let trimmed = input.trim_start();
-        let trim_offset = input.len().saturating_sub(trimmed.len());
-
-        for (byte_idx, ch) in trimmed.char_indices() {
-            if ch != '{' && ch != '[' {
-                continue;
-            }
-
-            let slice = &trimmed[byte_idx..];
-            let mut stream =
-                serde_json::Deserializer::from_str(slice).into_iter::<serde_json::Value>();
-            if let Some(Ok(_value)) = stream.next() {
-                let consumed = stream.byte_offset();
-                if consumed > 0 {
-                    return Some(trim_offset + byte_idx + consumed);
-                }
-            }
-        }
-
-        None
-    }
-
-    fn strip_leading_close_tags(mut input: &str) -> &str {
-        loop {
-            let trimmed = input.trim_start();
-            if !trimmed.starts_with("</") {
-                return trimmed;
-            }
-
-            let Some(close_end) = trimmed.find('>') else {
-                return "";
-            };
-            input = &trimmed[close_end + 1..];
-        }
-    }
-
-    fn tool_structure_runs_to_end(inner: &str) -> bool {
-        let mut rest = inner.trim_start();
-        // Consume a run of `<...>` tags (and whitespace between them).
-        while rest.starts_with('<') {
-            match rest.find('>') {
-                Some(gt) => rest = rest[gt + 1..].trim_start(),
-                // Cut off mid-tag (no closing '>') — a classic truncation.
-                None => return true,
-            }
-        }
-        let tail = rest.trim();
-        if tail.is_empty() {
-            // Tags ran cleanly to the end → truncation.
-            return true;
-        }
-        // Non-empty tail: prose ⇒ inline example (keep); otherwise it's a
-        // truncated tag/param value (drop).
-        !looks_like_prose(tail)
-    }
-
-    // Heuristic: does `text` read like resumed natural-language prose (as opposed
-    // to a cut-off parameter value)? True on an internal sentence boundary
-    // (". " / "! " / "? " + a letter) or a multi-word string that ends like a
-    // sentence. Deliberately lenient so ambiguous tails are kept, not dropped.
-    fn looks_like_prose(text: &str) -> bool {
-        let bytes = text.as_bytes();
-        for i in 0..bytes.len().saturating_sub(1) {
-            if matches!(bytes[i], b'.' | b'!' | b'?')
-                && matches!(bytes[i + 1], b' ' | b'\n' | b'\t')
-                && text[i + 1..]
-                    .trim_start()
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_alphabetic())
-            {
-                return true;
-            }
-        }
-        let trimmed = text.trim_end();
-        let ends_like_sentence = trimmed
-            .chars()
-            .last()
-            .is_some_and(|c| matches!(c, '.' | '!' | '?'))
-            && trimmed
-                .chars()
-                .rev()
-                .nth(1)
-                .is_some_and(|c| c.is_alphabetic());
-        ends_like_sentence && text.trim().contains(' ')
-    }
-
-    let mut kept_segments = Vec::new();
-    let mut remaining = message;
-
-    while let Some((start, open_tag)) = find_first_tag(remaining, &TOOL_CALL_OPEN_TAGS) {
-        let before = &remaining[..start];
-        if !before.is_empty() {
-            kept_segments.push(before.to_string());
-        }
-
-        let Some(close_tag) = matching_close_tag(open_tag) else {
-            break;
-        };
-        let after_open = &remaining[start + open_tag.len()..];
-
-        if let Some(close_idx) = after_open.find(close_tag) {
-            remaining = &after_open[close_idx + close_tag.len()..];
-            continue;
-        }
-
-        if let Some(consumed_end) = extract_first_json_end(after_open) {
-            remaining = strip_leading_close_tags(&after_open[consumed_end..]);
-            continue;
-        }
-
-        let inner = after_open.trim_start();
-        let inner_lower = inner.to_ascii_lowercase();
-        let looks_like_tool_structure = inner_lower.starts_with("<invoke")
-            || inner_lower.starts_with("<parameter")
-            || inner_lower.starts_with("<tool")
-            || inner_lower.starts_with("<function")
-            || inner.starts_with('{')
-            || inner.starts_with('[');
-        if looks_like_tool_structure && tool_structure_runs_to_end(inner) {
-            remaining = "";
-            break;
-        }
-
-        kept_segments.push(remaining[start..].to_string());
-        remaining = "";
-        break;
-    }
-
-    if !remaining.is_empty() {
-        kept_segments.push(remaining.to_string());
-    }
-
-    let mut result = kept_segments.concat();
-
-    // Clean up any resulting blank lines (but preserve paragraphs)
-    while result.contains("\n\n\n") {
-        result = result.replace("\n\n\n", "\n\n");
-    }
-
-    result.trim().to_string()
+    crate::orchestrator::strip_tool_call_tags(message)
 }
 
 /// Recognized attachment marker kinds (e.g. `[IMAGE:/path]`, `[DOCUMENT:url]`).
@@ -321,6 +433,90 @@ pub(crate) fn parse_attachment_markers_of_kinds(
     }
 
     (cleaned.trim().to_string(), attachments)
+}
+
+/// Minimum reply size, in bytes, that earns a voice note. Byte-measured, so a
+/// non-ASCII reply clears the floor with fewer characters than an ASCII one.
+#[cfg(any(feature = "channel-telegram", feature = "whatsapp-web", test))]
+const MIN_VOICE_REPLY_BYTES: usize = 40;
+
+/// Bytes allowed between the brackets of a leading expressive audio tag. Real
+/// tags are short (`[whispers]`, `[strong French accent]`); the bound keeps a
+/// long bracketed block from passing as one.
+#[cfg(any(feature = "channel-telegram", feature = "whatsapp-web", test))]
+const MAX_AUDIO_TAG_INNER_BYTES: usize = 32;
+
+/// Classify a reply that opens with `[`. Returns the skip reason when the
+/// bracketed run is machine output, or `None` when it is an expressive audio
+/// tag (`[whispers]`, `[very excited]`) decorating real prose.
+///
+/// Audio tags are stage directions that TTS engines interpret rather than
+/// speak, so a reply opening with one is prose and belongs in a voice note.
+#[cfg(any(feature = "channel-telegram", feature = "whatsapp-web", test))]
+fn leading_bracket_skip_reason(content: &str) -> Option<&'static str> {
+    let after_open = content.strip_prefix('[')?;
+
+    // JSON-looking openers: `[{`, `["`, `[0`-`[9`, `[]`.
+    if after_open.starts_with(|c: char| matches!(c, '{' | '"' | ']') || c.is_ascii_digit()) {
+        return Some("json_array");
+    }
+
+    // No closing bracket at all, so nothing identifies this as a tag.
+    let Some(close) = after_open.find(']') else {
+        return Some("unclosed_bracket");
+    };
+    let inner = &after_open[..close];
+    let tail = &after_open[close + 1..];
+
+    // Attachment markers always carry `:` (`[IMAGE:/path]`), because both
+    // parsers key on `split_once(':')`. Audio tags never do, so the colon is
+    // what keeps a filesystem path from being read aloud.
+    if inner.contains(':') {
+        return Some("attachment_marker");
+    }
+    // Markdown link: `[text](url)`. Without this the URL would be spoken.
+    if tail.starts_with('(') {
+        return Some("markdown_link");
+    }
+    // Too long to be a stage direction, so treat it as an unknown bracketed
+    // block and keep the pre-existing rejection rather than guessing.
+    if inner.len() > MAX_AUDIO_TAG_INNER_BYTES {
+        return Some("bracketed_prefix");
+    }
+
+    None
+}
+
+/// Why a reply was not queued as a TTS voice note, or `None` when it is worth
+/// speaking. Voice chats mirror the agent's prose, not its plumbing: URLs,
+/// JSON, code blocks, raw tool output and one-line status make poor audio.
+#[cfg(any(feature = "channel-telegram", feature = "whatsapp-web", test))]
+pub(crate) fn voice_reply_skip_reason(content: &str) -> Option<&'static str> {
+    if content.len() <= MIN_VOICE_REPLY_BYTES {
+        return Some("too_short");
+    }
+    if content.starts_with("http") {
+        return Some("url_prefix");
+    }
+    if content.starts_with('{') {
+        return Some("json_object");
+    }
+    if let Some(reason) = leading_bracket_skip_reason(content) {
+        return Some(reason);
+    }
+    if content.starts_with("Error") {
+        return Some("error_prefix");
+    }
+    if content.contains("```") {
+        return Some("code_fence");
+    }
+    if content.contains("tool_call") {
+        return Some("tool_call_marker");
+    }
+    if content.contains("wttr.in") {
+        return Some("weather_tool_output");
+    }
+    None
 }
 
 /// A native location pin parsed from a `[LOCATION:...]` marker. Shared by
@@ -399,6 +595,7 @@ pub(crate) fn format_location_content(lat: f64, lng: f64, name: Option<&str>) ->
 
 #[cfg(any(
     feature = "channel-discord",
+    feature = "channel-mattermost",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-whatsapp-cloud",
@@ -454,6 +651,7 @@ pub fn parse_approval_reply(
 /// switch cannot desync the prompt from [`parse_approval_reply`].
 #[cfg(any(
     feature = "channel-discord",
+    feature = "channel-mattermost",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-whatsapp-cloud",
@@ -464,7 +662,9 @@ pub(crate) fn build_yesno_approval_prompt(
     token: &str,
     tool_name: &str,
     arguments_summary: &str,
+    position: Option<(u32, u32)>,
 ) -> String {
+    let position_line = approval_position_line(position);
     let heading = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-heading-shout");
     let tool_label = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-tool-label");
     let args_label = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-args-label");
@@ -480,8 +680,44 @@ pub(crate) fn build_yesno_approval_prompt(
         ],
     );
     format!(
-        "{heading} [{token}]\n{tool_label}: {tool_name}\n{args_label}: {arguments_summary}\n\n{reply}"
+        "{heading} [{token}]\n{position_line}{tool_label}: {tool_name}\n{args_label}: {arguments_summary}\n\n{reply}"
     )
+}
+
+/// Localized `Tool call 2 of 3` line for an approval prompt, already
+/// newline-terminated, or empty when there is no counter to show.
+///
+/// Kept here so every adapter renders the same wording from the same
+/// catalogue key and the phrasing cannot drift per channel.
+#[cfg(any(
+    feature = "channel-discord",
+    feature = "channel-mattermost",
+    feature = "channel-signal",
+    feature = "channel-slack",
+    feature = "channel-whatsapp-cloud",
+    feature = "whatsapp-web",
+    feature = "channel-matrix",
+    feature = "channel-telegram",
+    feature = "channel-lark",
+    test
+))]
+pub(crate) fn approval_position_line(position: Option<(u32, u32)>) -> String {
+    match position {
+        // `1 of 1` tells the operator nothing they did not already know. The
+        // rule lives here so no adapter has to remember it.
+        Some((_, total)) if total <= 1 => String::new(),
+        Some((index, total)) => {
+            let text = zeroclaw_runtime::i18n::get_required_cli_string_with_args(
+                "channel-approval-position",
+                &[
+                    ("index", index.to_string().as_str()),
+                    ("total", total.to_string().as_str()),
+                ],
+            );
+            format!("{text}\n")
+        }
+        None => String::new(),
+    }
 }
 
 /// Localized text-reply approval prompt using approve/deny/always reply
@@ -492,28 +728,51 @@ pub(crate) fn build_approve_deny_approval_prompt(
     token: &str,
     tool_name: &str,
     arguments_summary: &str,
+    position: Option<(u32, u32)>,
 ) -> String {
-    let heading = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-heading-shout");
-    let tool_label = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-tool-label");
-    let args_label = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-args-label");
+    let header = build_approval_prompt_header(token, tool_name, arguments_summary, position);
+    let reply = build_approve_deny_reply_instruction(token);
+    format!("{header}\n\n{reply}")
+}
+
+/// The `<TOKEN> approve` / `<TOKEN> deny` / `<TOKEN> always` reply line of an
+/// approve/deny approval prompt.
+#[cfg(any(feature = "channel-matrix", test))]
+pub(crate) fn build_approve_deny_reply_instruction(token: &str) -> String {
     let approve_command = format!("{token} {APPROVAL_REPLY_APPROVE}");
     let deny_command = format!("{token} {APPROVAL_REPLY_DENY}");
     let always_command = format!("{token} {APPROVAL_REPLY_ALWAYS}");
-    let reply = zeroclaw_runtime::i18n::get_required_cli_string_with_args(
+    zeroclaw_runtime::i18n::get_required_cli_string_with_args(
         "channel-approval-reply-instruction-approve-deny",
         &[
             ("approve_command", approve_command.as_str()),
             ("deny_command", deny_command.as_str()),
             ("always_command", always_command.as_str()),
         ],
-    );
+    )
+}
+
+/// Heading, position, tool and arguments lines of a Matrix approval prompt,
+/// without the reply instruction.
+#[cfg(any(feature = "channel-matrix", test))]
+pub(crate) fn build_approval_prompt_header(
+    token: &str,
+    tool_name: &str,
+    arguments_summary: &str,
+    position: Option<(u32, u32)>,
+) -> String {
+    let position_line = approval_position_line(position);
+    let heading = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-heading-shout");
+    let tool_label = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-tool-label");
+    let args_label = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-args-label");
     format!(
-        "{heading} [{token}]\n{tool_label}: {tool_name}\n{args_label}: {arguments_summary}\n\n{reply}"
+        "{heading} [{token}]\n{position_line}{tool_label}: {tool_name}\n{args_label}: {arguments_summary}"
     )
 }
 
 #[cfg(any(
-    feature = "channel-matrix",
+    feature = "channel-discord",
+    feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram",
     test
@@ -525,7 +784,9 @@ pub(crate) struct PendingApproval {
 }
 
 #[cfg(any(
+    feature = "channel-discord",
     feature = "channel-matrix",
+    feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram",
     test
@@ -539,7 +800,9 @@ pub(crate) enum PendingApprovalResolution {
 }
 
 #[cfg(any(
+    feature = "channel-discord",
     feature = "channel-matrix",
+    feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram",
     test
@@ -551,7 +814,12 @@ impl PendingApprovalResolution {
     }
 }
 
-#[cfg(any(feature = "channel-matrix", feature = "channel-slack", test))]
+#[cfg(any(
+    feature = "channel-discord",
+    feature = "channel-signal",
+    feature = "channel-slack",
+    test
+))]
 pub(crate) async fn resolve_pending_approval(
     pending_approvals: &tokio::sync::Mutex<std::collections::HashMap<String, PendingApproval>>,
     token: &str,
@@ -571,7 +839,8 @@ pub(crate) async fn resolve_pending_approval(
 }
 
 #[cfg(any(
-    feature = "channel-matrix",
+    feature = "channel-discord",
+    feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram",
     test
@@ -613,12 +882,74 @@ pub fn conversation_history_key(msg: &zeroclaw_api::channel::ChannelMessage) -> 
     }
 }
 
+/// Fail with the vendor's status and body when an HTTP response is not a
+/// success, otherwise hand the response back so the caller can read it.
+///
+/// This is the one shape twenty-nine hand-written checks shared: a status
+/// test, the status captured, the body read best-effort, and
+/// `"<what> failed (<status>): <body>"`. Keeping the message byte-identical
+/// means callers migrate without changing what an operator sees in a log.
+/// Sites that need something else, such as a typed error, a sanitized body, a
+/// status-specific retry, or a body that must stay unread so it can be
+/// streamed — keep their own check on purpose.
+#[cfg(any(
+    feature = "channel-dingtalk",
+    feature = "channel-discord",
+    feature = "channel-line",
+    feature = "channel-mochat",
+    feature = "channel-qq",
+    feature = "channel-twitter",
+    feature = "channel-wechat",
+    feature = "channel-wecom"
+))]
+pub(crate) async fn ensure_success(
+    resp: reqwest::Response,
+    what: &str,
+) -> anyhow::Result<reqwest::Response> {
+    if resp.status().is_success() {
+        return Ok(resp);
+    }
+    let status = resp.status();
+    let err = resp.text().await.unwrap_or_default();
+    anyhow::bail!("{what} failed ({status}): {err}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(feature = "channel-qq")]
+    #[tokio::test]
+    async fn ensure_success_passes_a_success_through_and_reports_status_and_body_otherwise() {
+        let (url, server) = spawn_raw_http_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            false,
+        )
+        .await;
+        let resp = reqwest::get(&url).await.unwrap();
+        let resp = ensure_success(resp, "QQ sendMessage").await.unwrap();
+        assert_eq!(resp.text().await.unwrap(), "ok");
+        server.await.unwrap();
+
+        let (url, server) = spawn_raw_http_response(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\n\r\nboom!".to_vec(),
+            false,
+        )
+        .await;
+        let resp = reqwest::get(&url).await.unwrap();
+        let err = ensure_success(resp, "QQ sendMessage").await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "QQ sendMessage failed (500 Internal Server Error): boom!"
+        );
+        server.await.unwrap();
+    }
+
     /// Verifies the exported compatibility wrapper retains the legacy UTF-8 boundary contract.
-    #[allow(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "tests the deprecated floor_char_boundary wrapper the crate still exports"
+    )]
     #[test]
     fn floor_char_boundary_compatibility_wrapper_delegates_to_std() {
         let text = "abc😀def";
@@ -627,7 +958,6 @@ mod tests {
         assert_eq!(floor_char_boundary(text, usize::MAX), text.len());
     }
 
-    #[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
     async fn response_from_raw_http(
         raw_response: Vec<u8>,
         hold_open: bool,
@@ -675,6 +1005,47 @@ mod tests {
         server.await.unwrap();
 
         assert_eq!(body, b"abcde");
+    }
+
+    #[tokio::test]
+    async fn truncated_response_body_stops_at_the_limit_of_an_unterminated_body() {
+        let (response, server) = response_from_raw_http(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n".to_vec(),
+            true,
+        )
+        .await;
+
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_response_body_truncated(response, 5),
+        )
+        .await
+        .expect("a body without an end must be cut at the limit")
+        .unwrap();
+        server.abort();
+
+        assert_eq!(body, b"abcde");
+    }
+
+    #[tokio::test]
+    async fn capped_response_body_reports_a_truncated_body() {
+        let (response, server) = response_from_raw_http(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n".to_vec(),
+            true,
+        )
+        .await;
+
+        let (body, truncated) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_response_body_capped(response, 5),
+        )
+        .await
+        .expect("a body without an end must be cut at the limit")
+        .unwrap();
+        server.abort();
+
+        assert_eq!(body, b"abcde");
+        assert!(truncated);
     }
 
     #[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
@@ -771,6 +1142,24 @@ mod tests {
     }
 
     #[test]
+    fn strip_removes_every_tool_call_dialect() {
+        for name in [
+            "function_calls",
+            "function_call",
+            "tool_call",
+            "tool-call",
+            "toolcall",
+            "invoke",
+            "tool",
+        ] {
+            let closed = format!("A <{name}>{{\"name\":\"shell\"}}</{name}> B");
+            assert_eq!(strip_tool_call_tags(&closed), "A  B", "{name}");
+            let unclosed = format!("A <{name}>{{\"name\":\"shell\"}}");
+            assert_eq!(strip_tool_call_tags(&unclosed), "A", "{name}");
+        }
+    }
+
+    #[test]
     fn parse_attachment_markers_extracts_known_kinds() {
         let (cleaned, attachments) =
             parse_attachment_markers("Here [IMAGE:/tmp/a.png] and [DOCUMENT:/tmp/b.pdf] done");
@@ -785,6 +1174,21 @@ mod tests {
         let (cleaned, attachments) = parse_attachment_markers("Check [UNKNOWN:foo] out");
         assert_eq!(cleaned, "Check [UNKNOWN:foo] out");
         assert!(attachments.is_empty());
+    }
+
+    #[test]
+    fn parse_attachment_markers_delivers_echoed_media_placeholder_as_prose() {
+        // A text-only model sees the degradation placeholder in its history
+        // and may repeat it; the reply must reach the user as readable text,
+        // not as a marker or a stray bracket span.
+        let reply = format!(
+            "I can't view that, it shows as {}.",
+            zeroclaw_providers::multimodal::MEDIA_PLACEHOLDER
+        );
+        let (cleaned, attachments) = parse_attachment_markers(&reply);
+        assert_eq!(cleaned, reply);
+        assert!(attachments.is_empty());
+        assert!(!cleaned.contains('['));
     }
 
     #[test]
@@ -826,6 +1230,163 @@ mod tests {
             attachments,
             vec![("LOCATION".to_string(), "40.7,-74.0".to_string())]
         );
+    }
+
+    /// A reply opening with an ElevenLabs v3 expressive audio tag is prose
+    /// written for speech, so it must reach TTS rather than be filtered out
+    /// as machine output.
+    #[test]
+    fn voice_reply_accepts_leading_audio_tags() {
+        for content in [
+            "[dramatic] Signori, si alza il sipario sulla serata.",
+            "[exhales] Ascoltate, ascoltate... e l'aria della sera.",
+            "[very excited] Ho finito di preparare il tuo riepilogo!",
+            "[pause 2s] Adesso arriva la parte piu interessante del racconto.",
+            "[strong French accent] Bonjour, comment allez-vous aujourd'hui?",
+            "[whispers][slowly] Ascoltate bene quello che sto per dire.",
+        ] {
+            assert_eq!(voice_reply_skip_reason(content), None, "input: {content}");
+        }
+    }
+
+    /// The control case from the report: prose with no leading bracket was
+    /// always voiced and must stay that way.
+    #[test]
+    fn voice_reply_accepts_plain_prose() {
+        assert_eq!(
+            voice_reply_skip_reason("Si apra il sipario, si accordi l'orchestra!"),
+            None
+        );
+    }
+
+    #[test]
+    fn voice_reply_keeps_markdown_prose_eligible() {
+        assert_eq!(
+            voice_reply_skip_reason(
+                "**Summary:** the deployment completed successfully and is ready for review."
+            ),
+            None
+        );
+    }
+
+    /// The bracket clause still has to reject genuine machine output. An
+    /// attachment marker reaching TTS would read a filesystem path aloud.
+    #[test]
+    fn voice_reply_rejects_bracketed_machine_output() {
+        for (content, expected) in [
+            (
+                "[{\"a\":1},{\"b\":2}] ecco il meteo di oggi per Roma.",
+                "json_array",
+            ),
+            (
+                "[\"alpha\",\"beta\",\"gamma\",\"delta\",\"epsilon\"]",
+                "json_array",
+            ),
+            (
+                "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]",
+                "json_array",
+            ),
+            (
+                "[] plus filler text to clear the length floor here",
+                "json_array",
+            ),
+            (
+                "[IMAGE:/home/pi/chart.png] Ecco il grafico richiesto.",
+                "attachment_marker",
+            ),
+            (
+                "[VOICE:/tmp/zeroclaw/out.ogg] Nota vocale registrata.",
+                "attachment_marker",
+            ),
+            (
+                "[DOCUMENT:https://example.com/report.pdf] Ecco il file.",
+                "attachment_marker",
+            ),
+            (
+                "[Guida](https://example.com/docs) ecco il link utile.",
+                "markdown_link",
+            ),
+            (
+                "[unclosed tag and a sentence that never closes it",
+                "unclosed_bracket",
+            ),
+            (
+                "[didascalia molto lunga che sfora il limite dei tag] ok",
+                "bracketed_prefix",
+            ),
+        ] {
+            assert_eq!(
+                voice_reply_skip_reason(content),
+                Some(expected),
+                "input: {content}"
+            );
+        }
+    }
+
+    /// The clauses that predate the audio-tag fix keep their behavior.
+    #[test]
+    fn voice_reply_rejects_non_bracket_machine_output() {
+        for (content, expected) in [
+            (
+                "{\"ok\":true,\"result\":{\"message_id\":123456}}",
+                "json_object",
+            ),
+            (
+                "https://example.com/a/very/long/path/that/clears",
+                "url_prefix",
+            ),
+            (
+                "Error: the provider refused the request again.",
+                "error_prefix",
+            ),
+            (
+                "Ecco:\n```bash\nls -la\n``` e poi fammi sapere tutto.",
+                "code_fence",
+            ),
+            (
+                "Ho ricevuto un tool_call malformato, riprovo.",
+                "tool_call_marker",
+            ),
+            (
+                "Meteo da wttr.in: Roma 21 gradi, cielo sereno.",
+                "weather_tool_output",
+            ),
+        ] {
+            assert_eq!(
+                voice_reply_skip_reason(content),
+                Some(expected),
+                "input: {content}"
+            );
+        }
+    }
+
+    /// The length floor is measured on the full reply, tag included, so a
+    /// leading tag can never shorten a reply into rejection.
+    #[test]
+    fn voice_reply_length_floor_is_measured_on_the_full_reply() {
+        assert_eq!(voice_reply_skip_reason(&"x".repeat(41)), None);
+        assert_eq!(voice_reply_skip_reason(&"x".repeat(40)), Some("too_short"));
+        assert_eq!(
+            voice_reply_skip_reason(&format!("[whispers]{}", "x".repeat(31))),
+            None
+        );
+        assert_eq!(voice_reply_skip_reason("[laughs]"), Some("too_short"));
+        assert_eq!(
+            voice_reply_skip_reason("[dramatic] Ciao!"),
+            Some("too_short")
+        );
+    }
+
+    /// Pins the classifier so a refactor that breaks tag recognition or the
+    /// marker guard fails loudly rather than silently.
+    #[test]
+    fn leading_bracket_classifier_distinguishes_tags_from_markers() {
+        assert_eq!(leading_bracket_skip_reason("[whispers] rest"), None);
+        assert_eq!(
+            leading_bracket_skip_reason("[IMAGE:/x] rest"),
+            Some("attachment_marker")
+        );
+        assert_eq!(leading_bracket_skip_reason("no bracket here"), None);
     }
 
     #[test]
@@ -920,6 +1481,52 @@ mod tests {
         assert!(token.chars().all(|c| c.is_ascii_alphanumeric()));
     }
 
+    #[tokio::test]
+    async fn pending_approval_guard_removes_entry_after_cancellation() {
+        let pending = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        pending.lock().await.insert("cancelled".to_string(), ());
+        let (armed_tx, armed_rx) = tokio::sync::oneshot::channel();
+        let task_pending = Arc::clone(&pending);
+        let task = zeroclaw_spawn::spawn!(async move {
+            let _guard = PendingApprovalGuard::new(task_pending, "cancelled".to_string());
+            let _ = armed_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        armed_rx.await.unwrap();
+        task.abort();
+        let _ = task.await;
+
+        assert!(!pending.lock().await.contains_key("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn pending_approval_guard_remove_takes_entry_and_disarms_drop() {
+        let pending = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        pending.lock().await.insert("removed".to_string(), ());
+        let mut guard = PendingApprovalGuard::new(Arc::clone(&pending), "removed".to_string());
+
+        guard.remove().await;
+        assert!(!pending.lock().await.contains_key("removed"));
+
+        // A still-armed guard would remove this re-registered entry on drop.
+        pending.lock().await.insert("removed".to_string(), ());
+        drop(guard);
+
+        assert!(pending.lock().await.contains_key("removed"));
+    }
+
+    #[tokio::test]
+    async fn pending_approval_guard_disarm_leaves_entry_on_drop() {
+        let pending = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        pending.lock().await.insert("claimed".to_string(), ());
+        let mut guard = PendingApprovalGuard::new(Arc::clone(&pending), "claimed".to_string());
+
+        guard.disarm();
+        drop(guard);
+
+        assert!(pending.lock().await.contains_key("claimed"));
+    }
+
     #[test]
     fn parse_approval_reply_accepts_canonical_forms() {
         use zeroclaw_api::channel::ChannelApprovalResponse;
@@ -979,7 +1586,7 @@ mod tests {
         // by Discord's plaintext fallback, Signal, WhatsApp, and Slack's
         // polling-mode fallback.
         let token = "ab12cd";
-        let prompt = super::build_yesno_approval_prompt(token, "shell", "ls -la");
+        let prompt = super::build_yesno_approval_prompt(token, "shell", "ls -la", None);
         assert!(
             prompt.contains(token),
             "prompt should echo the token verbatim; got {prompt:?}"
@@ -1007,12 +1614,78 @@ mod tests {
     }
 
     #[test]
+    fn approval_prompt_shows_batch_position_when_batch_has_several_calls() {
+        // Back-to-back cards from one message are indistinguishable before the
+        // operator taps, so a multi-call batch must say which call it is.
+        let prompt = super::build_yesno_approval_prompt("ab12cd", "shell", "ls -la", Some((2, 3)));
+        assert!(
+            prompt.contains('2') && prompt.contains('3'),
+            "prompt should carry the batch counter; got {prompt:?}"
+        );
+        // The counter belongs above the tool line so it is read first.
+        let counter_at = prompt
+            .find('2')
+            .expect("counter should be present in the prompt");
+        let tool_at = prompt
+            .find("shell")
+            .expect("tool name should be present in the prompt");
+        assert!(
+            counter_at < tool_at,
+            "counter should precede the tool line; got {prompt:?}"
+        );
+    }
+
+    #[test]
+    fn approval_prompt_omits_position_for_a_single_call_batch() {
+        // `1 of 1` tells the operator nothing, and every adapter would
+        // otherwise have to special-case it.
+        let with_single = super::build_yesno_approval_prompt("ab12cd", "shell", "x", Some((1, 1)));
+        let without = super::build_yesno_approval_prompt("ab12cd", "shell", "x", None);
+        assert_eq!(
+            with_single, without,
+            "a one-call batch should render exactly as an unpositioned prompt"
+        );
+    }
+
+    #[test]
+    fn position_counter_reports_raw_batch_position_not_approval_count() {
+        use zeroclaw_api::channel::{ApprovalPosition, ChannelApprovalRequest};
+
+        // The batch is three calls and only the second needs approval. The
+        // card must read "2 of 3" — the model-issued position — rather than
+        // "1 of 1", which would be the approval-required count. Computing the
+        // latter would require the approval set before the first card renders.
+        let request = ChannelApprovalRequest {
+            tool_name: "stake_tx_build".to_string(),
+            arguments_summary: "action: deactivate".to_string(),
+            raw_arguments: None,
+            position: Some(ApprovalPosition { index: 2, total: 3 }),
+        };
+
+        assert_eq!(request.position_counter(), Some((2, 3)));
+    }
+
+    #[test]
+    fn position_counter_is_absent_without_a_position() {
+        use zeroclaw_api::channel::ChannelApprovalRequest;
+
+        let request = ChannelApprovalRequest {
+            tool_name: "shell".to_string(),
+            arguments_summary: "ls -la".to_string(),
+            raw_arguments: None,
+            position: None,
+        };
+
+        assert_eq!(request.position_counter(), None);
+    }
+
+    #[test]
     fn approve_deny_approval_prompt_matches_matrix_own_parser_keywords() {
         // Same desync guard as above, for Matrix's `approve`/`deny`/`always`
         // reply shape (Matrix uses its own parser, not
         // `parse_approval_reply`, but the keyword contract is identical).
         let token = "AB12CD34";
-        let prompt = super::build_approve_deny_approval_prompt(token, "shell", "ls -la");
+        let prompt = super::build_approve_deny_approval_prompt(token, "shell", "ls -la", None);
         assert!(prompt.contains(token));
         for word in ["approve", "deny", "always"] {
             let reply = format!("{token} {word}");
@@ -1077,11 +1750,15 @@ mod tests {
                 key,
                 &[
                     ("tool", "TOOL"),
+                    ("target", "TARGET"),
+                    ("caller", "CALLER"),
                     ("yes_command", "TKN yes"),
                     ("no_command", "TKN no"),
                     ("approve_command", "TKN approve"),
                     ("deny_command", "TKN deny"),
                     ("always_command", "TKN always"),
+                    ("index", "1"),
+                    ("total", "2"),
                 ],
             );
             assert_ne!(
@@ -1195,5 +1872,109 @@ mod tests {
             "a consumed approval must not fall through after its receiver closes"
         );
         assert!(pending.lock().await.is_empty());
+    }
+
+    #[test]
+    fn read_workspace_attachment_limited_confines_handle_and_bounds_size() {
+        let root = tempfile::tempdir().unwrap();
+        let ws = root.path().join("workspace");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        let inside = ws.join("sub/report.txt");
+        std::fs::write(&inside, b"hello").unwrap();
+        let outside = root.path().join("secret.txt");
+        std::fs::write(&outside, b"secret").unwrap();
+
+        // No workspace configured -> fail closed
+        assert!(read_workspace_attachment_limited(None, inside.to_str().unwrap(), 64).is_err());
+
+        // Inside workspace (relative, /workspace/, absolute) -> read from handle
+        for target in [
+            "sub/report.txt",
+            "/workspace/sub/report.txt",
+            inside.to_str().unwrap(),
+        ] {
+            let opened = read_workspace_attachment_limited(Some(&ws), target, 5).unwrap();
+            assert_eq!(opened.file_name, "report.txt");
+            assert_eq!(opened.bytes, b"hello");
+        }
+
+        // Exact size boundary: 5 bytes passes at max=5, fails at max=4.
+        assert!(read_workspace_attachment_limited(Some(&ws), "sub/report.txt", 4).is_err());
+
+        // Directory is not a regular file -> rejected
+        assert!(read_workspace_attachment_limited(Some(&ws), "sub", 64).is_err());
+
+        // Outside workspace (absolute and traversal) -> rejected
+        assert!(
+            read_workspace_attachment_limited(Some(&ws), outside.to_str().unwrap(), 64).is_err()
+        );
+        assert!(read_workspace_attachment_limited(Some(&ws), "../secret.txt", 64).is_err());
+        assert!(
+            read_workspace_attachment_limited(Some(&ws), "/workspace/../secret.txt", 64).is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            let link = ws.join("escape.txt");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(read_workspace_attachment_limited(Some(&ws), "escape.txt", 64).is_err());
+
+            // Replacing a workspace file with an escaping symlink before read fails closed.
+            let swapped = ws.join("swap.txt");
+            std::fs::write(&swapped, b"safe").unwrap();
+            assert_eq!(
+                read_workspace_attachment_limited(Some(&ws), "swap.txt", 64)
+                    .unwrap()
+                    .bytes,
+                b"safe"
+            );
+            std::fs::remove_file(&swapped).unwrap();
+            std::os::unix::fs::symlink(&outside, &swapped).unwrap();
+            assert!(read_workspace_attachment_limited(Some(&ws), "swap.txt", 64).is_err());
+
+            // Non-canonical (symlinked) workspace_dir still accepts absolute paths
+            // spelled with either the symlinked or canonical workspace prefix.
+            let ws_alias = root.path().join("ws-symlink");
+            std::os::unix::fs::symlink(&ws, &ws_alias).unwrap();
+            let aliased_abs = ws_alias.join("sub/report.txt");
+            assert_eq!(
+                read_workspace_attachment_limited(
+                    Some(&ws_alias),
+                    aliased_abs.to_str().unwrap(),
+                    64
+                )
+                .unwrap()
+                .bytes,
+                b"hello"
+            );
+            assert_eq!(
+                read_workspace_attachment_limited(Some(&ws_alias), inside.to_str().unwrap(), 64)
+                    .unwrap()
+                    .bytes,
+                b"hello"
+            );
+
+            // FIFO inside workspace must fail promptly via O_NONBLOCK open
+            // rather than blocking indefinitely (assert bounded completion time).
+            let fifo = ws.join("pipe.fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo should exist on unix");
+            assert!(status.success());
+            let ws_for_fifo = ws.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let res = read_workspace_attachment_limited(Some(&ws_for_fifo), "pipe.fifo", 64);
+                let _ = tx.send(res.is_err());
+            });
+            let is_err = rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("opening a workspace FIFO must return promptly without blocking");
+            assert!(
+                is_err,
+                "workspace FIFO must be rejected as non-regular file"
+            );
+        }
     }
 }

@@ -758,7 +758,8 @@ MAX_UPLOAD_REQUEST_SIZE = MAX_UPLOAD_SIZE + MAX_UPLOAD_FRAMING_SIZE
 # v3-95 = GPT-6.2 Sol replaces GPT-6.1 Sol; GPT-6.2 Astra added (fallback, default window).
 # v3-97 = GPT-6.3 Astra replaces GPT-6.2 Astra; chat default -> opencode.go (fallback openai.codex).
 # v3-98 = template comments no longer name secret placeholders (backlog 38).
-CURRENT_CONFIG_MARKER = "v3-98"
+# v3-99 = fork v0.9.1: MCP path policy off for remote servers; muse_chat vision off; gemini_cli dropped.
+CURRENT_CONFIG_MARKER = "v3-99"
 
 MAX_HTTP_THREADS = 64
 BODY_READ_DEADLINE_SECS = 120.0

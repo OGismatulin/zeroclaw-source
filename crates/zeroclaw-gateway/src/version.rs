@@ -1,15 +1,15 @@
 //! Version-check and restart-classification helpers for the dashboard's
 //! upgrade affordance (RFC: In-app upgrade with optional supervised restart).
 //!
-//! Phase 1 (read-only): `GET /api/version/check` reports whether a newer
+//! `GET /api/version/check` reports whether a newer
 //! release exists, plus release notes, by shelling out to
 //! `zeroclaw update --check --json` — keeping a single source of truth for
 //! update logic. Results are cached for an hour to stay well under GitHub's
 //! unauthenticated rate limit.
 //!
-//! Restart classification is advisory only here: it tells the dashboard which
-//! restart command to show after an upgrade. The gateway never restarts itself
-//! in Phase 1.
+//! Restart classification tells the dashboard which restart command to show
+//! after an upgrade, and decides whether an upgrade request may opt into
+//! `auto_restart`.
 
 use super::AppState;
 use super::api::require_auth;
@@ -41,8 +41,12 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 // ── Restart classification (advisory) ────────────────────────────
 
 /// How a post-upgrade restart is achieved in this environment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
 pub enum RestartMode {
+    /// The ZeroClaw Desktop supervisor relaunches us after the dedicated exit.
+    DesktopSupervised,
     /// A supervisor (systemd/launchd) relaunches us after a clean exit.
     Supervised,
     /// No supervisor, but we can relaunch ourselves: after teardown the daemon
@@ -56,6 +60,7 @@ pub enum RestartMode {
 impl RestartMode {
     pub fn as_str(self) -> &'static str {
         match self {
+            RestartMode::DesktopSupervised => "desktop_supervised",
             RestartMode::Supervised => "supervised",
             RestartMode::SelfRespawn => "self_respawn",
             RestartMode::Manual => "manual",
@@ -64,7 +69,10 @@ impl RestartMode {
 
     /// Whether the dashboard may offer (and the backend honour) auto-restart.
     pub fn auto_restartable(self) -> bool {
-        matches!(self, RestartMode::Supervised | RestartMode::SelfRespawn)
+        matches!(
+            self,
+            RestartMode::DesktopSupervised | RestartMode::Supervised | RestartMode::SelfRespawn
+        )
     }
 }
 
@@ -91,7 +99,7 @@ fn is_container() -> bool {
 
 /// Classify the runtime environment to pick exit-vs-manual and hint text.
 ///
-/// This only chooses what to *show*; the gateway does not act on it in Phase 1.
+/// The upgrade handler also uses it to refuse `auto_restart` where it is unavailable.
 /// The classification is static for the process lifetime (env vars + cgroup), so
 /// it is computed once and cached — `/api/status` calls this on every poll.
 pub fn detect_restart() -> RestartInfo {
@@ -100,6 +108,12 @@ pub fn detect_restart() -> RestartInfo {
 }
 
 fn detect_restart_uncached() -> RestartInfo {
+    if zeroclaw_runtime::restart::is_desktop_supervised() {
+        return RestartInfo {
+            mode: RestartMode::DesktopSupervised,
+            hint: get_required_cli_string("cli-gateway-restart-hint-process"),
+        };
+    }
     // Container first — default to manual since we can't see a restart policy.
     if is_container() {
         let hint = if env_present("KUBERNETES_SERVICE_HOST") {
@@ -244,12 +258,11 @@ pub async fn handle_version_check(
     }
 
     let use_cache = !q.force && q.version.is_none();
-    if use_cache {
-        if let Some((ts, cached)) = lock_recover(&CHECK_CACHE).as_ref() {
-            if ts.elapsed() < CHECK_CACHE_TTL {
-                return Json(VersionCheckResponse::from(cached)).into_response();
-            }
-        }
+    if use_cache
+        && let Some((ts, cached)) = lock_recover(&CHECK_CACHE).as_ref()
+        && ts.elapsed() < CHECK_CACHE_TTL
+    {
+        return Json(VersionCheckResponse::from(cached)).into_response();
     }
 
     match run_cli_check(q.version.as_deref()).await {
@@ -272,10 +285,10 @@ pub async fn handle_version_check(
     }
 }
 
-// ── Upgrade (Phase 2/3) ──────────────────────────────────────────
+// ── Upgrade ──────────────────────────────────────────
 
 /// Lifecycle of an in-flight upgrade. `Restarting` is only reached when the
-/// caller opted into auto-restart under a supervisor (Phase 3).
+/// caller opted into auto-restart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UpgradeState {
     Running,
@@ -346,8 +359,8 @@ pub struct UpgradeRequest {
     /// Target release tag; defaults to latest.
     #[serde(default)]
     pub version: Option<String>,
-    /// After a successful swap, exit so a supervisor relaunches the new binary.
-    /// Only honoured under a detected supervisor (systemd/launchd).
+    /// After a successful swap, exit so the detected supervisor relaunches the
+    /// new binary.
     #[serde(default)]
     pub auto_restart: bool,
 }
@@ -415,10 +428,10 @@ pub async fn handle_version_upgrade(
 
     // One upgrade at a time.
     let mut slot = lock_recover(&UPGRADE);
-    if let Some(existing) = slot.as_ref() {
-        if !lock_recover(existing).state.is_terminal() {
-            return json_error(StatusCode::CONFLICT, "an upgrade is already in progress");
-        }
+    if let Some(existing) = slot.as_ref()
+        && !lock_recover(existing).state.is_terminal()
+    {
+        return json_error(StatusCode::CONFLICT, "an upgrade is already in progress");
     }
 
     let handoff_id = uuid::Uuid::new_v4().to_string();
@@ -438,6 +451,7 @@ pub async fn handle_version_upgrade(
 
     let action = if req.auto_restart {
         match restart.mode {
+            RestartMode::DesktopSupervised => RestartAction::DesktopSupervised,
             RestartMode::Supervised => RestartAction::Supervised,
             RestartMode::SelfRespawn => RestartAction::SelfRespawn {
                 // `reload_tx` is `None` exactly when the gateway runs without
@@ -525,10 +539,10 @@ pub async fn handle_version_upgrade_status(
         .into_response();
     };
     let p = lock_recover(progress);
-    if let Some(id) = q.handoff_id.as_deref() {
-        if id != p.handoff_id {
-            return json_error(StatusCode::NOT_FOUND, "unknown handoff_id");
-        }
+    if let Some(id) = q.handoff_id.as_deref()
+        && id != p.handoff_id
+    {
+        return json_error(StatusCode::NOT_FOUND, "unknown handoff_id");
     }
     Json(UpgradeStatusResponse {
         handoff_id: Some(p.handoff_id.clone()),
@@ -609,6 +623,8 @@ async fn pump_lines<R: AsyncRead + Unpin>(reader: R, progress: Arc<Mutex<Upgrade
 enum RestartAction {
     /// Leave the swapped binary on disk; the operator restarts manually.
     None,
+    /// Ask the ZeroClaw Desktop supervisor to launch the next generation.
+    DesktopSupervised,
     /// Exit cleanly; a supervisor (systemd/launchd) or the outer daemon process
     /// relaunches the new binary. The daemon's `wait_for_exit_signal` is the
     /// shutdown receiver here (SIGTERM on unix, `restart::shutdown_notify()`
@@ -629,7 +645,7 @@ enum RestartAction {
     },
 }
 
-/// Drive `zeroclaw update`, then either mark done or (Phase 3) restart.
+/// Drive `zeroclaw update`, then either mark done or restart.
 async fn run_upgrade(
     progress: Arc<Mutex<UpgradeProgress>>,
     version: Option<String>,
@@ -717,6 +733,18 @@ async fn run_upgrade(
 
     match action {
         RestartAction::None => set_state(&progress, UpgradeState::Done),
+        RestartAction::DesktopSupervised => {
+            if let Err(error) = zeroclaw_runtime::restart::request_desktop_restart() {
+                fail(
+                    &progress,
+                    format!("cannot arm desktop-supervised restart: {error}"),
+                );
+                return;
+            }
+            set_state(&progress, UpgradeState::Restarting);
+            tokio::time::sleep(RESTART_GRACE).await;
+            trigger_graceful_shutdown();
+        }
         RestartAction::Supervised => {
             // The binary on disk is new; exit cleanly so the supervisor
             // relaunches it. We never spawn/exec a replacement ourselves.
@@ -797,11 +825,21 @@ mod tests {
     }
 
     #[test]
-    fn restart_mode_as_str_is_stable() {
-        assert_eq!(RestartMode::Supervised.as_str(), "supervised");
-        assert_eq!(RestartMode::SelfRespawn.as_str(), "self_respawn");
-        assert_eq!(RestartMode::Manual.as_str(), "manual");
+    fn restart_mode_wire_values_are_stable() {
+        for (mode, expected) in [
+            (RestartMode::DesktopSupervised, "desktop_supervised"),
+            (RestartMode::Supervised, "supervised"),
+            (RestartMode::SelfRespawn, "self_respawn"),
+            (RestartMode::Manual, "manual"),
+        ] {
+            assert_eq!(mode.as_str(), expected);
+            assert_eq!(
+                serde_json::to_value(mode).expect("serialize mode"),
+                expected
+            );
+        }
         assert!(RestartMode::Supervised.auto_restartable());
+        assert!(RestartMode::DesktopSupervised.auto_restartable());
         assert!(RestartMode::SelfRespawn.auto_restartable());
         assert!(!RestartMode::Manual.auto_restartable());
     }

@@ -66,6 +66,7 @@ mod research_seam {
         )
         .with_workspace_dir(workspace.clone())
         .with_parent_tools(Arc::new(RwLock::new(vec![shell])));
+        let tool = with_in_memory_task_store(tool);
 
         let args = fixture["dispatch"].clone();
         let execute = || RESEARCH_SHELL_ALLOWED.scope(true, tool.execute(args.clone()));
@@ -86,7 +87,7 @@ mod research_seam {
         assert_eq!(records[0]["task_id"], args["prepared_task_id"]);
         assert_eq!(records[0]["delegate_task_id"], delegate_id);
 
-        let result = wait_for_terminal_background_result(&workspace, delegate_id).await;
+        let result = wait_for_terminal_background_result(&tool, delegate_id).await;
         assert_eq!(result.prompt_sha256.as_deref(), fixture["expected_sha256"].as_str());
         assert_eq!(
             std::fs::read_dir(workspace.join("delegate_results"))

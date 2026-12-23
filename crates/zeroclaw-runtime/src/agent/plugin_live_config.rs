@@ -24,9 +24,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
-use parking_lot::RwLock;
 use tempfile::TempDir;
 use zeroclaw_config::autonomy::{DelegationMode, DelegationPolicy};
 use zeroclaw_config::schema::{
@@ -190,6 +189,8 @@ fn live_agent_config(tmp: &TempDir, plugins_root: &std::path::Path, instance_key
         ]),
         egress_hosts: Vec::new(),
         egress_allow_private: Vec::new(),
+        tls_profiles: Vec::new(),
+        ..Default::default()
     }];
     config
 }
@@ -204,6 +205,8 @@ fn live_delegating_agent_config(
     instance_key: &str,
 ) -> Config {
     let mut config = live_agent_config(tmp, plugins_root, instance_key);
+    // This regression exercises selected delegation, not the default catalog.
+    config.tools.optional = vec!["delegate".into()];
 
     config.risk_profiles.insert(
         "delegator-profile".to_string(),
@@ -251,11 +254,11 @@ async fn live_agent_plugin_tool_observes_config_reload_after_construction() {
     let instance_key = install_fixture_plugin(&plugins_root);
     let config = live_agent_config(&tmp, &plugins_root, &instance_key);
 
-    // The daemon's canonical handle. Everything after this point goes through
-    // the production live-Agent constructor.
-    let live = Arc::new(RwLock::new(config));
+    // The daemon-shaped canonical handle. Everything after this point goes
+    // through the production live-Agent constructor.
+    let live = zeroclaw_config::live::LiveConfig::new(config);
     let agent = Agent::from_live_config_with_tui_env(
-        Arc::clone(&live),
+        live.handle(),
         "plugin-agent",
         None,
         // No MCP: this test is about plugin config, and connecting MCP servers
@@ -291,14 +294,16 @@ async fn live_agent_plugin_tool_observes_config_reload_after_construction() {
 
     // A reload / credential rotation: the canonical instance entry changes in
     // the shared handle, with no Agent rebuild and no new tool registry.
-    live.write()
-        .plugins
+    let mut next = live.snapshot();
+    next.plugins
         .entries
         .iter_mut()
         .find(|entry| entry.name == instance_key)
         .expect("the canonical instance entry is present in the live config")
         .config
         .insert("label".to_string(), "after-reload".to_string());
+    let revision = live.next_revision().unwrap();
+    live.publish(revision, next).unwrap();
 
     let after = tool
         .execute(serde_json::json!({"text": "hello world"}))
@@ -339,9 +344,9 @@ async fn live_delegated_plugin_tool_observes_config_reload_after_construction() 
     let instance_key = install_fixture_plugin(&plugins_root);
     let config = live_delegating_agent_config(&tmp, &plugins_root, &instance_key);
 
-    let live = Arc::new(RwLock::new(config));
+    let live = zeroclaw_config::live::LiveConfig::new(config);
     let agent = Agent::from_live_config_with_tui_env(
-        Arc::clone(&live),
+        live.handle(),
         "plugin-agent",
         None,
         false,
@@ -355,7 +360,8 @@ async fn live_delegated_plugin_tool_observes_config_reload_after_construction() 
 
     let delegate = agent.delegate_tool.as_ref().expect(
         "the parent registry must register a DelegateTool when delegation targets are \
-         configured; without it this regression cannot reach a delegated registry at all",
+         configured and delegate is selected; without it this regression cannot reach a \
+         delegated registry at all",
     );
     let target_policy = delegate
         .policy_for_target("plugin-target")
@@ -393,14 +399,16 @@ async fn live_delegated_plugin_tool_observes_config_reload_after_construction() 
 
     // A reload / credential rotation, with no parent rebuild, no new DelegateTool,
     // and no new delegated registry.
-    live.write()
-        .plugins
+    let mut next = live.snapshot();
+    next.plugins
         .entries
         .iter_mut()
         .find(|entry| entry.name == instance_key)
         .expect("the canonical instance entry is present in the live config")
         .config
         .insert("label".to_string(), "after-reload".to_string());
+    let revision = live.next_revision().unwrap();
+    live.publish(revision, next).unwrap();
 
     let after = tool
         .execute(serde_json::json!({"text": "hello world"}))
@@ -416,5 +424,68 @@ async fn live_delegated_plugin_tool_observes_config_reload_after_construction() 
         "a delegated plugin tool must resolve config from the live handle on every call; \
          observing the startup value means the shared handle was dropped between the parent \
          registry and the target-owned registry the DelegateTool builds"
+    );
+}
+
+/// A bounded delegate lends its child the parent's own tool objects. A plugin
+/// tool is bound to the agent whose registry built it (`caller_alias`), and
+/// `dispatch.wake` attributes the woken turn to that alias. If the parent's
+/// plugin tools were lent to a bounded child, the child's wakes would be
+/// recorded as the parent's.
+///
+/// Production assembly registers plugin tools after the delegate snapshots its
+/// parent tools, so a bounded child never inherits them; only the parent's own
+/// turn runs them. This pins that: a change that starts lending plugin tools to
+/// bounded children must rebind each one to the child's alias, as the bounded
+/// path already rebinds the delegate tool itself.
+#[tokio::test]
+async fn bounded_delegate_does_not_lend_caller_bound_plugin_tools() {
+    let tmp = TempDir::new().expect("temp dir");
+    let plugins_root = tmp.path().join("plugins");
+    let instance_key = install_fixture_plugin(&plugins_root);
+    let mut config = live_delegating_agent_config(&tmp, &plugins_root, &instance_key);
+    config
+        .agents
+        .get_mut("plugin-agent")
+        .expect("the parent agent is seeded by live_agent_config")
+        .delegates[0]
+        .mode = DelegateExecutionMode::Bounded;
+
+    let live = zeroclaw_config::live::LiveConfig::new(config);
+    let agent = Agent::from_live_config_with_tui_env(
+        live.handle(),
+        "plugin-agent",
+        None,
+        false,
+        false,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("build a live-config Agent that can delegate in bounded mode");
+
+    assert!(
+        agent.tools.iter().any(|tool| tool.name() == "config-echo"),
+        "precondition: the parent agent must hold the fixture plugin tool"
+    );
+    let delegate = agent.delegate_tool.as_ref().expect(
+        "the parent registry must register a DelegateTool when delegation targets are \
+         configured and delegate is selected",
+    );
+    let lent: Vec<String> = delegate
+        .parent_tools_handle()
+        .read()
+        .iter()
+        .map(|tool| tool.name().to_string())
+        .collect();
+    assert!(
+        !lent.is_empty(),
+        "precondition: the bounded delegate lends the parent's native tools"
+    );
+    assert!(
+        !lent.iter().any(|name| name == "config-echo"),
+        "a bounded child must not inherit the parent's caller-bound plugin tools, or its \
+         plugin wakes would be attributed to the parent: {lent:?}"
     );
 }

@@ -55,6 +55,9 @@ impl ProxyConfigTool {
         })?;
         parsed.config_path = self.config.config_path.clone();
         parsed.data_dir = self.config.data_dir.clone();
+        // This value was parsed from the file at `config_path`; it holds
+        // save-over provenance for the guard in `Config::save`.
+        parsed.loaded_from = Some(parsed.config_path.clone());
         Ok(parsed)
     }
 
@@ -153,11 +156,32 @@ impl ProxyConfigTool {
         Ok(output)
     }
 
+    fn proxy_url_for_display(raw: &str) -> String {
+        // Environment values are not necessarily validated configuration URLs.
+        let Ok(mut url) = reqwest::Url::parse(raw) else {
+            return "[REDACTED]".into();
+        };
+        if !matches!(
+            url.scheme(),
+            "http" | "https" | "socks" | "socks5" | "socks5h"
+        ) || url.host_str().is_none()
+        {
+            return "[REDACTED]".into();
+        }
+        if url.username().is_empty() && url.password().is_none() {
+            return raw.to_owned();
+        }
+        if url.set_password(None).is_err() || url.set_username("REDACTED").is_err() {
+            return "[REDACTED]".into();
+        }
+        url.into()
+    }
+
     fn env_snapshot() -> Value {
         json!({
-            "HTTP_PROXY": std::env::var("HTTP_PROXY").ok(),
-            "HTTPS_PROXY": std::env::var("HTTPS_PROXY").ok(),
-            "ALL_PROXY": std::env::var("ALL_PROXY").ok(),
+            "HTTP_PROXY": std::env::var("HTTP_PROXY").ok().as_deref().map(Self::proxy_url_for_display),
+            "HTTPS_PROXY": std::env::var("HTTPS_PROXY").ok().as_deref().map(Self::proxy_url_for_display),
+            "ALL_PROXY": std::env::var("ALL_PROXY").ok().as_deref().map(Self::proxy_url_for_display),
             "NO_PROXY": std::env::var("NO_PROXY").ok(),
         })
     }
@@ -166,9 +190,9 @@ impl ProxyConfigTool {
         json!({
             "enabled": proxy.enabled,
             "scope": proxy.scope,
-            "http_proxy": proxy.http_proxy,
-            "https_proxy": proxy.https_proxy,
-            "all_proxy": proxy.all_proxy,
+            "http_proxy": proxy.http_proxy.as_deref().map(Self::proxy_url_for_display),
+            "https_proxy": proxy.https_proxy.as_deref().map(Self::proxy_url_for_display),
+            "all_proxy": proxy.all_proxy.as_deref().map(Self::proxy_url_for_display),
             "no_proxy": proxy.normalized_no_proxy(),
             "services": proxy.normalized_services(),
         })
@@ -324,19 +348,22 @@ impl ProxyConfigTool {
         cfg.save().await?;
         set_runtime_proxy_config(proxy.clone());
 
-        if proxy.enabled && proxy.scope == ProxyScope::Environment {
-            proxy.apply_to_process_env();
-        } else if previous_scope == ProxyScope::Environment {
-            ProxyConfig::clear_process_env();
-        }
+        let env_restart_required = (proxy.enabled && proxy.scope == ProxyScope::Environment)
+            || previous_scope == ProxyScope::Environment;
+        let message = if env_restart_required {
+            "Proxy configuration updated (process environment variables cannot be mutated safely on a live multi-threaded runtime; update HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY in your service manager or shell environment before restarting the daemon, or switch to scope 'zeroclaw' / 'services' for live routing)"
+        } else {
+            "Proxy configuration updated"
+        };
 
         Ok(ToolResult {
             success: true,
             output: serde_json::to_string_pretty(&json!({
-                "message": "Proxy configuration updated",
+                "message": message,
                 "proxy": Self::proxy_json(&proxy),
                 "environment": Self::env_snapshot(),
                 "warnings": warnings,
+                "restart_required_for_env": env_restart_required,
             }))?
             .into(),
             error: None,
@@ -351,20 +378,23 @@ impl ProxyConfigTool {
 
         set_runtime_proxy_config(cfg.proxy.clone());
 
-        let clear_env = args
+        let clear_env_requested = args
             .get("clear_env")
             .and_then(Value::as_bool)
             .unwrap_or(clear_env_default);
-        if clear_env {
-            ProxyConfig::clear_process_env();
-        }
+        let message = if clear_env_requested {
+            "Proxy disabled (process environment variables cannot be mutated safely on a live multi-threaded runtime; unset HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY in your service manager or shell environment before restarting the daemon)"
+        } else {
+            "Proxy disabled"
+        };
 
         Ok(ToolResult {
             success: true,
             output: serde_json::to_string_pretty(&json!({
-                "message": "Proxy disabled",
+                "message": message,
                 "proxy": Self::proxy_json(&cfg.proxy),
                 "environment": Self::env_snapshot(),
+                "restart_required_for_env": clear_env_requested,
             }))?
             .into(),
             error: None,
@@ -372,54 +402,26 @@ impl ProxyConfigTool {
     }
 
     fn handle_apply_env(&self) -> anyhow::Result<ToolResult> {
-        let cfg = self.load_config_without_env()?;
-        let proxy = cfg.proxy.clone();
-        proxy.validate()?;
-
-        if !proxy.enabled {
-            anyhow::bail!("Proxy is disabled. Use action 'set' with enabled=true first");
-        }
-
-        if proxy.scope != ProxyScope::Environment {
-            anyhow::bail!(
-                "apply_env only works when proxy.scope is 'environment' (current: {:?})",
-                proxy.scope
-            );
-        }
-
-        proxy.apply_to_process_env();
-        set_runtime_proxy_config(proxy.clone());
-        let warnings = Self::dns_pinned_tool_warnings(&cfg);
-
-        Ok(ToolResult {
-            success: true,
-            output: serde_json::to_string_pretty(&json!({
-                "message": "Proxy environment variables applied",
-                "proxy": Self::proxy_json(&proxy),
-                "environment": Self::env_snapshot(),
-                "warnings": warnings,
-            }))?
-            .into(),
-            error: None,
-        })
+        anyhow::bail!(
+            "Mutating process environment variables at runtime is unsafe in a multi-threaded daemon (Rust 2024 UB). Use scope 'zeroclaw' or 'services' for live proxy routing, or export HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY before starting ZeroClaw."
+        )
     }
 
     fn handle_clear_env(&self) -> anyhow::Result<ToolResult> {
-        ProxyConfig::clear_process_env();
-        Ok(ToolResult {
-            success: true,
-            output: serde_json::to_string_pretty(&json!({
-                "message": "Proxy environment variables cleared",
-                "environment": Self::env_snapshot(),
-            }))?
-            .into(),
-            error: None,
-        })
+        anyhow::bail!(
+            "Clearing process environment variables at runtime is unsafe in a multi-threaded daemon (Rust 2024 UB). Disable the proxy in config and restart the daemon."
+        )
     }
 }
 
 #[async_trait]
 impl Tool for ProxyConfigTool {
+    fn requires_unrestricted_principal(&self) -> bool {
+        // Saving config changes every agent's later runs, which RPC gates
+        // behind `config:update`; the caller's principal does not reach them.
+        true
+    }
+
     fn name(&self) -> &str {
         "proxy_config"
     }
@@ -546,6 +548,144 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proxy_config_requires_an_unrestricted_principal() {
+        let tmp = TempDir::new().unwrap();
+        let tool = ProxyConfigTool::new(test_config(&tmp).await, test_security());
+        assert!(tool.requires_unrestricted_principal());
+    }
+
+    #[test]
+    fn proxy_display_redacts_userinfo_and_invalid_values() {
+        for (raw, expected) in [
+            (
+                "http://fixture-user:fixture-pass@proxy.example:8080",
+                "http://REDACTED@proxy.example:8080/",
+            ),
+            (
+                "https://fixture-user@proxy.example",
+                "https://REDACTED@proxy.example/",
+            ),
+            (
+                "socks5h://:fixture-pass@proxy.example:1080",
+                "socks5h://REDACTED@proxy.example:1080",
+            ),
+            (
+                "socks5://fixture%40user:fixture%3Apass@proxy.example:1080",
+                "socks5://REDACTED@proxy.example:1080",
+            ),
+            ("http://proxy.example:8080", "http://proxy.example:8080"),
+            ("socks://[::1]:1080", "socks://[::1]:1080"),
+            ("http://fixture-user:fixture-pass@[invalid", "[REDACTED]"),
+            ("fixture-user:fixture-pass@proxy.example:8080", "[REDACTED]"),
+            (
+                "custom:fixture-user:fixture-pass@proxy.example",
+                "[REDACTED]",
+            ),
+        ] {
+            assert_eq!(ProxyConfigTool::proxy_url_for_display(raw), expected);
+        }
+        let empty = ProxyConfigTool::proxy_json(&ProxyConfig::default());
+        for key in ["http_proxy", "https_proxy", "all_proxy"] {
+            assert!(empty[key].is_null());
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_snapshots_redact_credentials_without_changing_configuration() {
+        const CHILD: &str = "ZEROCLAW_TEST_PROXY_REDACTION_CHILD";
+        const HTTP: &str = "http://fixture-user:fixture-pass@proxy.example:8080";
+        const HTTPS: &str = "https://fixture-user@proxy.example:8443";
+        const ALL: &str = "socks5h://fixture%40user:fixture%3Apass@proxy.example:1080";
+        const INVALID: &str = "http://fixture-user:fixture-pass@[invalid";
+
+        // Run real environment reads in a child without mutating the test runner's environment.
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "proxy_config::tests::proxy_snapshots_redact_credentials_without_changing_configuration",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("HTTP_PROXY", HTTP)
+                .env("HTTPS_PROXY", INVALID)
+                .env("ALL_PROXY", ALL)
+                .env("NO_PROXY", "localhost,.example")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let tmp = TempDir::new().unwrap();
+        let tool = ProxyConfigTool::new(Box::pin(test_config(&tmp)).await, test_security());
+        for args in [
+            json!({"action": "set", "scope": "zeroclaw", "http_proxy": HTTP,
+                "https_proxy": HTTPS, "all_proxy": ALL, "no_proxy": ["localhost"]}),
+            json!({"action": "get"}),
+            json!({"action": "disable", "clear_env": false}),
+        ] {
+            let is_get = args["action"] == "get";
+            let result = tool.execute(args).await.unwrap();
+            assert!(result.success, "{:?}", result.error);
+            for secret in [
+                "fixture-user",
+                "fixture-pass",
+                "fixture%40user",
+                "fixture%3Apass",
+            ] {
+                assert!(!result.output.contains(secret));
+            }
+            let output: Value = serde_json::from_str(&result.output).unwrap();
+            assert_eq!(
+                output["proxy"]["http_proxy"],
+                "http://REDACTED@proxy.example:8080/"
+            );
+            assert_eq!(
+                output["proxy"]["https_proxy"],
+                "https://REDACTED@proxy.example:8443/"
+            );
+            assert_eq!(
+                output["proxy"]["all_proxy"],
+                "socks5h://REDACTED@proxy.example:1080"
+            );
+            assert_eq!(output["proxy"]["no_proxy"], json!(["localhost"]));
+            if is_get {
+                assert_eq!(output["runtime_proxy"], output["proxy"]);
+            }
+            assert_eq!(
+                output["environment"]["HTTP_PROXY"],
+                "http://REDACTED@proxy.example:8080/"
+            );
+            assert_eq!(output["environment"]["HTTPS_PROXY"], "[REDACTED]");
+            assert_eq!(
+                output["environment"]["ALL_PROXY"],
+                "socks5h://REDACTED@proxy.example:1080"
+            );
+            assert_eq!(output["environment"]["NO_PROXY"], "localhost,.example");
+
+            for proxy in [
+                tool.load_config_without_env().unwrap().proxy,
+                runtime_proxy_config(),
+            ] {
+                assert_eq!(proxy.http_proxy.as_deref(), Some(HTTP));
+                assert_eq!(proxy.https_proxy.as_deref(), Some(HTTPS));
+                assert_eq!(proxy.all_proxy.as_deref(), Some(ALL));
+            }
+            assert_eq!(std::env::var("HTTP_PROXY").unwrap(), HTTP);
+            assert_eq!(std::env::var("HTTPS_PROXY").unwrap(), INVALID);
+            assert_eq!(std::env::var("ALL_PROXY").unwrap(), ALL);
+        }
+    }
+
+    #[tokio::test]
     async fn list_services_action_returns_known_keys() {
         let tmp = TempDir::new().unwrap();
         let tool = ProxyConfigTool::new(Box::pin(test_config(&tmp)).await, test_security());
@@ -601,6 +741,10 @@ mod tests {
 
     #[tokio::test]
     async fn set_and_get_round_trip_proxy_scope() {
+        // The production `set` path writes the process-global runtime proxy
+        // state; hold the shared test guard so concurrent reader tests see a
+        // consistent value and this test's writes are restored afterwards.
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
         let tmp = TempDir::new().unwrap();
         let tool = ProxyConfigTool::new(Box::pin(test_config(&tmp)).await, test_security());
 
@@ -635,6 +779,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_null_proxy_url_clears_existing_value() {
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
         let tmp = TempDir::new().unwrap();
         let tool = ProxyConfigTool::new(Box::pin(test_config(&tmp)).await, test_security());
 
@@ -661,5 +806,29 @@ mod tests {
         let parsed: Value = serde_json::from_str(&get_result.output).unwrap();
         assert!(parsed["proxy"]["http_proxy"].is_null());
         assert!(parsed["runtime_proxy"]["http_proxy"].is_null());
+    }
+
+    #[tokio::test]
+    async fn apply_env_and_clear_env_refuse_live_process_env_mutation() {
+        let tmp = TempDir::new().unwrap();
+        let tool = ProxyConfigTool::new(Box::pin(test_config(&tmp)).await, test_security());
+
+        let apply = tool.execute(json!({"action": "apply_env"})).await.unwrap();
+        assert!(!apply.success);
+        assert!(
+            apply
+                .error
+                .unwrap_or_default()
+                .contains("multi-threaded daemon")
+        );
+
+        let clear = tool.execute(json!({"action": "clear_env"})).await.unwrap();
+        assert!(!clear.success);
+        assert!(
+            clear
+                .error
+                .unwrap_or_default()
+                .contains("multi-threaded daemon")
+        );
     }
 }

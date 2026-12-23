@@ -1,4 +1,14 @@
-//! The ZeroClaw nominated relay: a standalone **blind forwarder**.
+//! The ZeroClaw nominated relay: a standalone **blind forwarder**, blind by
+//! default.
+//!
+//! One documented exception, off unless an operator turns it on: the browser
+//! enrollment frontdoor (the private `frontdoor` and `enroll_proxy` modules -
+//! named, not linked, because they are crate-internal). While enabled the
+//! relay serves an enrollment page and performs the CA-pinned enrollment
+//! exchange on a browser's behalf, so for those browsers it is a trusted code
+//! origin and an enrollment principal - **relay-terminated, not blind**. It
+//! never gains that role for the RPC data plane or for `zerocode`/native
+//! enrollment, which stay blind in every mode.
 //!
 //! Each party reaches the relay over an **outer** TLS + WebSocket session
 //! (`zeroclaw.relay.v1`). A daemon opens one persistent WS and registers a
@@ -19,9 +29,18 @@
 //! `zerorelay` is a standalone networking app (not daemon-path code), so bare
 //! `tokio::spawn` is the right primitive here; the `zeroclaw_spawn::spawn!` rule
 //! is for in-daemon tasks. Mirrors the `apps/zerocode` exemption.
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "zerorelay is a standalone app; its tasks have no daemon attribution span for spawn!"
+)]
 
-mod ws_accept;
+mod dashboard;
+mod enroll_proxy;
+mod enroll_route;
+mod frontdoor;
+mod frontdoor_assets;
+
+pub use dashboard::{DashboardConfig, check_dashboard_startup};
 
 use anyhow::Result;
 use base64::Engine as _;
@@ -34,7 +53,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -49,7 +68,7 @@ use zeroclaw_relay_proto::{
 
 /// How far a client may drive its send window negative before the relay treats it
 /// as ignoring flow control and tears the conn down. One full window of slack
-/// absorbs acks still in flight; beyond that the client is flooding (A6).
+/// absorbs acks still in flight; beyond that the client is flooding.
 const RELAY_OVERRUN_TOLERANCE: u64 = INITIAL_WINDOW as u64;
 
 /// How long a freshly connected client waits to be paired with the daemon before
@@ -96,6 +115,15 @@ const DAEMON_WRITE_STALL: Duration = Duration::from_secs(60);
 /// drains a 256-slot channel instantly; needing longer than this means the link
 /// is wedged, and the client is refused exactly as if it were gone.
 const DAEMON_HANDOFF_BUDGET: Duration = Duration::from_secs(5);
+
+/// Concurrent browser frontdoor HTTP sessions (see `Inner::frontdoor_permits`).
+///
+/// Small on purpose. Each session can hold an enrollment route open against a
+/// daemon, and enrollment is an operator-driven, one-at-a-time act - not a
+/// traffic plane. A relay under a browser flood should shed frontdoor sessions
+/// long before it degrades the relay plane, which is why this pool is both
+/// separate from and much smaller than `max_pending_handshakes`.
+const MAX_FRONTDOOR_SESSIONS: usize = 16;
 
 /// Which daemons may register a rendezvous on this relay.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,12 +269,12 @@ pub struct RelayConfig {
     pub max_conns_per_node: usize,
     /// Drop a client connection after this much inactivity.
     pub idle_timeout: Duration,
-    /// Per-source-IP connection-handshake rate cap (A6): burst allowance and
+    /// Per-source-IP connection-handshake rate cap: burst allowance and
     /// steady refill per second. Excess connections from one IP are dropped
     /// before the WebSocket handshake.
     pub accept_burst_per_ip: u32,
     pub accept_rate_per_ip: f64,
-    /// Per-node-id client-connect rate cap (A6): burst + refill per second. Excess
+    /// Per-node-id client-connect rate cap: burst + refill per second. Excess
     /// `Connect`s to one node-id get `rate_limited`.
     pub connect_burst_per_node: u32,
     pub connect_rate_per_node: f64,
@@ -279,6 +307,27 @@ pub struct RelayConfig {
     /// shared-token modes one permitted party can mint unlimited signing keys
     /// and node-ids, so the registry needs its own aggregate bound.
     pub max_registered_nodes: usize,
+    /// Serve the browser enrollment frontdoor (page + enrollment routes) from
+    /// this relay.
+    ///
+    /// OFF by default, and a narrowing of the blind-forwarder guarantee in two
+    /// distinct ways. A relay that serves enrollment code is a TRUSTED CODE
+    /// ORIGIN for those browsers, and - because a browser cannot speak the
+    /// daemon's TLS enrollment protocol - this relay also becomes a PRINCIPAL in
+    /// their enrollment: it performs the exchange itself and sees the pairing
+    /// code and the issued certificate. It does not see the private key, which
+    /// the browser generates and keeps.
+    ///
+    /// zerocode/native enrollment is relay-blind regardless of this knob, and
+    /// the RPC plane is unaffected.
+    pub frontdoor_enabled: bool,
+    /// Serve allowlisted daemons' web dashboards at per-node hosts
+    /// (`[dashboard]`). `None` (the default) serves none.
+    ///
+    /// OFF by default, and the one relay route that is not blind: the relay
+    /// ends the browser's TLS and forwards plaintext HTTP, so its operator can
+    /// read and change those dashboards' traffic. See [`DashboardConfig`].
+    pub dashboard: Option<DashboardConfig>,
 }
 
 impl RelayConfig {
@@ -311,6 +360,8 @@ impl Default for RelayConfig {
             max_pending_handshakes: 256,
             handshake_timeout: Duration::from_secs(10),
             max_registered_nodes: 1024,
+            frontdoor_enabled: false,
+            dashboard: None,
         }
     }
 }
@@ -365,6 +416,29 @@ type ConnRoutes = HashMap<u64, ConnRoute>;
 enum ClientRoute {
     Wss,
     Enrollment,
+}
+
+/// The dashboard host label for a daemon's registration public key: the one
+/// rule both ends use ([`zeroclaw_relay_proto::dashboard_label_from_digest`]).
+fn dashboard_label_for_pubkey(pubkey: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(zeroclaw_relay_proto::DASHBOARD_LABEL_CONTEXT);
+    hasher.update(pubkey);
+    let digest: [u8; 32] = hasher.finalize().into();
+    zeroclaw_relay_proto::dashboard_label_from_digest(&digest)
+}
+
+/// The dashboard host a registering daemon gets: only when this relay serves
+/// dashboards, the daemon asked for one (`Hello.dashboard`), AND the operator
+/// listed its key. The label is bound to that key, which `Register` proves.
+fn dashboard_label_for(
+    tier: Option<&dashboard::DashboardTier>,
+    opted_in: bool,
+    fpr: &str,
+    pubkey: &[u8],
+) -> Option<String> {
+    (opted_in && tier.is_some_and(|tier| tier.allows(fpr)))
+        .then(|| dashboard_label_for_pubkey(pubkey))
 }
 
 impl ClientRoute {
@@ -440,7 +514,7 @@ struct DaemonHandle {
     conns: Arc<Mutex<ConnRoutes>>,
     /// Per-node usage counters (status surface).
     metrics: Arc<NodeMetrics>,
-    /// Per-node client-connect rate limiter (A6).
+    /// Per-node client-connect rate limiter.
     connect_bucket: Arc<Mutex<TokenBucket>>,
     /// Fires when this link is superseded by a newer registration of the same
     /// node-id, so the old link's reader/writer tasks and conn map are reclaimed
@@ -448,6 +522,11 @@ struct DaemonHandle {
     /// re-register the same node-id repeatedly and accumulate live links while
     /// `max_registered_nodes` stayed at a single map entry.
     supersede: Arc<tokio::sync::Notify>,
+    /// The host label this daemon's dashboard is served under, when the daemon
+    /// opted in (`Hello.dashboard`) and `[dashboard] allow` lists its key.
+    dashboard_label: Option<String>,
+    /// Live dashboard connections to this daemon (`[dashboard]` per-node cap).
+    dashboard_live: Arc<AtomicUsize>,
 }
 
 /// How many distinct source IPs the accept-rate map tracks before it prunes idle
@@ -459,15 +538,13 @@ const MAX_TRACKED_IPS: usize = 4096;
 /// ([`MAX_CONTROL_FRAME`], 64 KiB) is the only bound a `Register` frame would
 /// otherwise hit, which is far too loose for a registry key that is retained
 /// per live daemon and echoed into status output and logs.
-pub const MAX_NODE_ID_LEN: usize = 128;
+pub use zeroclaw_relay_proto::MAX_NODE_ID_LEN;
 
 /// A node-id is a routing label, not free-form text: bounded, non-empty, and
 /// printable ASCII so it cannot smuggle control characters into operator
 /// surfaces or bloat the registry.
 fn valid_node_id(node_id: &str) -> bool {
-    !node_id.is_empty()
-        && node_id.len() <= MAX_NODE_ID_LEN
-        && node_id.chars().all(|c| c.is_ascii_graphic())
+    zeroclaw_relay_proto::is_valid_node_id(node_id)
 }
 
 struct Inner {
@@ -478,7 +555,7 @@ struct Inner {
     lease_ttl: Duration,
     max_conns_per_node: usize,
     idle_timeout: Duration,
-    /// Per-source-IP connection-handshake rate limiter state + parameters (A6).
+    /// Per-source-IP connection-handshake rate limiter state + parameters.
     ip_buckets: std::sync::Mutex<HashMap<IpAddr, TokenBucket>>,
     accept_burst_per_ip: u32,
     accept_rate_per_ip: f64,
@@ -489,6 +566,19 @@ struct Inner {
     /// Pre-admission handshake permits (see `RelayConfig::max_pending_handshakes`).
     handshake_permits: Arc<tokio::sync::Semaphore>,
     handshake_timeout: Duration,
+    /// Serve the browser frontdoor on plain HTTP hits (opt-in; see
+    /// [`RelayConfig::frontdoor_enabled`]).
+    frontdoor_enabled: bool,
+    /// Concurrent frontdoor HTTP sessions.
+    ///
+    /// Deliberately a SEPARATE pool from `handshake_permits`. A frontdoor
+    /// session performs a whole enrollment exchange, which is far longer than a
+    /// handshake, so charging it to the pre-admission pool would let browser
+    /// traffic shed the daemons and clients that pool exists to protect. This
+    /// bounds the frontdoor on its own instead.
+    frontdoor_permits: Arc<tokio::sync::Semaphore>,
+    /// Per-node dashboard hosts (opt-in; see [`RelayConfig::dashboard`]).
+    dashboard: Option<Arc<dashboard::DashboardTier>>,
     max_registered_nodes: usize,
     daemons: Mutex<HashMap<String, DaemonHandle>>,
     next_conn: AtomicU64,
@@ -573,6 +663,11 @@ impl RelayServer {
                     cfg.max_pending_handshakes.max(1),
                 )),
                 handshake_timeout: cfg.handshake_timeout,
+                frontdoor_enabled: cfg.frontdoor_enabled,
+                frontdoor_permits: Arc::new(tokio::sync::Semaphore::new(MAX_FRONTDOOR_SESSIONS)),
+                dashboard: cfg
+                    .dashboard
+                    .map(|dashboard| Arc::new(dashboard::DashboardTier::new(dashboard))),
                 max_registered_nodes: cfg.max_registered_nodes.max(1),
                 daemons: Mutex::new(HashMap::new()),
                 next_conn: AtomicU64::new(1),
@@ -621,7 +716,7 @@ impl RelayServer {
                 Ok(s) => s,
                 Err(_) => continue,
             };
-            // Per-source-IP handshake rate cap (A6): drop a flooding IP before
+            // Per-source-IP handshake rate cap: drop a flooding IP before
             // spending a TLS handshake on it.
             if !self.inner.admit_ip(peer.ip()) {
                 drop(sock);
@@ -665,15 +760,60 @@ impl RelayServer {
                     } else {
                         None
                     };
-                    match ws_accept::accept_websocket(accepted).await {
-                        Ok(ws_accept::Accepted::WebSocket(w)) => Some((w, cert_node_id)),
-                        Ok(ws_accept::Accepted::Rejected) | Err(_) => None,
+                    // A dashboard host is decided by the TLS server name alone,
+                    // before anything is read: its HTTP goes to the daemon unparsed.
+                    if let Some(host) = hs_inner.dashboard.as_ref().and_then(|tier| {
+                        accepted
+                            .get_ref()
+                            .1
+                            .server_name()
+                            .and_then(|name| tier.classify(name))
+                    }) {
+                        return Some(Classified::Dashboard(accepted, host));
+                    }
+                    match frontdoor::accept(accepted, hs_inner.frontdoor_enabled).await {
+                        Ok(frontdoor::Accepted::WebSocket(w)) => {
+                            Some(Classified::WebSocket(w, cert_node_id))
+                        }
+                        Ok(frontdoor::Accepted::Http(session)) => {
+                            Some(Classified::Frontdoor(session))
+                        }
+                        Ok(frontdoor::Accepted::Rejected) | Err(_) => None,
                     }
                 };
-                let Ok(Some((ws, cert_node_id))) =
-                    tokio::time::timeout_at(deadline, handshake).await
+                let Ok(Some(classified)) = tokio::time::timeout_at(deadline, handshake).await
                 else {
-                    return; // shed: timed out or never became a relay WebSocket
+                    return; // shed: timed out or never became a relay connection
+                };
+                let (ws, cert_node_id) = match classified {
+                    Classified::WebSocket(ws, cert_node_id) => (ws, cert_node_id),
+                    // A frontdoor session is served OUTSIDE the handshake
+                    // deadline: that budget bounds how long a socket may take to
+                    // become a relay connection, while an enrollment exchange is
+                    // a whole multi-second conversation with a daemon. It is
+                    // bounded instead by its own session budget and its own
+                    // permit pool, and it releases the pre-admission permit so
+                    // browser traffic cannot shed daemons and clients.
+                    Classified::Frontdoor(session) => {
+                        drop(permit);
+                        let Ok(frontdoor_permit) =
+                            inner.frontdoor_permits.clone().try_acquire_owned()
+                        else {
+                            return; // at frontdoor capacity: shed this session
+                        };
+                        let _frontdoor_permit = frontdoor_permit;
+                        frontdoor::serve_http(session, inner).await;
+                        return;
+                    }
+                    // A dashboard connection lives as long as the browser uses it
+                    // (a chat socket can stay open for hours), so it is bounded by
+                    // its own per-address and per-node caps and the idle timeout,
+                    // not by the pre-admission pool.
+                    Classified::Dashboard(stream, host) => {
+                        drop(permit);
+                        dashboard::serve(inner, stream, host, peer).await;
+                        return;
+                    }
                 };
                 let mut ws = *ws;
                 let first = match tokio::time::timeout_at(deadline, next_control(&mut ws)).await {
@@ -687,6 +827,23 @@ impl RelayServer {
             });
         }
     }
+}
+
+/// What an accepted socket turned out to be, once its request head was read.
+///
+/// The two arms have different lifetimes on purpose: a WebSocket continues under
+/// the pre-admission handshake deadline, while a frontdoor session is served
+/// after it (see the accept loop).
+enum Classified<S> {
+    /// A relay WebSocket, with the outer-mTLS-derived target node-id if any.
+    WebSocket(
+        Box<WebSocketStream<frontdoor::PrefixedIo<S>>>,
+        Option<String>,
+    ),
+    /// A plain HTTP request for the opt-in browser frontdoor.
+    Frontdoor(frontdoor::HttpSession<S>),
+    /// A TLS connection whose server name is under the dashboard domain.
+    Dashboard(S, dashboard::DashboardHost),
 }
 
 /// The target node-id for a client: the outer client cert CN (outer-mTLS variant)
@@ -729,13 +886,17 @@ where
             daemon_pubkey,
             node_id,
             relay_token,
+            dashboard,
         }) => {
             handle_daemon(
                 inner,
                 ws,
-                daemon_pubkey,
-                node_id,
-                relay_token,
+                Registrant {
+                    daemon_pubkey,
+                    node_id,
+                    relay_token,
+                    dashboard,
+                },
                 permit,
                 deadline,
             )
@@ -1005,18 +1166,31 @@ impl Drop for RegistrationGuard {
 /// peer that never sends `Register` retain a task, a TLS session and a parser
 /// outside every handshake bound. `deadline` closes the same hole in the time
 /// dimension: the wait for `Register` shares the one absolute setup budget.
-async fn handle_daemon<S>(
-    inner: Arc<Inner>,
-    mut ws: WebSocketStream<S>,
+/// What a daemon's `Hello` asked for.
+struct Registrant {
     daemon_pubkey: String,
     node_id: String,
     relay_token: Option<String>,
+    /// It serves its dashboard through this relay (`Hello.dashboard`).
+    dashboard: bool,
+}
+
+async fn handle_daemon<S>(
+    inner: Arc<Inner>,
+    mut ws: WebSocketStream<S>,
+    registrant: Registrant,
     permit: tokio::sync::OwnedSemaphorePermit,
     deadline: tokio::time::Instant,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let Registrant {
+        daemon_pubkey,
+        node_id,
+        relay_token,
+        dashboard,
+    } = registrant;
     // Reject a malformed node-id before spending a nonce and a signature
     // verification on it: it is the registry key, so it must be bounded and
     // printable regardless of who is asking.
@@ -1076,7 +1250,10 @@ where
     }
 
     // Challenge / verify: prove possession of the private key over a fresh nonce.
-    let mut nonce = [0u8; 32];
+    // The length is pinned by the protocol (see `REGISTRATION_NONCE_LEN`): the
+    // daemon refuses to sign a challenge of any other size, because that key
+    // also signs its claim ownership proof.
+    let mut nonce = [0u8; zeroclaw_relay_proto::REGISTRATION_NONCE_LEN];
     if SystemRandom::new().fill(&mut nonce).is_err() {
         let _ = send_setup_control(&mut ws, &Control::error("internal", "rng"), deadline).await;
         return Ok(());
@@ -1139,6 +1316,8 @@ where
         .await;
         return Ok(());
     }
+
+    let dashboard_label = dashboard_label_for(inner.dashboard.as_deref(), dashboard, &fpr, &pubkey);
 
     // node-id <-> pubkey binding + last-writer-wins registration.
     let epoch = inner.next_epoch.fetch_add(1, Ordering::Relaxed);
@@ -1205,6 +1384,8 @@ where
                     inner.connect_rate_per_node,
                 ))),
                 supersede: supersede.clone(),
+                dashboard_label,
+                dashboard_live: Arc::new(AtomicUsize::new(0)),
             },
         );
         RegistrationGuard::armed(inner.clone(), node_id.clone(), epoch, conns.clone())
@@ -1456,7 +1637,7 @@ where
         return Ok(());
     };
 
-    // Per-node client-connect rate cap (A6): a flood of Connects to one node-id
+    // Per-node client-connect rate cap: a flood of Connects to one node-id
     // is rejected before any conn state is allocated.
     if !connect_bucket.lock().await.try_take() {
         metrics.connects_rejected.fetch_add(1, Ordering::Relaxed);
@@ -1502,6 +1683,7 @@ where
                 Control::Open {
                     conn_id,
                     peer_hint: route.peer_hint().map(str::to_string),
+                    client_addr: None,
                 }
                 .to_json(),
             )),
@@ -1589,7 +1771,7 @@ where
     // grants/replenishes it (forwarded ConnEvent::Window/Ack) and each client
     // DATA frame debits it. A client that drives it far past zero is ignoring
     // flow control and flooding the shared link, so the relay tears the conn
-    // down (A6). The relay never originates credit; it only forwards + watches.
+    // down. The relay never originates credit; it only forwards + watches.
     let mut c2d_window = ConnWindow::new(INITIAL_WINDOW);
     loop {
         let deadline = tokio::time::Instant::now() + idle;
@@ -1951,6 +2133,7 @@ mod tests {
             daemon_pubkey: "a".repeat(MAX_CONTROL_FRAME),
             node_id: "node".into(),
             relay_token: None,
+            dashboard: false,
         }
         .to_json();
 
@@ -2252,7 +2435,13 @@ mod registration_tests {
         let deadline = tokio::time::Instant::now() + inner.handshake_timeout;
         let node = node_id.to_string();
         let task = tokio::spawn(async move {
-            handle_daemon(inner, relay_ws, pubkey, node, relay_token, permit, deadline).await
+            let registrant = Registrant {
+                daemon_pubkey: pubkey,
+                node_id: node,
+                relay_token,
+                dashboard: false,
+            };
+            handle_daemon(inner, relay_ws, registrant, permit, deadline).await
         });
         (
             PeerLink {
@@ -2698,6 +2887,8 @@ mod paired_client_tests {
                 metrics: Arc::new(NodeMetrics::default()),
                 connect_bucket: Arc::new(Mutex::new(TokenBucket::new(60, 20.0))),
                 supersede: Arc::new(tokio::sync::Notify::new()),
+                dashboard_label: None,
+                dashboard_live: Arc::new(AtomicUsize::new(0)),
             },
         );
         (daemon_rx, conns)
@@ -2817,7 +3008,6 @@ mod refusal_bound_tests {
     /// One client that completes the upgrade, names a node that does not exist,
     /// and never reads the refusal. Returns its end of the link (held open so
     /// the link stays up, never polled) and the relay task.
-    #[allow(clippy::type_complexity)]
     async fn park_a_refusal(
         server: &RelayServer,
         node_id: &str,
@@ -3309,5 +3499,579 @@ mod graceful_close_tests {
         );
         drop((daemon, client));
         daemon_task.abort();
+    }
+}
+
+/// Regression coverage for the frontdoor enrollment route's teardown.
+///
+/// A leg (`crate::enroll_proxy`) opens a route, uses it, and then drops the
+/// route's guard on EVERY exit - success and failure alike (a TLS failure, the
+/// 64 KiB byte cap, a 15s read or 30s leg timeout, a refused pin). That guard
+/// drop must reclaim the conn slot in the per-node `conns` map AND tell the
+/// daemon to release its half, right then. The map is shared with the WS data
+/// plane, so a slot the teardown forgets is a slot a legitimate relay client on
+/// that node cannot use until the daemon's own timeout eventually fires - a
+/// window an unauthenticated frontdoor caller who knows a node-id can drive.
+///
+/// Lives here, not in `enroll_route.rs`, because it registers a `DaemonHandle`
+/// (whose fields are private to this module) and reads the private `conns` map
+/// to assert reclamation - the only place that observation is possible.
+#[cfg(test)]
+mod enroll_route_reclaim_tests {
+    use super::*;
+    use crate::enroll_route::open_enroll_route;
+
+    /// Register a routable node directly and hand back its outbound channel and
+    /// conn map, so the test can play a daemon without a second handshake.
+    async fn register_stub_daemon(
+        server: &RelayServer,
+        node_id: &str,
+    ) -> (mpsc::Receiver<Message>, Arc<Mutex<ConnRoutes>>) {
+        let (to_daemon, daemon_rx) = mpsc::channel::<Message>(64);
+        let conns: Arc<Mutex<ConnRoutes>> = Arc::new(Mutex::new(HashMap::new()));
+        server.inner.daemons.lock().await.insert(
+            node_id.to_string(),
+            DaemonHandle {
+                fpr: "stub-fingerprint".into(),
+                epoch: 1,
+                to_daemon,
+                conns: conns.clone(),
+                metrics: Arc::new(NodeMetrics::default()),
+                // Generous so the per-node connect budget never refuses a
+                // leg in this test; reclamation, not rate-limiting, is the point.
+                connect_bucket: Arc::new(Mutex::new(TokenBucket::new(4096, 4096.0))),
+                supersede: Arc::new(tokio::sync::Notify::new()),
+                dashboard_label: None,
+                dashboard_live: Arc::new(AtomicUsize::new(0)),
+            },
+        );
+        (daemon_rx, conns)
+    }
+
+    /// Play the daemon: pair every `Open` by delivering `Opened` to the matching
+    /// route. Every other frame (the pump's up-front `Window`, the `Close` a
+    /// torn-down route emits) is drained and ignored, which is all pairing needs.
+    fn spawn_pairing_daemon(
+        mut daemon_rx: mpsc::Receiver<Message>,
+        conns: Arc<Mutex<ConnRoutes>>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            while let Some(msg) = daemon_rx.recv().await {
+                let Ok(text) = msg.into_text() else { continue };
+                if let Ok(Control::Open { conn_id, .. }) = Control::from_json(text.as_str()) {
+                    let events = conns
+                        .lock()
+                        .await
+                        .get(&conn_id)
+                        .map(|route| route.events.clone());
+                    if let Some(events) = events {
+                        let _ = events.send(ConnEvent::Opened).await;
+                    }
+                }
+            }
+        })
+    }
+
+    /// Wait, bounded, for the conn map to drain to empty. The pump reclaims on
+    /// its own task once the guard signals it, so this yields until it has.
+    async fn wait_until_empty(conns: &Arc<Mutex<ConnRoutes>>) {
+        for _ in 0..2000 {
+            if conns.lock().await.is_empty() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!(
+            "the conn map never drained: {} slot(s) leaked after a torn-down leg",
+            conns.lock().await.len()
+        );
+    }
+
+    /// (a) Every torn-down leg reclaims its slot, and (b) a later legitimate
+    /// enrollment on the node still opens after more failed legs than the node's
+    /// whole connection budget.
+    #[tokio::test]
+    async fn a_dropped_enrollment_route_reclaims_its_conn_slot() {
+        const CAP: usize = 4;
+        let server = RelayServer::new(RelayConfig {
+            max_conns_per_node: CAP,
+            ..RelayConfig::default()
+        });
+        let (daemon_rx, conns) = register_stub_daemon(&server, "node").await;
+        let daemon = spawn_pairing_daemon(daemon_rx, conns.clone());
+
+        // Drive MORE post-pairing legs than the node's whole budget. If a torn
+        // -down leg leaked its slot, the map would fill at CAP and the next open
+        // would be refused `Busy`; reaching CAP + 2 opens proves each reclaimed.
+        for leg in 0..(CAP + 2) {
+            let route = open_enroll_route(&server.inner, "node")
+                .await
+                .unwrap_or_else(|e| panic!("leg {leg} must open (slot leak?): {e:?}"));
+            assert_eq!(
+                conns.lock().await.len(),
+                1,
+                "leg {leg}: exactly one live slot while the route is held"
+            );
+
+            // Keep the byte stream ALIVE and drop only the guard, so the guard
+            // drop is the SOLE thing that can reclaim the slot - this asserts the
+            // guard's teardown, not an incidental stream EOF.
+            let (stream, guard) = route.split();
+            drop(guard);
+            wait_until_empty(&conns).await;
+            assert!(
+                conns.lock().await.is_empty(),
+                "leg {leg}: the conn slot must be reclaimed when the guard drops"
+            );
+            drop(stream);
+        }
+
+        let route = open_enroll_route(&server.inner, "node")
+            .await
+            .expect("a later enrollment on the node must still open");
+        assert_eq!(conns.lock().await.len(), 1);
+        drop(route);
+        wait_until_empty(&conns).await;
+
+        daemon.abort();
+    }
+
+    /// CANCELLED BEFORE `Open` IS EVEN SENT.
+    ///
+    /// `open_enroll_route` reserves the conn slot and only then awaits
+    /// `to_daemon.send(Open)`. With the daemon's bounded queue full that send
+    /// parks, and the production path runs the whole HTTP session under one
+    /// deadline (`serve_http`'s `HTTP_SESSION_BUDGET`), so the future can be
+    /// dropped right there - with no branch of the function running. The
+    /// reserved slot must still be reclaimed, because it counts against
+    /// `max_conns_per_node`, which is shared with native relay clients.
+    ///
+    /// The outer `timeout` here is the same cancellation shape as that session
+    /// deadline, at a length a test can wait for.
+    #[tokio::test]
+    async fn a_route_cancelled_before_the_daemon_send_reclaims_its_slot() {
+        let server = RelayServer::new(RelayConfig {
+            max_conns_per_node: 4,
+            ..RelayConfig::default()
+        });
+        let (mut daemon_rx, conns) = register_stub_daemon(&server, "node").await;
+
+        // Fill the daemon's bounded queue so the `Open` send cannot complete.
+        let to_daemon = server
+            .inner
+            .daemons
+            .lock()
+            .await
+            .get("node")
+            .expect("stub daemon")
+            .to_daemon
+            .clone();
+        while to_daemon.try_send(Message::text("filler")).is_ok() {}
+
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            open_enroll_route(&server.inner, "node"),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "the open must still be parked on the full daemon queue"
+        );
+
+        wait_until_empty(&conns).await;
+        assert!(
+            conns.lock().await.is_empty(),
+            "a slot reserved before the daemon send must not survive cancellation"
+        );
+
+        // Recover the queue and prove the node is still usable afterwards.
+        while daemon_rx.try_recv().is_ok() {}
+        let daemon = spawn_pairing_daemon(daemon_rx, conns.clone());
+        let route = open_enroll_route(&server.inner, "node")
+            .await
+            .expect("a fresh route must open once the queue drains");
+        drop(route);
+        wait_until_empty(&conns).await;
+        daemon.abort();
+    }
+
+    /// CANCELLED WHILE AWAITING `Opened`.
+    ///
+    /// The second cancellable await: the daemon accepted the `Open` but never
+    /// answers, and the session deadline fires while `open_enroll_route` is
+    /// still waiting to be paired. Same requirement - the slot is reclaimed.
+    #[tokio::test]
+    async fn a_route_cancelled_while_awaiting_pairing_reclaims_its_slot() {
+        let server = RelayServer::new(RelayConfig {
+            max_conns_per_node: 4,
+            ..RelayConfig::default()
+        });
+        let (mut daemon_rx, conns) = register_stub_daemon(&server, "node").await;
+        // A daemon that consumes `Open` and never pairs.
+        let silent = tokio::spawn(async move { while daemon_rx.recv().await.is_some() {} });
+
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            open_enroll_route(&server.inner, "node"),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "the open must still be waiting to be paired"
+        );
+
+        wait_until_empty(&conns).await;
+        assert!(
+            conns.lock().await.is_empty(),
+            "a slot awaiting pairing must not survive cancellation"
+        );
+        silent.abort();
+    }
+
+    /// Repeated cancellation must not exhaust the node.
+    ///
+    /// The leak this guards is cumulative: each abandoned attempt used to keep
+    /// its slot, so enough of them would refuse every later enrollment - and
+    /// every native relay client on the same node - with `Busy`.
+    #[tokio::test]
+    async fn repeated_cancelled_opens_do_not_exhaust_the_node() {
+        const CAP: usize = 3;
+        let server = RelayServer::new(RelayConfig {
+            max_conns_per_node: CAP,
+            ..RelayConfig::default()
+        });
+        let (mut daemon_rx, conns) = register_stub_daemon(&server, "node").await;
+        let silent = tokio::spawn(async move { while daemon_rx.recv().await.is_some() {} });
+
+        for attempt in 0..(CAP * 3) {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(40),
+                open_enroll_route(&server.inner, "node"),
+            )
+            .await;
+            wait_until_empty(&conns).await;
+            assert!(
+                conns.lock().await.is_empty(),
+                "attempt {attempt}: cancelled opens must not accumulate"
+            );
+        }
+        silent.abort();
+    }
+}
+
+/// The relay-served dashboard's routing, from a registered daemon to its
+/// routes. Lives here because it registers `DaemonHandle`s, whose fields are
+/// private to this module.
+#[cfg(test)]
+mod dashboard_route_tests {
+    use super::*;
+    use crate::dashboard::{DashboardHost, serve};
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use zeroclaw_relay_proto::PEER_HINT_GATEWAY;
+
+    const BROWSER: &str = "203.0.113.7:51000";
+
+    fn tier_config(allow: &[&str]) -> DashboardConfig {
+        DashboardConfig {
+            domain: "relay.test".into(),
+            allow: allow.iter().map(|fpr| fpr.to_string()).collect(),
+            max_conns_per_node: 2,
+            max_conns_per_ip: 4,
+        }
+    }
+
+    fn server() -> RelayServer {
+        RelayServer::new(RelayConfig {
+            dashboard: Some(tier_config(&["stub-fingerprint"])),
+            ..RelayConfig::default()
+        })
+    }
+
+    /// A daemon's registry entry, with the dashboard label it would have been
+    /// given, its outbound channel and its conn map.
+    fn daemon(
+        fpr: &str,
+        epoch: u64,
+        label: Option<&str>,
+    ) -> (
+        DaemonHandle,
+        mpsc::Receiver<Message>,
+        Arc<Mutex<ConnRoutes>>,
+    ) {
+        let (to_daemon, daemon_rx) = mpsc::channel::<Message>(64);
+        let conns: Arc<Mutex<ConnRoutes>> = Arc::new(Mutex::new(HashMap::new()));
+        let handle = DaemonHandle {
+            fpr: fpr.into(),
+            epoch,
+            to_daemon,
+            conns: conns.clone(),
+            metrics: Arc::new(NodeMetrics::default()),
+            connect_bucket: Arc::new(Mutex::new(TokenBucket::new(60, 20.0))),
+            supersede: Arc::new(tokio::sync::Notify::new()),
+            dashboard_label: label.map(str::to_string),
+            dashboard_live: Arc::new(AtomicUsize::new(0)),
+        };
+        (handle, daemon_rx, conns)
+    }
+
+    /// Register a daemon directly, with the dashboard label it would have been
+    /// given, and hand back its outbound channel and conn map.
+    async fn register(
+        server: &RelayServer,
+        node_id: &str,
+        epoch: u64,
+        label: Option<&str>,
+    ) -> (mpsc::Receiver<Message>, Arc<Mutex<ConnRoutes>>) {
+        let (handle, daemon_rx, conns) = daemon("stub-fingerprint", epoch, label);
+        server
+            .inner
+            .daemons
+            .lock()
+            .await
+            .insert(node_id.to_string(), handle);
+        (daemon_rx, conns)
+    }
+
+    fn label(fill: char) -> String {
+        std::iter::repeat_n(fill, zeroclaw_relay_proto::DASHBOARD_LABEL_LEN).collect()
+    }
+
+    /// The next `Open` the daemon is sent.
+    async fn next_open(daemon_rx: &mut mpsc::Receiver<Message>) -> Control {
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(2), daemon_rx.recv())
+                .await
+                .expect("a frame to the daemon")
+                .expect("the daemon link is open");
+            let Ok(text) = frame.into_text() else {
+                continue;
+            };
+            if let Ok(open @ Control::Open { .. }) = Control::from_json(text.as_str()) {
+                return open;
+            }
+        }
+    }
+
+    async fn answer(browser: &mut tokio::io::DuplexStream) -> String {
+        let mut answer = String::new();
+        tokio::time::timeout(Duration::from_secs(10), browser.read_to_string(&mut answer))
+            .await
+            .expect("the relay answers and closes")
+            .expect("read");
+        answer
+    }
+
+    #[test]
+    fn a_daemon_gets_a_dashboard_host_only_if_it_asked_and_is_listed() {
+        let tier = dashboard::DashboardTier::new(tier_config(&["listed"]));
+        let pubkey = [7u8; 32];
+        let expected = dashboard_label_for_pubkey(&pubkey);
+        assert!(zeroclaw_relay_proto::is_dashboard_label(&expected));
+        assert_eq!(
+            dashboard_label_for(Some(&tier), true, "listed", &pubkey),
+            Some(expected)
+        );
+        assert_eq!(
+            dashboard_label_for(Some(&tier), false, "listed", &pubkey),
+            None,
+            "a daemon that did not opt in"
+        );
+        assert_eq!(
+            dashboard_label_for(Some(&tier), true, "unlisted", &pubkey),
+            None,
+            "a daemon the operator did not list"
+        );
+        assert_eq!(
+            dashboard_label_for(None, true, "listed", &pubkey),
+            None,
+            "a relay that serves no dashboards"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dashboard_route_stays_with_the_daemon_its_label_matched() {
+        // Matching the label and opening the route are two steps. If the
+        // daemon goes away between them and another key registers its
+        // node-id, the browser must not be routed to that key.
+        let server = server();
+        let mine = label('a');
+        let (mut daemon_rx, _conns) = register(&server, "node", 1, Some(&mine)).await;
+        let (newcomer, mut newcomer_rx, _newcomer_conns) = daemon("another-key", 2, None);
+
+        // Hold the registry so the browser's lookup, then the takeover, queue
+        // behind it in that order: tokio's mutex is fair.
+        let held = server.inner.daemons.lock().await;
+        let (_browser, relay_side) = tokio::io::duplex(64 * 1024);
+        let peer: SocketAddr = BROWSER.parse().unwrap();
+        let served = tokio::spawn(serve(
+            server.inner.clone(),
+            relay_side,
+            DashboardHost::Label(mine),
+            peer,
+        ));
+        tokio::task::yield_now().await;
+        let inner = server.inner.clone();
+        let takeover = tokio::spawn(async move {
+            inner
+                .daemons
+                .lock()
+                .await
+                .insert("node".to_string(), newcomer);
+        });
+        tokio::task::yield_now().await;
+        drop(held);
+        takeover.await.unwrap();
+
+        assert!(matches!(
+            next_open(&mut daemon_rx).await,
+            Control::Open { .. }
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), newcomer_rx.recv())
+                .await
+                .is_err(),
+            "the key that took over the node-id was sent the browser's route"
+        );
+        served.abort();
+    }
+
+    #[tokio::test]
+    async fn a_dashboard_host_opens_a_gateway_route_for_the_browser() {
+        let server = server();
+        let mine = label('a');
+        let (mut daemon_rx, conns) = register(&server, "node", 1, Some(&mine)).await;
+        let (mut browser, relay_side) = tokio::io::duplex(64 * 1024);
+        let inner = server.inner.clone();
+        let host = DashboardHost::Label(mine);
+        let peer: SocketAddr = BROWSER.parse().unwrap();
+        let served = tokio::spawn(async move { serve(inner, relay_side, host, peer).await });
+
+        let conn_id = match next_open(&mut daemon_rx).await {
+            Control::Open {
+                conn_id,
+                peer_hint,
+                client_addr,
+            } => {
+                assert_eq!(peer_hint.as_deref(), Some(PEER_HINT_GATEWAY));
+                assert_eq!(client_addr.as_deref(), Some(BROWSER));
+                conn_id
+            }
+            other => panic!("expected an Open, got {other:?}"),
+        };
+        let events = conns.lock().await.get(&conn_id).unwrap().events.clone();
+        events.send(ConnEvent::Opened).await.unwrap();
+
+        // Browser -> daemon, unparsed.
+        browser.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+        let data = loop {
+            let frame = tokio::time::timeout(Duration::from_secs(2), daemon_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let Message::Binary(bytes) = frame {
+                break bytes;
+            }
+        };
+        assert_eq!(
+            zeroclaw_relay_proto::decode_data(&data),
+            Some((conn_id, &b"GET / HTTP/1.1\r\n"[..]))
+        );
+        // Daemon -> browser.
+        events
+            .send(ConnEvent::Data(b"HTTP/1.1 200 OK\r\n".to_vec()))
+            .await
+            .unwrap();
+        let mut got = [0u8; 17];
+        browser.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"HTTP/1.1 200 OK\r\n");
+
+        drop(browser);
+        tokio::time::timeout(Duration::from_secs(2), served)
+            .await
+            .expect("the browser leaving ends the dashboard connection")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_newest_registration_under_a_label_serves_it() {
+        // A node-id rotation's grace window: one key, two node-ids.
+        let server = server();
+        let shared = label('b');
+        let (mut old_rx, _old) = register(&server, "old-id", 1, Some(&shared)).await;
+        let (mut new_rx, _new) = register(&server, "new-id", 2, Some(&shared)).await;
+        let (_browser, relay_side) = tokio::io::duplex(64 * 1024);
+        let inner = server.inner.clone();
+        let host = DashboardHost::Label(shared);
+        tokio::spawn(async move { serve(inner, relay_side, host, BROWSER.parse().unwrap()).await });
+        assert!(matches!(next_open(&mut new_rx).await, Control::Open { .. }));
+        assert!(
+            old_rx.try_recv().is_err(),
+            "the superseded registration is not sent the route"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_or_unserved_label_gets_no_dashboard() {
+        let server = server();
+        // Registered, but without a dashboard label: it did not opt in, or
+        // the operator did not list it.
+        let (mut daemon_rx, _conns) = register(&server, "node", 1, None).await;
+        for host in [DashboardHost::Label(label('c')), DashboardHost::Unknown] {
+            let (mut browser, relay_side) = tokio::io::duplex(64 * 1024);
+            browser
+                .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await
+                .unwrap();
+            serve(
+                server.inner.clone(),
+                relay_side,
+                host.clone(),
+                BROWSER.parse().unwrap(),
+            )
+            .await;
+            let reply = answer(&mut browser).await;
+            assert!(reply.starts_with("HTTP/1.1 404 "), "{host:?}: {reply}");
+        }
+        assert!(
+            daemon_rx.try_recv().is_err(),
+            "no route is opened for a host that is not served"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_daemons_dashboard_connections_are_capped() {
+        let server = server();
+        let mine = label('d');
+        let (mut daemon_rx, conns) = register(&server, "node", 1, Some(&mine)).await;
+        // Fill the per-node cap (2) with routes the daemon accepts and keeps.
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let (browser, relay_side) = tokio::io::duplex(64 * 1024);
+            let inner = server.inner.clone();
+            let host = DashboardHost::Label(mine.clone());
+            tokio::spawn(
+                async move { serve(inner, relay_side, host, BROWSER.parse().unwrap()).await },
+            );
+            let Control::Open { conn_id, .. } = next_open(&mut daemon_rx).await else {
+                unreachable!()
+            };
+            let events = conns.lock().await.get(&conn_id).unwrap().events.clone();
+            events.send(ConnEvent::Opened).await.unwrap();
+            held.push((browser, events));
+        }
+        let (mut third, relay_side) = tokio::io::duplex(64 * 1024);
+        third
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        serve(
+            server.inner.clone(),
+            relay_side,
+            DashboardHost::Label(mine),
+            "198.51.100.4:40000".parse().unwrap(),
+        )
+        .await;
+        assert!(answer(&mut third).await.starts_with("HTTP/1.1 503 "));
     }
 }

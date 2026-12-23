@@ -208,10 +208,7 @@ mod delegate_terminal {
             .with_root_config(Arc::new(config));
         let id = trace.launch(&tool).await;
         let result = trace
-            .observe(wait_for_terminal_background_result(
-                &fixture.workspace_dir,
-                &id,
-            ))
+            .observe(wait_for_terminal_flat_result(&fixture.workspace_dir, &id))
             .await;
         assert_eq!(result.status, state, "{result:?}");
         if timeout.is_some() {

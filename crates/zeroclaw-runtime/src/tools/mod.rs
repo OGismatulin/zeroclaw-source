@@ -1,6 +1,11 @@
 //! Tool subsystem for agent-callable capabilities.
 
 pub mod attribution;
+#[cfg(any(
+    feature = "tool-claude-code",
+    feature = "tool-codex-cli",
+    feature = "tool-opencode-cli"
+))]
 pub(crate) mod coding_cli_executor;
 pub mod cron_add;
 pub(crate) mod cron_common;
@@ -10,10 +15,14 @@ pub mod cron_run;
 pub mod cron_runs;
 pub mod cron_update;
 pub mod delegate;
+mod delegate_activity;
+mod delegate_progress;
 pub mod deliver_file;
 pub mod file_read;
 pub mod model_switch;
 pub mod param_options;
+#[cfg(feature = "plugins-wasm")]
+pub(crate) mod plugin_wake;
 pub mod read_skill;
 mod runtime_command_error;
 pub mod schedule;
@@ -22,6 +31,7 @@ pub mod security_ops;
 pub mod send_message_to_peer;
 pub mod shell;
 pub(crate) mod shell_env;
+pub(crate) use zeroclaw_infra::shell_output;
 pub mod skill_http;
 pub mod skill_manage;
 pub mod skill_tool;
@@ -32,51 +42,68 @@ pub mod sop_list;
 pub mod sop_status;
 pub mod sop_workshop;
 pub mod spawn_subagent;
+mod subprocess_memory;
 pub mod todo_write;
-pub mod verifiable_intent;
+pub(crate) mod undeclared_arguments;
+pub use zeroclaw_tools::verifiable_intent_tool as verifiable_intent;
 
 // Tool types from zeroclaw-tools (direct imports, no shims)
+pub use zeroclaw_tools::a2a_client::{
+    A2aCancelTool, A2aDiscoverTool, A2aGetTaskTool, A2aHttpClient, A2aSendTool,
+};
 pub use zeroclaw_tools::ask_user::AskUserTool;
 pub use zeroclaw_tools::ask_user::ChannelMapHandle;
 pub use zeroclaw_tools::backup_tool::BackupTool;
+#[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::browser::{BrowserTool, ComputerUseConfig};
+#[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::browser_delegate::BrowserDelegateTool;
+#[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::browser_open::BrowserOpenTool;
 pub use zeroclaw_tools::calculator::CalculatorTool;
 pub use zeroclaw_tools::canvas::{ALLOWED_CONTENT_TYPES, MAX_CONTENT_SIZE};
 pub use zeroclaw_tools::canvas::{CanvasStore, CanvasTool};
 pub use zeroclaw_tools::channel_room::ChannelRoomTool;
+#[cfg(feature = "tool-claude-code")]
 pub use zeroclaw_tools::claude_code::ClaudeCodeTool;
+#[cfg(feature = "tool-claude-code-runner")]
 pub use zeroclaw_tools::claude_code_runner::ClaudeCodeRunnerTool;
 pub use zeroclaw_tools::cli_discovery::{DiscoveredCli, discover_cli_tools};
 pub use zeroclaw_tools::cloud_ops::CloudOpsTool;
 pub use zeroclaw_tools::cloud_patterns::CloudPatternsTool;
+#[cfg(feature = "tool-codex-cli")]
 pub use zeroclaw_tools::codex_cli::CodexCliTool;
+#[cfg(feature = "tool-composio")]
 pub use zeroclaw_tools::composio::ComposioTool;
 pub use zeroclaw_tools::content_search::ContentSearchTool;
 pub use zeroclaw_tools::data_management::DataManagementTool;
 pub use zeroclaw_tools::discord_search::DiscordSearchTool;
+#[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::email_read::EmailReadTool;
+#[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::email_search::EmailSearchTool;
 pub use zeroclaw_tools::escalate::EscalateToHumanTool;
-pub use zeroclaw_tools::file_download::FileDownloadTool;
+pub use zeroclaw_tools::file_download::{FileDownloadSsrfPolicy, FileDownloadTool};
 pub use zeroclaw_tools::file_edit::FileEditTool;
 pub use zeroclaw_tools::file_upload::FileUploadTool;
 pub use zeroclaw_tools::file_upload_bundle::FileUploadBundleTool;
 pub use zeroclaw_tools::file_write::FileWriteTool;
-pub use zeroclaw_tools::gemini_cli::GeminiCliTool;
 pub use zeroclaw_tools::git_forge::GitForgeTool;
-pub use zeroclaw_tools::git_operations::GitOperationsTool;
+pub use zeroclaw_tools::git_operations::{GitCommandBoundary, GitOperationsTool};
 pub use zeroclaw_tools::glob_search::GlobSearchTool;
+#[cfg(feature = "tool-google-workspace")]
 pub use zeroclaw_tools::google_workspace::GoogleWorkspaceTool;
 pub use zeroclaw_tools::hardware_board_info::HardwareBoardInfoTool;
 pub use zeroclaw_tools::hardware_memory_map::HardwareMemoryMapTool;
 pub use zeroclaw_tools::hardware_memory_read::HardwareMemoryReadTool;
 pub use zeroclaw_tools::http_request::HttpRequestTool;
+#[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::image_gen::ImageGenTool;
 pub use zeroclaw_tools::image_info::ImageInfoTool;
+#[cfg(feature = "tool-jira")]
 pub use zeroclaw_tools::jira_tool::JiraTool;
 pub use zeroclaw_tools::knowledge_tool::KnowledgeTool;
+#[cfg(feature = "tool-linkedin")]
 pub use zeroclaw_tools::linkedin::LinkedInTool;
 pub use zeroclaw_tools::llm_task::LlmTaskTool;
 pub use zeroclaw_tools::mcp_client::{McpRegistry, McpServer};
@@ -93,31 +120,43 @@ pub use zeroclaw_tools::memory_forget::MemoryForgetTool;
 pub use zeroclaw_tools::memory_purge::MemoryPurgeTool;
 pub use zeroclaw_tools::memory_recall::MemoryRecallTool;
 pub use zeroclaw_tools::memory_store::MemoryStoreTool;
+#[cfg(feature = "tool-microsoft365")]
 pub use zeroclaw_tools::microsoft365::Microsoft365Tool;
 pub use zeroclaw_tools::model_routing_config::ModelRoutingConfigTool;
+#[cfg(feature = "tool-notion")]
 pub use zeroclaw_tools::notion_tool::NotionTool;
+#[cfg(feature = "tool-opencode-cli")]
 pub use zeroclaw_tools::opencode_cli::OpenCodeCliTool;
 pub use zeroclaw_tools::pipeline::PipelineTool;
 pub use zeroclaw_tools::poll::PollTool;
+#[cfg(feature = "tool-project-intel")]
 pub use zeroclaw_tools::project_intel::ProjectIntelTool;
 pub use zeroclaw_tools::proxy_config::ProxyConfigTool;
+#[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::pushover::PushoverTool;
 pub use zeroclaw_tools::reaction::ReactionTool;
+#[cfg(feature = "tool-project-intel")]
 pub use zeroclaw_tools::report_template_tool::ReportTemplateTool;
+#[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::screenshot::ScreenshotTool;
 pub use zeroclaw_tools::send_via::{
     AgentPeerGroupResolver, SendViaTool, TURN_ROUTING, TurnRoutingHandle,
 };
 pub use zeroclaw_tools::sessions::{
-    SessionDeleteTool, SessionResetTool, SessionsCurrentTool, SessionsHistoryTool,
-    SessionsListTool, SessionsSendTool,
+    AcpSessionReadView, SessionDeleteTool, SessionResetTool, SessionsCurrentTool,
+    SessionsHistoryTool, SessionsListTool, SessionsSendTool,
 };
+#[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::text_browser::TextBrowserTool;
 pub use zeroclaw_tools::tool_search::ToolSearchTool;
+#[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::weather_tool::WeatherTool;
 pub use zeroclaw_tools::web_fetch::WebFetchTool;
+#[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::web_search_tool::WebSearchTool;
 pub use zeroclaw_tools::wrappers::{PathGuardedTool, RateLimitedTool};
+
+use crate::live_config_authority::AgentExecutionCapability;
 
 // Traits from zeroclaw-api
 pub use zeroclaw_api::schema::{CleaningStrategy, SchemaCleanr};
@@ -167,7 +206,12 @@ use crate::sop::engine::SopEngine;
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::sync::{Arc, Mutex};
+use zeroclaw_api::memory_traits::{
+    ExportFilter, MemoryCategory, MemoryEntry, MemoryStats, PrincipalScope, ProceduralMessage,
+    StoreOptions,
+};
 use zeroclaw_config::schema::{AliasedAgentConfig, Config};
 use zeroclaw_memory::Memory;
 
@@ -175,7 +219,10 @@ pub type PerToolChannelHandle =
     Arc<RwLock<HashMap<String, Arc<dyn zeroclaw_api::channel::Channel>>>>;
 
 /// Shared handle to the delegate tool's parent-tools list.
-/// Callers can push additional tools (e.g. MCP wrappers) after construction.
+/// Assembly narrows the existing entries with its canonical context predicate
+/// at gate time, preserving surviving Arcs and their order. This remains a live
+/// handle: trusted later writers must apply the context relevant to their own
+/// additions. It is not a continuously filtered view or a native-origin proof.
 pub type DelegateParentToolsHandle = Arc<RwLock<Vec<Arc<dyn Tool>>>>;
 
 /// Thin wrapper that makes an `Arc<dyn Tool>` usable as `Box<dyn Tool>`.
@@ -184,6 +231,10 @@ pub struct ArcToolRef(pub Arc<dyn Tool>);
 
 #[async_trait]
 impl Tool for ArcToolRef {
+    fn requires_unrestricted_principal(&self) -> bool {
+        self.0.requires_unrestricted_principal()
+    }
+
     fn name(&self) -> &str {
         self.0.name()
     }
@@ -218,13 +269,78 @@ impl Tool for ArcToolRef {
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
         self.0.execute(args).await
     }
+
+    async fn execute_with_context(
+        &self,
+        args: serde_json::Value,
+        context: &zeroclaw_api::tool::ToolExecutionContext,
+    ) -> anyhow::Result<ToolResult> {
+        self.0.execute_with_context(args, context).await
+    }
+}
+
+/// Serply credential override state for `WebSearchTool`.
+///
+/// `Some(_)` when the config loader applied `ZEROCLAW_web_search__serply_api_key`
+/// (the inner value is the in-memory credential, `None` for a blank override),
+/// so the schema-mirror value wins for this process. `None` when no override is
+/// active, in which case the tool keeps resolving `[web_search] serply_api_key`
+/// from `config.toml` at use time so rotation and removal take effect without a
+/// restart.
+#[cfg(feature = "tools-external")]
+fn serply_api_key_override(root_config: &Config) -> Option<Option<String>> {
+    root_config
+        .prop_is_env_overridden("web_search.serply_api_key")
+        .then(|| root_config.web_search.serply_api_key.clone())
 }
 
 fn any_coding_cli_tool_enabled(root_config: &Config) -> bool {
-    root_config.claude_code.enabled
-        || root_config.codex_cli.enabled
-        || root_config.gemini_cli.enabled
-        || root_config.opencode_cli.enabled
+    (cfg!(feature = "tool-claude-code") && root_config.claude_code.enabled)
+        || (cfg!(feature = "tool-codex-cli") && root_config.codex_cli.enabled)
+        || (cfg!(feature = "tool-opencode-cli") && root_config.opencode_cli.enabled)
+}
+
+/// Whether the Composio tool is registered for `config`: compiled in and
+/// enabled. Prompt builders consult this so the model is never told about a
+/// tool this build does not carry.
+pub fn composio_tool_available(config: &Config) -> bool {
+    cfg!(feature = "tool-composio")
+        && config.tools.is_enabled("composio")
+        && config.composio.enabled
+}
+
+/// An integration enabled in config whose tool this build was compiled
+/// without. Mirrors the channel orchestrator's "compiled without" notice, and
+/// carries the code `Config::collect_warnings` reports the same section under
+/// for `config/validate`, the config API and `doctor`.
+#[cfg(not(all(
+    feature = "tool-jira",
+    feature = "tool-notion",
+    feature = "tool-linkedin",
+    feature = "tool-composio",
+    feature = "tool-google-workspace",
+    feature = "tool-microsoft365",
+    feature = "tool-project-intel",
+    feature = "tool-claude-code",
+    feature = "tool-claude-code-runner",
+    feature = "tool-codex-cli",
+    feature = "tool-opencode-cli",
+    feature = "tools-external"
+)))]
+fn warn_tool_compiled_out(root_config: &Config, tool: zeroclaw_config::opt_in_tools::OptInTool) {
+    if tool.enabled_in(root_config) {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({
+                    "code": zeroclaw_config::validation_warnings::TOOL_COMPILED_OUT,
+                    "section": tool.section(),
+                    "feature": tool.feature(),
+                })),
+            "a tool is enabled in config but this build was compiled without its feature; skipping it"
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -252,6 +368,10 @@ impl ::zeroclaw_api::attribution::Attributable for ArcDelegatingTool {
 
 #[async_trait]
 impl Tool for ArcDelegatingTool {
+    fn requires_unrestricted_principal(&self) -> bool {
+        self.inner.requires_unrestricted_principal()
+    }
+
     fn name(&self) -> &str {
         self.inner.name()
     }
@@ -286,10 +406,59 @@ impl Tool for ArcDelegatingTool {
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
         self.inner.execute(args).await
     }
+
+    async fn execute_with_context(
+        &self,
+        args: serde_json::Value,
+        context: &zeroclaw_api::tool::ToolExecutionContext,
+    ) -> anyhow::Result<ToolResult> {
+        self.inner.execute_with_context(args, context).await
+    }
 }
 
-fn boxed_registry_from_arcs(tools: Vec<Arc<dyn Tool>>) -> Vec<Box<dyn Tool>> {
-    tools.into_iter().map(ArcDelegatingTool::boxed).collect()
+/// Run a constructor only after explicit built-in availability is resolved.
+/// Execution authorization remains the scoped registry's responsibility.
+/// Emit namespace ownership at the same declaration that selects construction.
+/// Selection remains the canonical `[tools].optional` decision; claiming a name
+/// does not construct a tool or grant permission to execute it.
+fn select_declared_builtin_tool(
+    selection: &zeroclaw_config::builtin_tools::BuiltinToolsConfig,
+    reserved_host_names: &mut std::collections::HashSet<String>,
+    name: &str,
+) -> bool {
+    reserved_host_names.insert(name.to_string());
+    selection.is_enabled(name)
+}
+
+fn register_builtin_tool(
+    selection: &zeroclaw_config::builtin_tools::BuiltinToolsConfig,
+    registry: &mut Vec<Arc<dyn Tool>>,
+    reserved_host_names: &mut std::collections::HashSet<String>,
+    name: &str,
+    constructor: impl FnOnce() -> Arc<dyn Tool>,
+) {
+    if select_declared_builtin_tool(selection, reserved_host_names, name) {
+        #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
+        late_tool_search_observer::record("constructor-enter", name, 0, 0);
+        registry.push(constructor());
+        #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
+        late_tool_search_observer::record("constructor-return", name, 0, 0);
+    }
+}
+
+/// These owners are declared here because their implementations are deferred
+/// or withdrawn by an execution context. Use the owning types' canonical names.
+pub(crate) fn reserve_deferred_host_names(
+    config: &Config,
+    reserved_host_names: &mut std::collections::HashSet<String>,
+) {
+    reserved_host_names.insert(ModelSwitchTool::NAME.to_string());
+    if config.pipeline.enabled {
+        reserved_host_names.insert(PipelineTool::NAME.to_string());
+    }
+    // The generic MCP capability tools ([`build_mcp_capability_tools`]) are
+    // minted during assembly, after plugin tools.
+    reserved_host_names.extend(["mcp_resources", "mcp_prompts"].map(String::from));
 }
 
 /// Create the default tool registry
@@ -303,7 +472,8 @@ pub fn default_tools_with_runtime(
     runtime: Arc<dyn RuntimeAdapter>,
 ) -> Vec<Box<dyn Tool>> {
     let persistent_writes = runtime.has_filesystem_access();
-    vec![
+    let has_shell_access = runtime.has_shell_access();
+    let mut tools: Vec<Box<dyn Tool>> = vec![
         // The shell tool owns its own dialect-aware command + forbidden-path
         // validation (see `ShellTool::execute`), so it is not wrapped in the
         // generic POSIX `PathGuardedTool` — matching `SkillShellTool`. Wrapping it
@@ -346,8 +516,19 @@ pub fn default_tools_with_runtime(
             PathGuardedTool::new(ContentSearchTool::new(security.clone()), security.clone()),
             security,
         )),
-    ]
+    ];
+    if !has_shell_access {
+        tools.retain(|tool| tool.name() != "shell");
+    }
+    tools
 }
+
+/// The registered session-data tools that address other sessions. Each
+/// requires an unrestricted principal; tests use the names to check that a
+/// non-admin registry holds none of them.
+#[cfg(test)]
+pub(crate) const SESSION_DATA_TOOL_NAMES: &[&str] =
+    &["sessions_list", "sessions_history", "sessions_send"];
 
 #[cfg(test)]
 pub(crate) fn register_skill_tools(
@@ -410,7 +591,6 @@ pub(crate) fn register_skill_tools_with_context_and_runtime_optional_nat64(
         return;
     }
 
-    let before = tools_registry.len();
     let policy = Arc::clone(&security);
     let skill_tools = crate::skills::skills_to_tools_with_context_and_runtime_optional_nat64(
         skills,
@@ -423,31 +603,80 @@ pub(crate) fn register_skill_tools_with_context_and_runtime_optional_nat64(
         .iter()
         .map(|t| t.name().to_string())
         .collect();
+    register_prepared_skill_tools(
+        skill_tools,
+        &existing_names,
+        skills,
+        &policy,
+        |tool| tool.name(),
+        |tool| tools_registry.push(tool),
+    );
+}
+
+/// Apply the same fixed pre-batch snapshot to ordinary or prepared skills.
+/// This never admits a new name into the snapshot while iterating the batch.
+pub(crate) fn register_prepared_skill_tools<T>(
+    skill_tools: Vec<T>,
+    existing_names: &std::collections::HashSet<String>,
+    skills: &[crate::skills::Skill],
+    policy: &SecurityPolicy,
+    name: impl Fn(&T) -> &str,
+    mut register: impl FnMut(T),
+) {
+    #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
+    late_tool_search_observer::record(
+        "skill-snapshot",
+        "batch",
+        existing_names.len(),
+        skill_tools.len(),
+    );
+    let mut registered = 0;
     for tool in skill_tools {
-        if existing_names.contains(tool.name()) {
+        if existing_names.contains(name(&tool)) {
+            #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
+            late_tool_search_observer::record("skill-decision", "duplicate", 0, 0);
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
                 &format!(
-                    "Skill tool '{}' shadows built-in tool, skipping",
-                    tool.name()
+                    "Skill tool '{}' has the name of a registered native tool, skipping",
+                    name(&tool)
                 )
             );
-        } else if policy.is_tool_excluded(tool.name()) {
+        } else if policy
+            .allowed_tools
+            .as_ref()
+            .is_some_and(|list| list.is_empty())
+        {
+            #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
+            late_tool_search_observer::record("skill-decision", "deny-all", 0, 0);
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                &format!(
+                    "Skill tool '{}' denied by empty allowed_tools (deny-all), skipping",
+                    name(&tool)
+                )
+            );
+        } else if policy.is_tool_excluded(name(&tool)) {
+            #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
+            late_tool_search_observer::record("skill-decision", "excluded", 0, 0);
             ::zeroclaw_log::record!(
                 INFO,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                 &format!(
                     "Skill tool '{}' denied by excluded_tools, skipping",
-                    tool.name()
+                    name(&tool)
                 )
             );
         } else {
-            tools_registry.push(tool);
+            #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
+            late_tool_search_observer::record("skill-decision", "register", 0, 0);
+            register(tool);
+            registered += 1;
         }
     }
-    let registered = tools_registry.len() - before;
 
     ::zeroclaw_log::record!(
         INFO,
@@ -490,33 +719,35 @@ pub async fn collect_mcp_elevation_arcs(
 pub fn build_mcp_capability_tools(
     registry: &Arc<McpRegistry>,
     policy: Option<&zeroclaw_tools::tool_search::ToolAccessPolicy>,
+    security: &Arc<zeroclaw_config::policy::SecurityPolicy>,
 ) -> Vec<Arc<dyn Tool>> {
     let admit = |name: &str| policy.is_none_or(|p| p.is_tool_allowed(name));
     let mut out: Vec<Arc<dyn Tool>> = Vec::new();
     if admit("mcp_resources") {
-        out.push(Arc::new(McpResourcesTool::new(Arc::clone(registry))));
+        out.push(Arc::new(
+            McpResourcesTool::new(Arc::clone(registry)).with_security(Arc::clone(security)),
+        ));
     }
     if admit("mcp_prompts") {
-        out.push(Arc::new(McpPromptsTool::new(Arc::clone(registry))));
+        out.push(Arc::new(
+            McpPromptsTool::new(Arc::clone(registry)).with_security(Arc::clone(security)),
+        ));
     }
     out
 }
 
-pub const BUILTIN_TOOL_INTEGRATIONS: &[(&str, &str)] = &[
-    ("Shell", "Terminal command execution"),
-    ("File System", "Read/write files"),
-    ("Weather", "Forecasts & conditions (wttr.in)"),
-    (
-        "Spawn SubAgent",
-        "Spawn an ephemeral SubAgent that inherits this agent's identity",
-    ),
-];
+pub use zeroclaw_providers::integrations::registry::BUILTIN_TOOL_INTEGRATIONS;
+
+pub use shell_env::ForwardedEnvironment;
 
 /// Bundled return values from tool registry construction.
 /// Named struct to avoid an ever-growing positional tuple that's painful
 /// to destructure across many callers.
 #[allow(clippy::type_complexity)]
 pub struct AllToolsResult {
+    /// Private creator identity and wrapper projections. External prebuilt
+    /// inputs use `from_prebuilt_tools` and begin with unknown provenance.
+    pub(crate) native_memory: NativeMemoryProjection,
     /// The eager registry retained by this factory, before the per-agent
     /// `allowed_tools`/`excluded_tools` filter.
     ///
@@ -530,23 +761,37 @@ pub struct AllToolsResult {
     /// filtered one, which has already misled readers into believing built-ins
     /// escaped `allowed_tools`.
     pub tools: Vec<Box<dyn Tool>>,
+    /// Structural namespace facts emitted by this registry's canonical builtin
+    /// declarations, including applicable tools whose constructors were omitted.
+    /// Created per registry build and consumed by binding/assembly; grants and
+    /// execution availability still resolve through their existing owners.
+    pub reserved_host_names: std::collections::HashSet<String>,
     pub delegate_handle: Option<DelegateParentToolsHandle>,
     pub ask_user_handle: Option<PerToolChannelHandle>,
     pub channel_room_handle: Option<PerToolChannelHandle>,
     pub reaction_handle: PerToolChannelHandle,
     pub poll_handle: Option<PerToolChannelHandle>,
     pub escalate_handle: Option<PerToolChannelHandle>,
+    /// The session memory route this factory's memory-starting tools share
+    /// (`spawn_subagent` here, and the pipeline `assemble` mints). The sealed
+    /// registry keeps it and pins it when its session is pinned to an owner.
+    /// `None` when the tool set was not built by this factory.
+    pub session_memory: Option<Arc<zeroclaw_tools::session_memory::SessionMemoryRoute>>,
     /// Pre-boxed Arcs of every tool (before policy filter). Used by
     /// skill-scoped builtin elevation to resolve targets at registration.
     pub unfiltered_tool_arcs: Vec<Arc<dyn Tool>>,
+    /// The capability slots of the tools this factory registered that start
+    /// child operations (delegate, `spawn_subagent`, `send_message_to_peer`, `cron_run`),
+    /// so the entry point that owns the registry can bind its capabilities
+    /// and principal (`RuntimeCapabilities::prepare_registry`) and those
+    /// children run through them.
+    pub capability_slots: Vec<crate::composition::CapabilitySlot>,
     /// The exact `DelegateTool` this factory registered, in its concrete type.
     ///
-    /// Test-only. `tools`/`unfiltered_tool_arcs` erase the type behind
-    /// `dyn Tool`, so a regression cannot otherwise drive the *production*
-    /// delegate instance's nested-registry construction - it can only
-    /// re-derive the wiring by hand, which is exactly the thing that must not
-    /// be trusted. `None` when no agents are configured.
-    #[cfg(test)]
+    /// Retained so an owned session can bind its principal to the exact
+    /// registered delegate before any child memory tools are built, and so
+    /// callers can bind its child registries to their live RPC authority
+    /// resolver.
     pub(crate) delegate_tool: Option<Arc<DelegateTool>>,
 }
 
@@ -554,9 +799,10 @@ impl AllToolsResult {
     /// Wrap an already-built tool vector as `assemble` INPUT, with every
     /// side-channel handle empty. This mints an `AllToolsResult` (the input to
     /// [`crate::tools::scoped::ScopedToolRegistry::assemble`]), NOT a
-    /// `ScopedToolRegistry` - it does not touch the seal. (`AllToolsResult`'s
-    /// fields are all `pub`, so a caller could already hand-roll this literal;
-    /// the helper just centralizes the "all handles empty" shape.) Used by the
+    /// `ScopedToolRegistry` - it does not touch the seal. Prebuilt inputs have
+    /// unknown creator provenance. Use this constructor instead of an exhaustive
+    /// literal: the private provenance transport deliberately prevents external
+    /// callers from minting native creator identity. Used by the
     /// paths that already own a fixed / pre-filtered tool set (the skill-review
     /// harness, bounded delegation, and the `zeroclaw-eval` replay harness) and
     /// route it through `assemble` only to seal it: they pass `skills: &[]`,
@@ -565,18 +811,767 @@ impl AllToolsResult {
     /// out-of-crate `zeroclaw-eval` harness can reach it.
     pub fn from_prebuilt_tools(tools: Vec<Box<dyn Tool>>) -> Self {
         Self {
+            native_memory: NativeMemoryProjection::default(),
             tools,
+            reserved_host_names: std::collections::HashSet::new(),
             delegate_handle: None,
             ask_user_handle: None,
             channel_room_handle: None,
             reaction_handle: Arc::new(RwLock::new(HashMap::new())),
             poll_handle: None,
+            session_memory: None,
             escalate_handle: None,
             unfiltered_tool_arcs: Vec::new(),
-            #[cfg(test)]
+            capability_slots: Vec::new(),
             delegate_tool: None,
         }
     }
+
+    pub(crate) fn from_inherited_tools(
+        tools: &[Arc<dyn Tool>],
+        origins: NativeMemoryOrigins,
+        binding: std::sync::Weak<NativeMemoryBinding>,
+    ) -> Self {
+        let mut built = Self::from_prebuilt_tools(Vec::new());
+        built.native_memory.origins = origins;
+        built.native_memory.binding = binding;
+        built.tools = built.native_memory.wrap_actual_tools(tools);
+        built
+    }
+}
+
+/// Supplied-only construction warms generic parsers on the existing bounded
+/// builder stack without constructing native tools or integrations.
+pub(crate) fn supplied_registry_base() -> anyhow::Result<AllToolsResult> {
+    // The parsers only need warming once per process. Two first builds may
+    // both warm them; that is harmless and keeps a failed warmup retryable.
+    static WARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARMED.load(std::sync::atomic::Ordering::Acquire) {
+        std::thread::Builder::new()
+            .stack_size(TOOL_REGISTRY_BUILD_STACK_BYTES)
+            .spawn(warm_lazy_regexes)?
+            .join()
+            .map_err(|_| anyhow::Error::msg("tool parser warmup panicked"))?;
+        WARMED.store(true, std::sync::atomic::Ordering::Release);
+    }
+    Ok(AllToolsResult::from_prebuilt_tools(Vec::new()))
+}
+
+/// Resource ownership for one canonical native-memory construction batch.
+/// The family origin ledger only holds Weak identity; it never owns this cell.
+/// A target is installed once, before any operation starts. Native Tool Arcs
+/// and all of their existing captures therefore keep their exact identities.
+/// `health_check` and `refresh_embedder` also start use; even an eager probe
+/// therefore makes later principal routing fail closed.
+pub(crate) struct NativeMemoryBinding {
+    original: Arc<dyn Memory>,
+    security: Arc<SecurityPolicy>,
+    routed: std::sync::OnceLock<Arc<dyn Memory>>,
+    operation_started: parking_lot::Mutex<bool>,
+}
+
+impl NativeMemoryBinding {
+    fn new(original: Arc<dyn Memory>, security: Arc<SecurityPolicy>) -> Self {
+        Self {
+            original,
+            security,
+            routed: std::sync::OnceLock::new(),
+            operation_started: parking_lot::Mutex::new(false),
+        }
+    }
+
+    fn selected(&self) -> &Arc<dyn Memory> {
+        self.routed.get().unwrap_or(&self.original)
+    }
+
+    fn begin_operation(&self) -> Arc<dyn Memory> {
+        let mut started = self.operation_started.lock();
+        *started = true;
+        Arc::clone(self.selected())
+    }
+
+    fn bind(
+        &self,
+        original: &Arc<dyn Memory>,
+        target: Arc<dyn Memory>,
+        security: &Arc<SecurityPolicy>,
+    ) -> anyhow::Result<()> {
+        let started = self.operation_started.lock();
+        anyhow::ensure!(
+            Arc::ptr_eq(original, &self.original) && Arc::ptr_eq(security, &self.security),
+            "native_memory_binding_owner_mismatch"
+        );
+        if let Some(current) = self.routed.get() {
+            anyhow::ensure!(
+                Arc::ptr_eq(current, &target),
+                "native_memory_binding_already_routed"
+            );
+            return Ok(());
+        }
+        anyhow::ensure!(!*started, "native_memory_binding_operation_already_started");
+        self.routed
+            .set(target)
+            .map_err(|_| anyhow::Error::msg("native_memory_binding_already_routed"))
+    }
+}
+
+impl zeroclaw_api::attribution::Attributable for NativeMemoryBinding {
+    fn role(&self) -> zeroclaw_api::attribution::Role {
+        self.selected().role()
+    }
+    fn alias(&self) -> &str {
+        self.selected().alias()
+    }
+    fn tool_provenance(&self) -> zeroclaw_api::attribution::ToolProvenance {
+        self.selected().tool_provenance()
+    }
+}
+
+// Explicitly forward every override. Relying on a Memory default here could
+// replace a backend's scoped lookup or refusal with a different operation.
+#[async_trait]
+impl Memory for NativeMemoryBinding {
+    fn name(&self) -> &str {
+        self.selected().name()
+    }
+
+    fn principal_scope(&self) -> Option<zeroclaw_api::memory_traits::PrincipalScope> {
+        self.selected().principal_scope()
+    }
+
+    async fn store(
+        &self,
+        key: &str,
+        content: &str,
+        category: MemoryCategory,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let actual = self.begin_operation();
+        actual.store(key, content, category, session_id).await
+    }
+
+    async fn recall(
+        &self,
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+        since: Option<&str>,
+        until: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        let actual = self.begin_operation();
+        actual.recall(query, limit, session_id, since, until).await
+    }
+
+    async fn get(&self, key: &str) -> anyhow::Result<Option<MemoryEntry>> {
+        let actual = self.begin_operation();
+        actual.get(key).await
+    }
+
+    async fn get_for_agent(
+        &self,
+        key: &str,
+        agent_id: &str,
+    ) -> anyhow::Result<Option<MemoryEntry>> {
+        let actual = self.begin_operation();
+        actual.get_for_agent(key, agent_id).await
+    }
+
+    async fn list(
+        &self,
+        category: Option<&MemoryCategory>,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        let actual = self.begin_operation();
+        actual.list(category, session_id).await
+    }
+
+    async fn forget(&self, key: &str) -> anyhow::Result<bool> {
+        let actual = self.begin_operation();
+        actual.forget(key).await
+    }
+
+    async fn forget_for_agent(&self, key: &str, agent_id: &str) -> anyhow::Result<bool> {
+        let actual = self.begin_operation();
+        actual.forget_for_agent(key, agent_id).await
+    }
+
+    async fn store_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        key: &str,
+        content: &str,
+        category: MemoryCategory,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let actual = self.begin_operation();
+        actual
+            .store_for_principal(scope, key, content, category, session_id)
+            .await
+    }
+
+    async fn recall_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+        since: Option<&str>,
+        until: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        let actual = self.begin_operation();
+        actual
+            .recall_for_principal(scope, query, limit, session_id, since, until)
+            .await
+    }
+
+    async fn list_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        category: Option<&MemoryCategory>,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        let actual = self.begin_operation();
+        actual.list_for_principal(scope, category, session_id).await
+    }
+
+    async fn get_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        key: &str,
+    ) -> anyhow::Result<Option<MemoryEntry>> {
+        let actual = self.begin_operation();
+        actual.get_for_principal(scope, key).await
+    }
+
+    async fn forget_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        key: &str,
+    ) -> anyhow::Result<bool> {
+        let actual = self.begin_operation();
+        actual.forget_for_principal(scope, key).await
+    }
+
+    async fn count_for_principal(&self, scope: &PrincipalScope) -> anyhow::Result<usize> {
+        let actual = self.begin_operation();
+        actual.count_for_principal(scope).await
+    }
+
+    async fn export_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        filter: &ExportFilter,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        let actual = self.begin_operation();
+        actual.export_for_principal(scope, filter).await
+    }
+
+    async fn purge_namespace_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        namespace: &str,
+    ) -> anyhow::Result<usize> {
+        let actual = self.begin_operation();
+        actual.purge_namespace_for_principal(scope, namespace).await
+    }
+
+    async fn purge_session_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        session_id: &str,
+    ) -> anyhow::Result<usize> {
+        let actual = self.begin_operation();
+        actual.purge_session_for_principal(scope, session_id).await
+    }
+
+    async fn purge_namespace(&self, namespace: &str) -> anyhow::Result<usize> {
+        let actual = self.begin_operation();
+        actual.purge_namespace(namespace).await
+    }
+
+    async fn purge_session(&self, session_id: &str) -> anyhow::Result<usize> {
+        let actual = self.begin_operation();
+        actual.purge_session(session_id).await
+    }
+
+    async fn purge_session_for_agent(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> anyhow::Result<usize> {
+        let actual = self.begin_operation();
+        actual.purge_session_for_agent(session_id, agent_id).await
+    }
+
+    async fn purge_agent(&self, agent_alias: &str) -> anyhow::Result<usize> {
+        let actual = self.begin_operation();
+        actual.purge_agent(agent_alias).await
+    }
+
+    async fn export_agent(&self, agent_alias: &str) -> anyhow::Result<Vec<MemoryEntry>> {
+        let actual = self.begin_operation();
+        actual.export_agent(agent_alias).await
+    }
+
+    async fn rename_agent(&self, from: &str, to: &str) -> anyhow::Result<usize> {
+        let actual = self.begin_operation();
+        actual.rename_agent(from, to).await
+    }
+
+    async fn count_agent(&self, agent_alias: &str) -> anyhow::Result<usize> {
+        let actual = self.begin_operation();
+        actual.count_agent(agent_alias).await
+    }
+
+    async fn count(&self) -> anyhow::Result<usize> {
+        let actual = self.begin_operation();
+        actual.count().await
+    }
+
+    async fn health_check(&self) -> bool {
+        let actual = self.begin_operation();
+        actual.health_check().await
+    }
+
+    async fn supersede_for_agent(
+        &self,
+        superseded_ids: &[String],
+        replacement: &str,
+        agent_id: &str,
+    ) -> anyhow::Result<()> {
+        self.begin_operation()
+            .supersede_for_agent(superseded_ids, replacement, agent_id)
+            .await
+    }
+
+    async fn supersede(&self, superseded_ids: &[String], new_id: &str) -> anyhow::Result<()> {
+        let actual = self.begin_operation();
+        actual.supersede(superseded_ids, new_id).await
+    }
+
+    async fn store_procedural(
+        &self,
+        messages: &[ProceduralMessage],
+        session_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let actual = self.begin_operation();
+        actual.store_procedural(messages, session_id).await
+    }
+
+    async fn count_in_scope(
+        &self,
+        namespace: Option<&str>,
+        category: Option<&MemoryCategory>,
+    ) -> anyhow::Result<u64> {
+        let actual = self.begin_operation();
+        actual.count_in_scope(namespace, category).await
+    }
+
+    async fn stats(&self) -> anyhow::Result<MemoryStats> {
+        let actual = self.begin_operation();
+        actual.stats().await
+    }
+
+    async fn reindex(&self) -> anyhow::Result<usize> {
+        let actual = self.begin_operation();
+        actual.reindex().await
+    }
+
+    fn refresh_embedder(
+        &self,
+        model_provider: &str,
+        api_key: Option<&str>,
+        model: &str,
+        dimensions: usize,
+    ) {
+        let actual = self.begin_operation();
+        actual.refresh_embedder(model_provider, api_key, model, dimensions)
+    }
+
+    async fn recall_namespaced(
+        &self,
+        namespace: &str,
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+        since: Option<&str>,
+        until: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        let actual = self.begin_operation();
+        actual
+            .recall_namespaced(namespace, query, limit, session_id, since, until)
+            .await
+    }
+
+    async fn export(&self, filter: &ExportFilter) -> anyhow::Result<Vec<MemoryEntry>> {
+        let actual = self.begin_operation();
+        actual.export(filter).await
+    }
+
+    async fn store_with_metadata(
+        &self,
+        key: &str,
+        content: &str,
+        category: MemoryCategory,
+        session_id: Option<&str>,
+        namespace: Option<&str>,
+        importance: Option<f64>,
+    ) -> anyhow::Result<()> {
+        let actual = self.begin_operation();
+        actual
+            .store_with_metadata(key, content, category, session_id, namespace, importance)
+            .await
+    }
+
+    async fn store_with_options(
+        &self,
+        key: &str,
+        content: &str,
+        category: MemoryCategory,
+        session_id: Option<&str>,
+        options: StoreOptions,
+    ) -> anyhow::Result<()> {
+        let actual = self.begin_operation();
+        actual
+            .store_with_options(key, content, category, session_id, options)
+            .await
+    }
+
+    async fn store_with_options_and_agent(
+        &self,
+        key: &str,
+        content: &str,
+        category: MemoryCategory,
+        session_id: Option<&str>,
+        options: StoreOptions,
+        agent_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let actual = self.begin_operation();
+        actual
+            .store_with_options_and_agent(key, content, category, session_id, options, agent_id)
+            .await
+    }
+
+    async fn store_with_agent(
+        &self,
+        key: &str,
+        content: &str,
+        category: MemoryCategory,
+        session_id: Option<&str>,
+        namespace: Option<&str>,
+        importance: Option<f64>,
+        agent_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let actual = self.begin_operation();
+        actual
+            .store_with_agent(
+                key, content, category, session_id, namespace, importance, agent_id,
+            )
+            .await
+    }
+
+    async fn recall_for_agents(
+        &self,
+        allowed_agent_ids: &[&str],
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+        since: Option<&str>,
+        until: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        let actual = self.begin_operation();
+        actual
+            .recall_for_agents(allowed_agent_ids, query, limit, session_id, since, until)
+            .await
+    }
+
+    async fn ensure_agent_uuid(&self, alias: &str) -> anyhow::Result<String> {
+        let actual = self.begin_operation();
+        actual.ensure_agent_uuid(alias).await
+    }
+}
+
+/// These kinds are stamped only by the actual fixed native constructors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum NativeMemoryKind {
+    Store,
+    Recall,
+    Forget,
+    Export,
+    Purge,
+}
+
+pub(crate) struct NativeMemoryOrigin {
+    binding: std::sync::Weak<NativeMemoryBinding>,
+    pub(crate) kind: NativeMemoryKind,
+    actual: std::sync::Weak<dyn Tool>,
+}
+
+type NativeMemorySnapshotEntry = (Arc<dyn Tool>, Option<Arc<NativeMemoryOrigin>>);
+
+#[derive(Default)]
+struct MemoryOriginRecords {
+    native: Vec<Arc<NativeMemoryOrigin>>,
+    supplied: Vec<std::sync::Weak<dyn Tool>>,
+    #[cfg(test)]
+    constructed: Vec<NativeMemoryKind>,
+    /// Observations only: weak actual constructor inputs add no policy lifetime.
+    #[cfg(test)]
+    constructed_policy_chains: Vec<(NativeMemoryKind, Vec<std::sync::Weak<SecurityPolicy>>)>,
+}
+
+/// Metadata shares the existing registry family's lifetime, never Tool ownership.
+#[derive(Clone, Default)]
+pub(crate) struct NativeMemoryOrigins(Arc<parking_lot::Mutex<MemoryOriginRecords>>);
+
+impl NativeMemoryOrigins {
+    /// Root-family construction only: there are no delegated ancestors yet.
+    /// Bounded replacements must use `construct_bounded` with their actual chain.
+    fn construct(
+        &self,
+        kind: NativeMemoryKind,
+        binding: &Arc<NativeMemoryBinding>,
+    ) -> Arc<dyn Tool> {
+        self.construct_with_bounded_policies(kind, binding, None)
+    }
+
+    pub(crate) fn construct_bounded(
+        &self,
+        kind: NativeMemoryKind,
+        binding: &Arc<NativeMemoryBinding>,
+        policies: Arc<delegate::BoundedMemoryPolicyChain>,
+    ) -> Arc<dyn Tool> {
+        self.construct_with_bounded_policies(kind, binding, Some(policies))
+    }
+
+    fn construct_with_bounded_policies(
+        &self,
+        kind: NativeMemoryKind,
+        binding: &Arc<NativeMemoryBinding>,
+        policies: Option<Arc<delegate::BoundedMemoryPolicyChain>>,
+    ) -> Arc<dyn Tool> {
+        let memory: Arc<dyn Memory> = Arc::clone(binding) as Arc<dyn Memory>;
+        let security = Arc::clone(&binding.security);
+        #[cfg(test)]
+        let observed_policies = policies
+            .as_ref()
+            .map(|chain| chain.weak_policy_observations());
+        let actual: Arc<dyn Tool> = match kind {
+            NativeMemoryKind::Store => Arc::new(MemoryStoreTool::new(memory, security)),
+            NativeMemoryKind::Recall => Arc::new(MemoryRecallTool::new(memory)),
+            NativeMemoryKind::Forget => Arc::new(MemoryForgetTool::new(memory, security)),
+            NativeMemoryKind::Export => Arc::new(MemoryExportTool::new(memory)),
+            NativeMemoryKind::Purge => Arc::new(MemoryPurgeTool::new(memory, security)),
+        };
+        // Only the sealed creator's actual mutating kinds gain this guard.
+        // Neither an arbitrary same-named tool nor a read is reclassified.
+        let actual = if matches!(
+            kind,
+            NativeMemoryKind::Store | NativeMemoryKind::Forget | NativeMemoryKind::Purge
+        ) && let Some(policies) = policies
+        {
+            policies.wrap_act_tool(actual)
+        } else {
+            actual
+        };
+        let witness = Arc::new(NativeMemoryOrigin {
+            kind,
+            actual: Arc::downgrade(&actual),
+            binding: Arc::downgrade(binding),
+        });
+        let mut records = self.0.lock();
+        records
+            .native
+            .retain(|entry| entry.actual.strong_count() != 0);
+        records.native.push(witness);
+        #[cfg(test)]
+        records.constructed.push(kind);
+        #[cfg(test)]
+        if let Some(chain) = observed_policies {
+            records.constructed_policy_chains.push((kind, chain));
+        }
+        actual
+    }
+
+    pub(crate) fn prove(&self, actual: &Arc<dyn Tool>) -> Option<Arc<NativeMemoryOrigin>> {
+        let mut records = self.0.lock();
+        records
+            .native
+            .retain(|entry| entry.actual.strong_count() != 0);
+        records
+            .native
+            .iter()
+            .find(|entry| {
+                entry.binding.upgrade().is_some()
+                    && entry
+                        .actual
+                        .upgrade()
+                        .is_some_and(|owned| Arc::ptr_eq(&owned, actual))
+            })
+            .cloned()
+    }
+
+    pub(crate) fn snapshot(&self, tools: &[Arc<dyn Tool>]) -> Vec<NativeMemorySnapshotEntry> {
+        let mut records = self.0.lock();
+        records
+            .native
+            .retain(|entry| entry.actual.strong_count() != 0);
+        tools
+            .iter()
+            .map(|actual| {
+                let witness = records
+                    .native
+                    .iter()
+                    .find(|entry| {
+                        entry.binding.upgrade().is_some()
+                            && entry
+                                .actual
+                                .upgrade()
+                                .is_some_and(|owned| Arc::ptr_eq(&owned, actual))
+                    })
+                    .cloned();
+                (Arc::clone(actual), witness)
+            })
+            .collect()
+    }
+
+    pub(crate) fn mark_supplied(&self, actual: &Arc<dyn Tool>) {
+        let mut records = self.0.lock();
+        records.supplied.retain(|entry| entry.strong_count() != 0);
+        if !records.supplied.iter().any(|entry| {
+            entry
+                .upgrade()
+                .is_some_and(|owned| Arc::ptr_eq(&owned, actual))
+        }) {
+            records.supplied.push(Arc::downgrade(actual));
+        }
+    }
+
+    pub(crate) fn is_supplied(&self, actual: &Arc<dyn Tool>) -> bool {
+        let mut records = self.0.lock();
+        records.supplied.retain(|entry| entry.strong_count() != 0);
+        records.supplied.iter().any(|entry| {
+            entry
+                .upgrade()
+                .is_some_and(|owned| Arc::ptr_eq(&owned, actual))
+        })
+    }
+}
+
+/// Per-view wrapper identity points to the SAME creator witness as the parent
+/// handle. The private pointer key never establishes native origin by itself.
+#[derive(Default)]
+pub(crate) struct NativeMemoryProjection {
+    pub(crate) origins: NativeMemoryOrigins,
+    wrappers: HashMap<usize, MemoryWrapperOrigin>,
+    binding: std::sync::Weak<NativeMemoryBinding>,
+}
+
+struct MemoryWrapperOrigin {
+    wrapper: std::sync::Weak<dyn Tool>,
+    actual: std::sync::Weak<dyn Tool>,
+    native_memory: Option<Arc<NativeMemoryOrigin>>,
+    supplied: bool,
+}
+
+impl NativeMemoryProjection {
+    fn key(tool: &dyn Tool) -> usize {
+        tool as *const dyn Tool as *const () as usize
+    }
+
+    pub(crate) fn wrap_actual_tools(&mut self, tools: &[Arc<dyn Tool>]) -> Vec<Box<dyn Tool>> {
+        tools
+            .iter()
+            .map(|actual| {
+                let witness = self.origins.prove(actual);
+                let supplied = self.origins.is_supplied(actual);
+                self.publish(Arc::clone(actual), witness, supplied)
+            })
+            .collect()
+    }
+
+    pub(crate) fn publish(
+        &mut self,
+        actual: Arc<dyn Tool>,
+        witness: Option<Arc<NativeMemoryOrigin>>,
+        supplied: bool,
+    ) -> Box<dyn Tool> {
+        if witness.is_none() && !supplied {
+            return ArcDelegatingTool::boxed(actual);
+        }
+        let wrapper: Arc<dyn Tool> = Arc::new(ArcToolRef(Arc::clone(&actual)));
+        let boxed: Box<dyn Tool> = Box::new(ArcToolRef(Arc::clone(&wrapper)));
+        self.wrappers.insert(
+            Self::key(boxed.as_ref()),
+            MemoryWrapperOrigin {
+                wrapper: Arc::downgrade(&wrapper),
+                actual: Arc::downgrade(&actual),
+                native_memory: witness,
+                supplied,
+            },
+        );
+        boxed
+    }
+
+    pub(crate) fn take(
+        &mut self,
+        tool: &dyn Tool,
+    ) -> (Option<Arc<dyn Tool>>, Option<Arc<NativeMemoryOrigin>>, bool) {
+        let Some(entry) = self.wrappers.remove(&Self::key(tool)) else {
+            return (None, None, false);
+        };
+        // The private wrapper is strongly owned only by the original Box.
+        // Removing that Box expires this witness, so allocator address reuse
+        // cannot promote a replacement Box or replay its creator metadata.
+        let (Some(wrapper), Some(actual)) = (entry.wrapper.upgrade(), entry.actual.upgrade())
+        else {
+            return (None, None, false);
+        };
+        drop(wrapper);
+        (Some(actual), entry.native_memory, entry.supplied)
+    }
+
+    /// Whether a sealed entry is the published view of a source-supplied tool.
+    pub(crate) fn is_supplied_entry(&self, tool: &dyn Tool) -> bool {
+        self.wrappers
+            .get(&Self::key(tool))
+            .is_some_and(|entry| entry.supplied && entry.wrapper.upgrade().is_some())
+    }
+
+    pub(crate) fn retains_source(
+        &self,
+        tools: &[Box<dyn Tool>],
+        candidate: &Arc<dyn Tool>,
+    ) -> bool {
+        tools.iter().any(|tool| {
+            self.wrappers
+                .get(&Self::key(tool.as_ref()))
+                .is_some_and(|entry| {
+                    entry.supplied
+                        && entry.wrapper.upgrade().is_some()
+                        && entry
+                            .actual
+                            .upgrade()
+                            .is_some_and(|actual| Arc::ptr_eq(&actual, candidate))
+                })
+        })
+    }
+
+    pub(crate) fn retain(&mut self, tools: &[Box<dyn Tool>]) {
+        let live: std::collections::HashSet<_> =
+            tools.iter().map(|tool| Self::key(tool.as_ref())).collect();
+        self.wrappers.retain(|key, _| live.contains(key));
+    }
+}
+
+fn runtime_for_all_tools(
+    root_config: &zeroclaw_config::schema::Config,
+    tui_env: Option<&HashMap<String, String>>,
+) -> anyhow::Result<Arc<dyn RuntimeAdapter>> {
+    let tui_path = tui_env.and_then(|env| env.get("PATH")).map(OsStr::new);
+    Ok(Arc::from(
+        zeroclaw_config::platform::create_runtime_with_path(&root_config.runtime, tui_path)?,
+    ))
 }
 
 /// Create full tool registry including memory tools and optional Composio
@@ -603,13 +1598,14 @@ pub fn all_tools(
     canvas_store: Option<CanvasStore>,
     is_subagent_caller: bool,
     tui_env: Option<HashMap<String, String>>,
-) -> AllToolsResult {
+) -> anyhow::Result<AllToolsResult> {
+    let runtime = runtime_for_all_tools(root_config, tui_env.as_ref())?;
     all_tools_with_runtime(
         config,
         security,
         risk_profile,
         agent_alias,
-        Arc::new(NativeRuntime::new()),
+        runtime,
         memory,
         composio_key,
         composio_entity_id,
@@ -646,6 +1642,26 @@ fn filter_agent_peer_groups(
 struct RuntimeShellAssembly {
     shell_tool: ShellTool,
     sandbox: Arc<dyn Sandbox>,
+}
+
+/// Adapts the runtime's canonical per-agent sandbox to the Git tool without
+/// making the lower-level tools crate depend on the runtime crate.
+struct RuntimeGitCommandBoundary {
+    sandbox: Arc<dyn Sandbox>,
+    runtime_kind: zeroclaw_config::schema::RuntimeKind,
+}
+
+impl GitCommandBoundary for RuntimeGitCommandBoundary {
+    fn wrap_command(&self, command: &mut std::process::Command) -> anyhow::Result<()> {
+        if self.runtime_kind == zeroclaw_config::schema::RuntimeKind::Docker {
+            anyhow::bail!(crate::i18n::get_required_cli_string(
+                "tool-git-operations-error-docker-runtime-write-unsupported"
+            ));
+        }
+        self.sandbox
+            .wrap_command(command)
+            .map_err(anyhow::Error::from)
+    }
 }
 
 /// Pair the canonical runtime kind with one shared sandbox instance for every
@@ -687,125 +1703,86 @@ pub fn shell_tool_for_runtime(
     runtime_shell_assembly(security, runtime, risk_profile, root_config).shell_tool
 }
 
-/// One plugin instance's egress policy, read from canonical config at use time.
-///
-/// `instance_key` is the instance's
-/// [`PluginInstanceScope::config_entry_key`][key] — the very same
-/// `plugins.entries[].name` that [`plugin_config_values`] resolves against, so
-/// a single row carries both an instance's config and its granted reach.
-///
-/// The operator's `plugins.entries[].egress_hosts` is the only source of reach.
-/// The deployment's NAT64 prefixes and connection ceiling are read from the same
-/// config so a plugin and a built-in tool cannot classify one answer set
-/// differently.
-///
-/// [key]: zeroclaw_plugins::instance::PluginInstanceScope::config_entry_key
+#[cfg(all(test, feature = "plugins-wasm"))]
+use crate::plugin_runtime::plugin_tls_secret_properties;
 #[cfg(feature = "plugins-wasm")]
-fn plugin_egress_policy(
-    config: &Config,
-    instance_key: &str,
-) -> Result<zeroclaw_plugins::egress::EgressPolicy, zeroclaw_plugins::egress::EgressError> {
-    let (hosts, allow_private) = config.plugins.entry_egress(instance_key);
-    zeroclaw_plugins::egress::EgressPolicy::new(
-        &hosts,
-        &allow_private,
-        &config.security.nat64_prefixes,
-        config.plugins.limits.max_connections_per_instance,
-    )
-}
+pub(crate) use crate::plugin_runtime::{plugin_egress_service, plugin_host_services};
 
-/// The one host-owned egress authority shared by every plugin instance in a
-/// registry.
+/// Host services for a registry that serves `dispatch.wake`, plus the slot its
+/// tools read inherited capabilities from.
 ///
-/// It resolves a *view* of canonical config at the moment each request is made
-/// rather than snapshotting one here, so an operator edit takes effect without
-/// re-instantiating the guest. The live handle is preferred; one-shot callers
-/// that have none fall back to the documented `root_config` snapshot.
+/// Only a tool registry can serve a wake: the guest boundary requires a
+/// `ToolExecute` frame, so a channel or skill instance built through
+/// [`plugin_host_services`] keeps the fail-closed `Unavailable` wake service and
+/// never gains dispatch reach.
 ///
-/// A fresh service is built per registry, and that is deliberately fine: the
-/// per-instance connection budget does *not* live in the service. It lives in
-/// `zeroclaw_plugins::egress`'s process-wide registry, keyed by canonical
-/// instance identity, so the agent loop, the gateway, the channels
-/// orchestrator, and the delegate tool spend one ceiling between them rather
-/// than one each.
-///
-/// Egress and config resolve the **same** `[[plugins.entries]]` row: both key on
-/// the instance's `config_entry_key()` (the opaque `zpi1_` instance key), never
-/// on the package name or the raw binding. Keying egress by the binding would
-/// miss the row `zeroclaw plugin install` seeds and deny every destination the
-/// operator granted.
+/// The returned slot must be pushed onto the registry's `capability_slots` so
+/// the entry point that owns this build binds the capabilities and principal a
+/// woken turn inherits. Unbound, the woken turn resolves its own sources, which
+/// is the pre-capability behavior rather than a widening.
 #[cfg(feature = "plugins-wasm")]
-fn plugin_egress_service(
-    config: Arc<Config>,
-    live_config: Option<Arc<parking_lot::RwLock<Config>>>,
-) -> zeroclaw_plugins::egress::EgressHostService {
-    zeroclaw_plugins::egress::EgressHostService::new(
-        zeroclaw_plugins::egress::EgressPolicyResolver::new(move |scope| {
-            let instance_key = scope.id().config_entry_key().map_err(|error| {
-                zeroclaw_plugins::egress::EgressError::PolicyUnavailable(error.to_string())
-            })?;
-            match live_config.as_ref() {
-                Some(handle) => plugin_egress_policy(&handle.read(), &instance_key),
-                None => plugin_egress_policy(&config, &instance_key),
-            }
-        }),
-    )
-}
-
-#[cfg(feature = "plugins-wasm")]
-fn plugin_config_values(
-    config: &Config,
-    instance_key: &str,
-    package: &str,
-) -> Result<Option<HashMap<String, String>>, zeroclaw_plugins::error::PluginError> {
-    config
-        .plugins
-        .entry_config(instance_key)
-        .map(|configured| configured.cloned())
-        .map_err(|_| {
-            zeroclaw_plugins::error::PluginError::InvalidConfig(format!(
-                "plugin '{package}' has duplicate config entries for its instance key"
-            ))
-        })
-}
-
-#[cfg(feature = "plugins-wasm")]
-pub(crate) fn plugin_host_services(
+pub(crate) fn plugin_host_services_with_wake(
     host: Arc<zeroclaw_plugins::host::PluginHost>,
     config: Arc<Config>,
-    live_config: Option<Arc<parking_lot::RwLock<Config>>>,
-) -> zeroclaw_plugins::services::PluginHostServices {
-    // A live daemon handle and a fallback snapshot are mutually exclusive in
-    // the long-lived service, so the resolver never retains two config sources.
-    let fallback_config = live_config.is_none().then_some(config);
-    let config = zeroclaw_plugins::config::PluginConfigResolver::new(move |scope| {
-        let package = scope.id().package();
-        let config_entry_key = scope.id().config_entry_key()?;
-        let manifest = host
-            .manifest(package)
-            .ok_or_else(|| zeroclaw_plugins::error::PluginError::NotFound(package.to_string()))?;
-        if let Some(live_config) = &live_config {
-            zeroclaw_plugins::config::resolve_plugin_config_from(manifest, scope, || {
-                // Transient per-call view: schema/grant checks happen before
-                // this access, and the global lock is released before guest
-                // setup.
-                plugin_config_values(&live_config.read(), &config_entry_key, package)
-            })
-        } else {
-            let config = fallback_config.as_ref().ok_or_else(|| {
-                zeroclaw_plugins::error::PluginError::InvalidConfig(
-                    "plugin config source is unavailable".to_string(),
-                )
-            })?;
-            zeroclaw_plugins::config::resolve_plugin_config_from(manifest, scope, || {
-                plugin_config_values(config, &config_entry_key, package)
-            })
-        }
-    });
-    zeroclaw_plugins::services::PluginHostServices::new(config)
+    live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
+    execution_capability: Option<AgentExecutionCapability>,
+) -> (
+    zeroclaw_plugins::services::PluginHostServices,
+    crate::composition::CapabilitySlot,
+) {
+    // A live daemon handle and a fallback snapshot are mutually exclusive, so
+    // the backend never retains two config sources either.
+    let fallback_config = live_config.is_none().then(|| Arc::clone(&config));
+    let backend = plugin_wake::RuntimeAgentWakeBackend::new(
+        fallback_config,
+        live_config.clone(),
+        execution_capability,
+    );
+    let slot = backend.capabilities_slot();
+    let services = plugin_host_services(host, config, live_config)
+        .with_wake(zeroclaw_plugins::services::AgentWakeService::new(backend));
+    (services, slot)
 }
 
-/// Create full tool registry including memory tools and optional Composio.
+/// Stack reserved for the dedicated registry-builder thread. The registry
+/// build is a deep synchronous subtree — ~100 tool constructors plus 18
+/// full-`Config` clones — measured at ~1.5–1.7 MiB of stack on x86_64 Linux
+/// debug builds, with Windows frames some 10–25% larger. Reserving roughly
+/// twice the measured worst case keeps the builder off every caller's stack
+/// budget without itself becoming a new cliff.
+const TOOL_REGISTRY_BUILD_STACK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Force-compile the process-global lazy regexes used on the turn path.
+///
+/// A cold `regex` compile descends through ~40 `regex_automata` NFA compiler
+/// frames. `scrub_credentials` reaches `SENSITIVE_KV_REGEX` from deep inside
+/// the turn loop (`make_query_summary` → memory rendering), so a first-turn
+/// compile lands that recursion on the turn's stack. Every turn path builds
+/// a tool registry first, so warming them here — on the registry-builder
+/// thread, before any turn stack exists — keeps the recursion off every
+/// caller. Runs at most once per process.
+fn warm_lazy_regexes() {
+    std::sync::LazyLock::force(&crate::agent::turn::redact::SENSITIVE_KV_REGEX);
+    std::sync::LazyLock::force(&crate::agent::turn::redact::SENSITIVE_KEY_REGEX);
+    std::sync::LazyLock::force(&crate::agent::loop_::IMAGE_DATA_URI_REGEX);
+    zeroclaw_providers::multimodal::warm_lazy_regexes();
+}
+
+/// Create the full tool registry on a dedicated builder thread.
+///
+/// The registry build is the deepest synchronous subtree reachable from
+/// `session/new` and from every turn path. Built inline it consumed the RPC
+/// caller's stack down to a few KiB of the 2 MiB `session/new` regression
+/// budget, so any change deepening it overflowed Windows debug builds. The
+/// build now runs on a thread with its own explicit stack; the caller's
+/// stack pays only the cheap per-call prep below.
+///
+/// Ordering and panic semantics are unchanged: the caller blocks until the
+/// registry is built (as the inline build did), and a builder panic is
+/// resumed on the caller's thread. A scoped thread keeps the borrowed
+/// parameters (`browser_config`/`http_config`/`web_fetch_config`/`agents`/
+/// `root_config`) semantically independent at the API boundary while avoiding
+/// deep clones on the caller's limited stack.
 #[allow(
     clippy::implicit_hasher,
     clippy::too_many_arguments,
@@ -832,11 +1809,286 @@ pub fn all_tools_with_runtime(
     tui_env: Option<HashMap<String, String>>,
     sop_engine: Option<Arc<Mutex<SopEngine>>>,
     sop_audit: Option<Arc<SopAuditLogger>>,
+    live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
+) -> anyhow::Result<AllToolsResult> {
+    all_tools_with_runtime_and_acp_sessions(
+        config,
+        security,
+        risk_profile,
+        agent_alias,
+        runtime,
+        memory,
+        composio_key,
+        composio_entity_id,
+        browser_config,
+        http_config,
+        web_fetch_config,
+        workspace_dir,
+        agents,
+        fallback_api_key,
+        root_config,
+        canvas_store,
+        is_subagent_caller,
+        tui_env.map(Arc::new),
+        sop_engine,
+        sop_audit,
+        live_config,
+        None,
+    )
+}
+
+/// Build the registry on its dedicated stack with lifecycle and ACP context.
+#[allow(
+    clippy::implicit_hasher,
+    clippy::too_many_arguments,
+    clippy::type_complexity
+)]
+pub(crate) fn all_tools_with_runtime_context(
+    config: Arc<Config>,
+    security: &Arc<SecurityPolicy>,
+    risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
+    agent_alias: &str,
+    runtime: Arc<dyn RuntimeAdapter>,
+    memory: Arc<dyn Memory>,
+    composio_key: Option<&str>,
+    composio_entity_id: Option<&str>,
+    browser_config: &zeroclaw_config::schema::BrowserConfig,
+    http_config: &zeroclaw_config::schema::HttpRequestConfig,
+    web_fetch_config: &zeroclaw_config::schema::WebFetchConfig,
+    workspace_dir: &std::path::Path,
+    agents: &HashMap<String, AliasedAgentConfig>,
+    fallback_api_key: Option<&str>,
+    root_config: &zeroclaw_config::schema::Config,
+    canvas_store: Option<CanvasStore>,
+    is_subagent_caller: bool,
+    tui_env: Option<ForwardedEnvironment>,
+    sop_engine: Option<Arc<Mutex<SopEngine>>>,
+    sop_audit: Option<Arc<SopAuditLogger>>,
     // Live config handle for `send_via` peer-group authority. `Some` from the
     // channel daemon (so reloads take effect); `None` for one-shot / non-channel
     // callers, which fall back to a snapshot of `root_config`.
-    live_config: Option<Arc<parking_lot::RwLock<zeroclaw_config::schema::Config>>>,
-) -> AllToolsResult {
+    live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
+    execution_capability: Option<AgentExecutionCapability>,
+    acp_sessions: Option<AcpSessionReadView>,
+) -> anyhow::Result<AllToolsResult> {
+    let owner = memory.principal_scope();
+    #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
+    let late_trace = late_tool_search_observer::capture();
+    let builder = move || {
+        #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
+        let _late_guard = late_tool_search_observer::enter_builder(late_trace);
+        // Warm the lazy regexes BEFORE the registry build and BEFORE any
+        // turn can start: LazyLock runs the initializer on whichever thread
+        // reaches it first, so a turn racing an un-joined warmup would
+        // compile the regex (a ~40-frame regex_automata recursion) on the
+        // turn's own stack. Doing this first on the builder thread also
+        // means the compile never lands on a turn stack; it costs one
+        // cold-process delay of a few hundred milliseconds, once.
+        warm_lazy_regexes();
+        all_tools_with_runtime_on_thread(
+            config,
+            security,
+            risk_profile,
+            agent_alias,
+            runtime,
+            memory,
+            composio_key,
+            composio_entity_id,
+            browser_config,
+            http_config,
+            web_fetch_config,
+            workspace_dir,
+            agents,
+            fallback_api_key,
+            root_config,
+            canvas_store,
+            is_subagent_caller,
+            tui_env,
+            sop_engine,
+            sop_audit,
+            live_config,
+            execution_capability,
+            acp_sessions,
+        )
+    };
+    std::thread::scope(|scope| -> anyhow::Result<AllToolsResult> {
+        let handle = std::thread::Builder::new()
+            .name("zeroclaw-tool-registry".into())
+            .stack_size(TOOL_REGISTRY_BUILD_STACK_BYTES)
+            .spawn_scoped(scope, builder)
+            .map_err(|error| {
+                anyhow::Error::msg(format!(
+                    "failed to spawn tool-registry builder thread: {error}"
+                ))
+            })?;
+        let result = match handle.join() {
+            Ok(result) => result,
+            // Preserve the inline build's panic semantics: a builder panic is
+            // resumed on the caller's thread exactly as if it had unwound
+            // through the caller's frames.
+            Err(panic) => std::panic::resume_unwind(panic),
+        }?;
+        // Child runs and cross-agent SOP steps arrive with already-private
+        // memory and never pass through Agent's later session routing. Bind
+        // the same delegate instance its canonical name and aliases retain.
+        if let (Some(owner), Some(delegate)) = (owner, result.delegate_tool.as_ref()) {
+            delegate.bind_principal_scope(owner)?;
+        }
+        Ok(result)
+    })
+}
+
+/// Create the full tool registry with an optional ACP session read view.
+#[allow(
+    clippy::implicit_hasher,
+    clippy::too_many_arguments,
+    clippy::type_complexity
+)]
+pub fn all_tools_with_runtime_and_acp_sessions(
+    config: Arc<Config>,
+    security: &Arc<SecurityPolicy>,
+    risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
+    agent_alias: &str,
+    runtime: Arc<dyn RuntimeAdapter>,
+    memory: Arc<dyn Memory>,
+    composio_key: Option<&str>,
+    composio_entity_id: Option<&str>,
+    browser_config: &zeroclaw_config::schema::BrowserConfig,
+    http_config: &zeroclaw_config::schema::HttpRequestConfig,
+    web_fetch_config: &zeroclaw_config::schema::WebFetchConfig,
+    workspace_dir: &std::path::Path,
+    agents: &HashMap<String, AliasedAgentConfig>,
+    fallback_api_key: Option<&str>,
+    root_config: &zeroclaw_config::schema::Config,
+    canvas_store: Option<CanvasStore>,
+    is_subagent_caller: bool,
+    tui_env: Option<ForwardedEnvironment>,
+    sop_engine: Option<Arc<Mutex<SopEngine>>>,
+    sop_audit: Option<Arc<SopAuditLogger>>,
+    // Live config handle for `send_via` peer-group authority. `Some` from the
+    // channel daemon (so reloads take effect); `None` for one-shot / non-channel
+    // callers, which fall back to a snapshot of `root_config`.
+    live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
+    acp_sessions: Option<AcpSessionReadView>,
+) -> anyhow::Result<AllToolsResult> {
+    all_tools_with_runtime_context(
+        config,
+        security,
+        risk_profile,
+        agent_alias,
+        runtime,
+        memory,
+        composio_key,
+        composio_entity_id,
+        browser_config,
+        http_config,
+        web_fetch_config,
+        workspace_dir,
+        agents,
+        fallback_api_key,
+        root_config,
+        canvas_store,
+        is_subagent_caller,
+        tui_env,
+        sop_engine,
+        sop_audit,
+        live_config,
+        None,
+        acp_sessions,
+    )
+}
+
+/// Create the managed registry while carrying the authority-backed execution
+/// capability into tools that can start work for another target alias.
+#[allow(
+    clippy::implicit_hasher,
+    clippy::too_many_arguments,
+    clippy::type_complexity
+)]
+pub fn all_tools_with_runtime_and_execution_capability(
+    config: Arc<Config>,
+    security: &Arc<SecurityPolicy>,
+    risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
+    agent_alias: &str,
+    runtime: Arc<dyn RuntimeAdapter>,
+    memory: Arc<dyn Memory>,
+    composio_key: Option<&str>,
+    composio_entity_id: Option<&str>,
+    browser_config: &zeroclaw_config::schema::BrowserConfig,
+    http_config: &zeroclaw_config::schema::HttpRequestConfig,
+    web_fetch_config: &zeroclaw_config::schema::WebFetchConfig,
+    workspace_dir: &std::path::Path,
+    agents: &HashMap<String, AliasedAgentConfig>,
+    fallback_api_key: Option<&str>,
+    root_config: &zeroclaw_config::schema::Config,
+    canvas_store: Option<CanvasStore>,
+    is_subagent_caller: bool,
+    tui_env: Option<HashMap<String, String>>,
+    sop_engine: Option<Arc<Mutex<SopEngine>>>,
+    sop_audit: Option<Arc<SopAuditLogger>>,
+    live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
+    execution_capability: Option<AgentExecutionCapability>,
+) -> anyhow::Result<AllToolsResult> {
+    all_tools_with_runtime_context(
+        config,
+        security,
+        risk_profile,
+        agent_alias,
+        runtime,
+        memory,
+        composio_key,
+        composio_entity_id,
+        browser_config,
+        http_config,
+        web_fetch_config,
+        workspace_dir,
+        agents,
+        fallback_api_key,
+        root_config,
+        canvas_store,
+        is_subagent_caller,
+        tui_env.map(Arc::new),
+        sop_engine,
+        sop_audit,
+        live_config,
+        execution_capability,
+        None,
+    )
+}
+
+/// Registry build body; runs on the dedicated builder thread.
+#[allow(
+    clippy::implicit_hasher,
+    clippy::too_many_arguments,
+    clippy::type_complexity
+)]
+fn all_tools_with_runtime_on_thread(
+    config: Arc<Config>,
+    security: &Arc<SecurityPolicy>,
+    risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
+    agent_alias: &str,
+    runtime: Arc<dyn RuntimeAdapter>,
+    memory: Arc<dyn Memory>,
+    composio_key: Option<&str>,
+    composio_entity_id: Option<&str>,
+    _browser_config: &zeroclaw_config::schema::BrowserConfig,
+    http_config: &zeroclaw_config::schema::HttpRequestConfig,
+    web_fetch_config: &zeroclaw_config::schema::WebFetchConfig,
+    workspace_dir: &std::path::Path,
+    agents: &HashMap<String, AliasedAgentConfig>,
+    fallback_api_key: Option<&str>,
+    root_config: &zeroclaw_config::schema::Config,
+    canvas_store: Option<CanvasStore>,
+    is_subagent_caller: bool,
+    tui_env: Option<ForwardedEnvironment>,
+    sop_engine: Option<Arc<Mutex<SopEngine>>>,
+    sop_audit: Option<Arc<SopAuditLogger>>,
+    live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
+    execution_capability: Option<AgentExecutionCapability>,
+    acp_sessions: Option<AcpSessionReadView>,
+) -> anyhow::Result<AllToolsResult> {
+    #[cfg(feature = "tools-external")]
+    let browser_config = _browser_config;
     let has_shell_access = runtime.has_shell_access();
     let persistent_writes = runtime.has_filesystem_access();
     let register_coding_cli_tools = has_shell_access && persistent_writes;
@@ -844,6 +2096,15 @@ pub fn all_tools_with_runtime(
         shell_tool,
         sandbox,
     } = runtime_shell_assembly(security.clone(), runtime.clone(), risk_profile, root_config);
+    sandbox.check_initialization().map_err(|error| {
+        let context = format!("agents.{agent_alias}: {error}");
+        anyhow::Error::new(error).context(context)
+    })?;
+    #[cfg(any(
+        feature = "tool-claude-code",
+        feature = "tool-codex-cli",
+        feature = "tool-opencode-cli"
+    ))]
     let coding_cli_executor = coding_cli_executor::RuntimeCodingCliExecutor::shared(
         runtime.clone(),
         sandbox.clone(),
@@ -853,130 +2114,268 @@ pub fn all_tools_with_runtime(
     // Independent agentic delegates use it later to build the target-owned tool
     // registry; bounded delegates continue to use the parent `tool_arcs`
     // snapshot below.
-    let mut tool_arcs: Vec<Arc<dyn Tool>> = vec![
-        Arc::new(RateLimitedTool::new(
-            shell_tool
-                .with_timeout_secs(if security.shell_timeout_secs > 0 {
-                    security.shell_timeout_secs
-                } else {
-                    root_config.shell_tool.timeout_secs
-                })
-                .with_tui_env(tui_env)
-                .with_persistent_writes(persistent_writes),
-            security.clone(),
-        )),
+    // The `root_config`-derived tools below share ONE snapshot `Arc` instead
+    // of each taking a full `Config` clone: registry construction (per agent
+    // build and per channel-message turn) previously paid three deep copies.
+    let root_config_shared = Arc::new(root_config.clone());
+    // One route for the tools here that start memory work of their own; the
+    // sealed registry pins it when its session is pinned to an owner.
+    let session_memory = Arc::new(zeroclaw_tools::session_memory::SessionMemoryRoute::default());
+    // A registry built over memory that is already an owner's plane (a
+    // delegated target, a SOP step, or a child run of an owned session)
+    // belongs to that owner from the start. Pin its route now: nothing pins
+    // it later, and an empty route reads as an unowned session, so its
+    // spawner and pipeline would fall back to the agent's shared memory.
+    if memory.principal_scope().is_some() {
+        let pinned = session_memory.pin(Arc::clone(&memory), Arc::clone(security));
+        debug_assert!(pinned.is_ok(), "a fresh route holds no other handle");
+    }
+    let mut capability_slots = Vec::new();
+    let mut native_memory = NativeMemoryProjection::default();
+    let memory_origins = native_memory.origins.clone();
+    let memory_binding = std::sync::OnceLock::<Arc<NativeMemoryBinding>>::new();
+    let mut construct_memory = |kind| {
+        let binding = memory_binding.get_or_init(|| {
+            Arc::new(NativeMemoryBinding::new(
+                Arc::clone(&memory),
+                Arc::clone(security),
+            ))
+        });
+        native_memory.binding = Arc::downgrade(binding);
+        memory_origins.construct(kind, binding)
+    };
+    let mut tool_arcs: Vec<Arc<dyn Tool>> = Vec::new();
+    let mut reserved_host_names = std::collections::HashSet::new();
+    reserve_deferred_host_names(root_config, &mut reserved_host_names);
+    macro_rules! select_tool {
+        ($name:expr) => {
+            select_declared_builtin_tool(&root_config.tools, &mut reserved_host_names, $name)
+        };
+    }
+    macro_rules! register_tool {
+        ($name:expr, $constructor:expr) => {
+            register_builtin_tool(
+                &root_config.tools,
+                &mut tool_arcs,
+                &mut reserved_host_names,
+                $name,
+                || $constructor,
+            );
+        };
+    }
+    if has_shell_access {
+        register_tool!(
+            "shell",
+            Arc::new(RateLimitedTool::new(
+                shell_tool
+                    .with_timeout_secs(if security.shell_timeout_secs > 0 {
+                        security.shell_timeout_secs
+                    } else {
+                        root_config.shell_tool.timeout_secs
+                    })
+                    .with_shared_tui_env(tui_env)
+                    .with_persistent_writes(persistent_writes),
+                security.clone(),
+            ))
+        );
+    } else {
+        // No shell on this runtime: keep the name reserved so a plugin cannot
+        // claim it, but expose no tool that could only fail.
+        let _ = select_tool!("shell");
+    }
+    register_tool!(
+        "file_read",
         Arc::new(RateLimitedTool::new(
             PathGuardedTool::new(
                 FileReadTool::new_with_persistence(security.clone(), persistent_writes),
                 security.clone(),
             ),
             security.clone(),
-        )),
+        ))
+    );
+    register_tool!(
+        "deliver_file",
         Arc::new(RateLimitedTool::new(
             PathGuardedTool::new(DeliverFileTool::new(security.clone()), security.clone()),
             security.clone(),
-        )),
+        ))
+    );
+    register_tool!(
+        "file_write",
         Arc::new(RateLimitedTool::new(
             PathGuardedTool::new(
                 FileWriteTool::new_with_persistence(security.clone(), persistent_writes),
                 security.clone(),
             ),
             security.clone(),
-        )),
+        ))
+    );
+    register_tool!(
+        "file_edit",
         Arc::new(RateLimitedTool::new(
             PathGuardedTool::new(
                 FileEditTool::new_with_persistence(security.clone(), persistent_writes),
                 security.clone(),
             ),
             security.clone(),
-        )),
+        ))
+    );
+    register_tool!(
+        "glob_search",
         Arc::new(RateLimitedTool::new(
             PathGuardedTool::new(GlobSearchTool::new(security.clone()), security.clone()),
             security.clone(),
-        )),
+        ))
+    );
+    register_tool!(
+        "content_search",
         Arc::new(RateLimitedTool::new(
             PathGuardedTool::new(ContentSearchTool::new(security.clone()), security.clone()),
             security.clone(),
-        )),
+        ))
+    );
+    register_tool!(
+        "cron_add",
         Arc::new(CronAddTool::new_with_runtime(
             config.clone(),
             security.clone(),
             agent_alias,
             runtime.clone(),
-        )),
-        Arc::new(CronListTool::new(config.clone(), agent_alias)),
+        ))
+    );
+    register_tool!(
+        "cron_list",
+        Arc::new(CronListTool::new(config.clone(), agent_alias))
+    );
+    register_tool!(
+        "cron_remove",
         Arc::new(CronRemoveTool::new(
             config.clone(),
             security.clone(),
             agent_alias,
-        )),
+        ))
+    );
+    register_tool!(
+        "cron_update",
         Arc::new(CronUpdateTool::new_with_runtime(
             config.clone(),
             security.clone(),
             agent_alias,
             runtime.clone(),
-        )),
-        Arc::new(CronRunTool::new_with_runtime(
+        ))
+    );
+    register_tool!("cron_run", {
+        let tool = CronRunTool::new_with_runtime_and_capability(
             config.clone(),
             security.clone(),
             agent_alias,
             runtime.clone(),
-        )),
-        Arc::new(CronRunsTool::new(config.clone(), agent_alias)),
-        Arc::new(MemoryStoreTool::new(memory.clone(), security.clone())),
-        Arc::new(MemoryRecallTool::new(memory.clone())),
-        Arc::new(MemoryForgetTool::new(memory.clone(), security.clone())),
-        Arc::new(MemoryExportTool::new(memory.clone())),
-        Arc::new(MemoryPurgeTool::new(memory.clone(), security.clone())),
-        Arc::new(ScheduleTool::new_with_runtime(
+            execution_capability.clone(),
+        );
+        capability_slots.push(tool.capabilities_slot());
+        Arc::new(tool)
+    });
+    register_tool!(
+        "cron_runs",
+        Arc::new(CronRunsTool::new(config.clone(), agent_alias))
+    );
+    register_tool!("memory_store", construct_memory(NativeMemoryKind::Store));
+    register_tool!("memory_recall", construct_memory(NativeMemoryKind::Recall));
+    register_tool!("memory_forget", construct_memory(NativeMemoryKind::Forget));
+    register_tool!("memory_export", construct_memory(NativeMemoryKind::Export));
+    register_tool!("memory_purge", construct_memory(NativeMemoryKind::Purge));
+    // `schedule` creates shell-only jobs, so it needs a shell like `shell` does.
+    if has_shell_access {
+        register_tool!(
+            "schedule",
+            Arc::new(ScheduleTool::new_with_runtime(
+                security.clone(),
+                Arc::clone(&root_config_shared),
+                agent_alias,
+                runtime.clone(),
+            ))
+        );
+    } else {
+        let _ = select_tool!("schedule");
+    }
+    register_tool!("spawn_subagent", {
+        let tool = SpawnSubagentTool::new(
+            Arc::clone(&root_config_shared),
+            agent_alias,
             security.clone(),
-            root_config.clone(),
+        )
+        .with_subagent_caller(is_subagent_caller)
+        .with_execution_capability(execution_capability.clone())
+        .with_session_memory(Arc::clone(&session_memory));
+        capability_slots.push(tool.capabilities_slot());
+        Arc::new(tool)
+    });
+    register_tool!("send_message_to_peer", {
+        let tool = SendMessageToPeerTool::new_with_live_config_security_and_capability(
+            Arc::clone(&root_config_shared),
             agent_alias,
-            runtime.clone(),
-        )),
-        Arc::new(
-            SpawnSubagentTool::new(Arc::new(root_config.clone()), agent_alias, security.clone())
-                .with_subagent_caller(is_subagent_caller),
-        ),
-        Arc::new(SendMessageToPeerTool::new(
-            Arc::new(root_config.clone()),
-            agent_alias,
-        )),
+            live_config.clone(),
+            security.clone(),
+            execution_capability.clone(),
+        );
+        capability_slots.push(tool.capabilities_slot());
+        Arc::new(tool)
+    });
+    register_tool!(
+        "model_routing_config",
         Arc::new(ModelRoutingConfigTool::new(
             config.clone(),
             security.clone(),
-        )),
-        Arc::new(ModelSwitchTool::new(security.clone(), config.clone())),
-        Arc::new(ProxyConfigTool::new(config.clone(), security.clone())),
-        Arc::new(GitOperationsTool::new(
+        ))
+    );
+    if !is_subagent_caller {
+        register_tool!(
+            "model_switch",
+            Arc::new(ModelSwitchTool::new(security.clone(), config.clone()))
+        );
+    }
+    register_tool!(
+        "proxy_config",
+        Arc::new(ProxyConfigTool::new(config.clone(), security.clone()))
+    );
+    register_tool!(
+        "git_operations",
+        Arc::new(GitOperationsTool::new_with_command_boundary(
             security.clone(),
-            workspace_dir.to_path_buf(),
-        )),
+            Arc::new(RuntimeGitCommandBoundary {
+                sandbox: sandbox.clone(),
+                runtime_kind: root_config.runtime.kind,
+            }),
+        ))
+    );
+    #[cfg(feature = "tools-external")]
+    register_tool!(
+        "pushover",
         Arc::new(PushoverTool::new(
             security.clone(),
             workspace_dir.to_path_buf(),
-        )),
-        Arc::new(CalculatorTool::new()),
-        Arc::new(WeatherTool::new()),
-        Arc::new(CanvasTool::new(canvas_store.unwrap_or_default())),
-        Arc::new(TodoWriteTool::new()),
-    ];
-
-    // A SubAgent runs as an ephemeral clone of its parent and inherits the
-    // parent's model verbatim; it must not be able to switch the active
-    // model out from under the parent (the switch signal is process-wide).
-    if is_subagent_caller {
-        tool_arcs.retain(|tool| tool.name() != ModelSwitchTool::NAME);
-    }
+        ))
+    );
+    register_tool!("calculator", Arc::new(CalculatorTool::new()));
+    #[cfg(feature = "tools-external")]
+    register_tool!("weather", Arc::new(WeatherTool::new()));
+    register_tool!(
+        "canvas",
+        Arc::new(CanvasTool::new(canvas_store.unwrap_or_default()))
+    );
+    register_tool!("TodoWrite", Arc::new(TodoWriteTool::new()));
 
     // Register discord_search if any configured Discord alias has
     // archive enabled. Multiple Discord aliases are supported (one per
     // bot/server set); the search tool reads from a shared archive DB
     // so it's enabled when at least one alias archives.
-    if root_config.channels.discord.values().any(|d| d.archive) {
+    if root_config.channels.discord.values().any(|d| d.archive) && select_tool!("discord_search") {
         match zeroclaw_memory::SqliteMemory::new_named("sqlite", &config.data_dir, "discord") {
             Ok(discord_mem) => {
-                tool_arcs.push(Arc::new(DiscordSearchTool::new(Arc::new(discord_mem))));
+                register_tool!(
+                    "discord_search",
+                    Arc::new(DiscordSearchTool::new(Arc::new(discord_mem)))
+                );
             }
             Err(e) => {
                 ::zeroclaw_log::record!(
@@ -991,6 +2390,13 @@ pub fn all_tools_with_runtime(
     }
 
     // email_search — registered when at least one email channel is enabled
+    #[cfg(feature = "tools-external")]
+    if root_config
+        .channels
+        .email
+        .values()
+        .any(|channel| channel.enabled)
+        && (select_tool!("email_search") | select_tool!("email_read"))
     {
         let email_configs: std::collections::HashMap<
             String,
@@ -1012,50 +2418,65 @@ pub fn all_tools_with_runtime(
                 None
             };
             let configs = Arc::new(email_configs);
-            tool_arcs.push(Arc::new(EmailSearchTool::new(
-                Arc::clone(&configs),
-                auth_service.clone(),
-            )));
-            tool_arcs.push(Arc::new(EmailReadTool::new(
-                Arc::clone(&configs),
-                auth_service,
-            )));
+            register_tool!(
+                "email_search",
+                Arc::new(EmailSearchTool::new(
+                    Arc::clone(&configs),
+                    auth_service.clone(),
+                ))
+            );
+            register_tool!(
+                "email_read",
+                Arc::new(EmailReadTool::new(Arc::clone(&configs), auth_service,))
+            );
         }
     }
 
-    // LLM task tool — registered using the calling agent's provider
+    // LLM task tool — registered using the calling agent's provider.
+    // Preserves family + alias identity so alias-specific typed config
+    // (e.g. requires_openai_auth) survives into llm_task execution.
     if let Some((family, alias, entry)) = root_config.resolved_model_provider_for_agent(agent_alias)
+        && select_tool!("llm_task")
     {
-        let llm_task_provider = family.to_string();
         let llm_task_model = entry
             .model
             .clone()
             .unwrap_or_else(|| "openai/gpt-4o-mini".to_string());
         let llm_task_runtime_options =
             zeroclaw_providers::provider_runtime_options_for_alias(root_config, family, alias);
-        tool_arcs.push(Arc::new(LlmTaskTool::new(
-            security.clone(),
-            llm_task_provider,
-            llm_task_model,
-            entry.temperature,
-            entry.api_key.clone(),
-            llm_task_runtime_options,
-        )));
+        register_tool!(
+            "llm_task",
+            Arc::new(LlmTaskTool::new(
+                security.clone(),
+                config.clone(),
+                family.to_string(),
+                alias.to_string(),
+                llm_task_model,
+                entry.temperature,
+                entry.api_key.clone(),
+                llm_task_runtime_options,
+            ))
+        );
     }
 
-    if matches!(
+    let effective_skills =
+        crate::skills::load_skills_for_agent_from_config(root_config, agent_alias);
+    if crate::skills::skills_require_read_tool(
+        &effective_skills,
         root_config.effective_skills_prompt_mode(agent_alias),
-        zeroclaw_config::schema::SkillsPromptInjectionMode::Compact
-    ) {
-        // ReadSkillTool holds full config to support workspace skills,
-        // open-skills, agent-bound bundles, and plugin skills.
-        tool_arcs.push(Arc::new(ReadSkillTool::new(
-            config.clone(),
-            agent_alias.to_string(),
-        )));
+    ) && select_tool!("read_skill")
+    {
+        // ReadSkillTool holds full config to resolve the effective set again at
+        // call time: workspace skills, open-skills, agent-bound bundles,
+        // plugin skills, and embedded built-ins.
+        register_tool!(
+            "read_skill",
+            Arc::new(ReadSkillTool::new(config.clone(), agent_alias.to_string(),))
+        );
     }
 
-    if browser_config.enabled {
+    #[cfg(feature = "tools-external")]
+    if browser_config.enabled && select_tool!("browser_open") {
         // Add legacy browser_open tool for simple URL opening
         match BrowserOpenTool::new_with_private_hosts(
             security.clone(),
@@ -1075,7 +2496,13 @@ pub fn all_tools_with_runtime(
                 );
             }
         }
-        // Add full browser automation tool (pluggable backend)
+    }
+
+    // Full browser automation (pluggable backend) is a separate opt-in from
+    // `browser_open`: it drives a real Chrome/Chromium session that may
+    // already be logged in, so `[browser] enabled` alone must not grant it.
+    #[cfg(feature = "tools-external")]
+    if browser_config.automation_enabled && select_tool!("browser") {
         match BrowserTool::new_with_backend(
             security.clone(),
             browser_config.allowed_domains.clone(),
@@ -1094,6 +2521,7 @@ pub fn all_tools_with_runtime(
                 max_coordinate_x: browser_config.computer_use.max_coordinate_x,
                 max_coordinate_y: browser_config.computer_use.max_coordinate_y,
             },
+            browser_config.timeout_secs,
             browser_config.allowed_private_hosts.clone(),
         ) {
             Ok(tool) => {
@@ -1112,12 +2540,16 @@ pub fn all_tools_with_runtime(
     }
 
     // Browser delegation tool (conditionally registered; requires shell access)
-    if root_config.browser_delegate.enabled {
+    #[cfg(feature = "tools-external")]
+    if root_config.browser_delegate.enabled && select_tool!("browser_delegate") {
         if has_shell_access {
-            tool_arcs.push(Arc::new(BrowserDelegateTool::new(
-                security.clone(),
-                root_config.browser_delegate.clone(),
-            )));
+            register_tool!(
+                "browser_delegate",
+                Arc::new(BrowserDelegateTool::new(
+                    security.clone(),
+                    root_config.browser_delegate.clone(),
+                ))
+            );
         } else {
             ::zeroclaw_log::record!(
                 WARN,
@@ -1128,7 +2560,7 @@ pub fn all_tools_with_runtime(
         }
     }
 
-    if http_config.enabled {
+    if http_config.enabled && select_tool!("http_request") {
         match HttpRequestTool::new_with_config(
             security.clone(),
             http_config.allowed_domains.clone(),
@@ -1150,6 +2582,85 @@ pub fn all_tools_with_runtime(
                         .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
                         .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                     "http_request: failed to construct tool, skipping registration"
+                );
+            }
+        }
+    }
+
+    // A2A outbound client (conditionally registered; opt-in via [a2a.client] enabled).
+    // The four a2a_* tools share one client holding the live config handle, so
+    // peer/credential/security resolution happens at call time (no stored peer Vec).
+    if root_config.a2a.client.enabled
+        && ["a2a_discover", "a2a_send", "a2a_get_task", "a2a_cancel"]
+            .iter()
+            .map(|name| select_tool!(name))
+            .fold(false, |selected, enabled| selected | enabled)
+    {
+        let live = live_config.clone().unwrap_or_else(|| {
+            zeroclaw_config::live::LiveConfig::new(root_config.clone()).handle()
+        });
+        // The zeroclaw dir (config file parent) + secrets.encrypt enable
+        // decrypting encrypted peer tokens via the canonical SecretStore,
+        // the same path http_request uses for its auth_secret values.
+        let a2a_zeroclaw_dir = root_config
+            .config_path
+            .parent()
+            .map(std::path::PathBuf::from);
+        // Route cache shared across all a2a_* tools and across tool-set
+        // reassembly: every `process_message` turn and `agent::run` invocation
+        // constructs a fresh A2aHttpClient, but the process-wide shared route
+        // cache survives so a send→poll/cancel lifecycle stays on the endpoint
+        // that created the task. Daemon restart (process exit) naturally
+        // clears it (orphaned routes are stale after a restart).
+        let a2a_route_cache = zeroclaw_tools::a2a_client::shared_a2a_route_cache();
+        match A2aHttpClient::new(
+            live,
+            root_config.a2a.client.request_timeout_secs,
+            a2a_zeroclaw_dir,
+            root_config.secrets.encrypt,
+            a2a_route_cache,
+        ) {
+            Ok(client) => {
+                let client = Arc::new(client);
+                // Read tools (discover/get_task) are NOT wrapped in
+                // RateLimitedTool: ToolOperation::Read is free by policy —
+                // enforce_tool_operation(Read) is a no-op that never records
+                // an action. Wrapping them would charge the Act budget on
+                // every successful network call (RateLimitedTool.record_action
+                // after success), and a post-I/O rate-limit failure could hide
+                // a successful remote result from the agent.
+                register_tool!(
+                    "a2a_discover",
+                    Arc::new(A2aDiscoverTool::new(Arc::clone(&client), security.clone(),))
+                );
+                // Act tools (send/cancel) are NOT wrapped in RateLimitedTool:
+                // they pre-charge the action budget via enforce_tool_operation(Act)
+                // before network I/O. RateLimitedTool would post-charge again,
+                // double-counting — and worse, a budget-exhausted post-charge
+                // returns failure after the remote mutation already succeeded,
+                // which can cause the agent to retry an already-created/canceled
+                // task. The pre-charge in execute() covers both autonomy gating
+                // and rate limiting (record_action fails on budget exhaustion).
+                register_tool!(
+                    "a2a_send",
+                    Arc::new(A2aSendTool::new(Arc::clone(&client), security.clone(),))
+                );
+                register_tool!(
+                    "a2a_get_task",
+                    Arc::new(A2aGetTaskTool::new(Arc::clone(&client), security.clone(),))
+                );
+                register_tool!(
+                    "a2a_cancel",
+                    Arc::new(A2aCancelTool::new(Arc::clone(&client), security.clone(),))
+                );
+            }
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                    "a2a_client: failed to construct client, skipping registration of a2a_* tools"
                 );
             }
         }
@@ -1182,7 +2693,8 @@ pub fn all_tools_with_runtime(
     }
 
     // Text browser tool (headless text-based browser rendering)
-    if root_config.text_browser.enabled {
+    #[cfg(feature = "tools-external")]
+    if root_config.text_browser.enabled && select_tool!("text_browser") {
         match TextBrowserTool::new_with_private_hosts(
             security.clone(),
             root_config.text_browser.preferred_browser.clone(),
@@ -1205,31 +2717,65 @@ pub fn all_tools_with_runtime(
         }
     }
 
-    // Web search tool (enabled by default for GLM and other models)
-    if root_config.web_search.enabled {
+    // Web search requires explicit selection and provider configuration
+    #[cfg(not(feature = "tools-external"))]
+    warn_tool_compiled_out(
+        root_config,
+        zeroclaw_config::opt_in_tools::OptInTool::WebSearch,
+    );
+    #[cfg(feature = "tools-external")]
+    if root_config.web_search.enabled && select_tool!("web_search_tool") {
         // Rate-limited like every other outbound-network tool (see web_fetch
         // and http_request above): without the wrapper an agent loop could
         // issue unbounded searches against the configured provider — and
         // against the default DuckDuckGo scrape path, which gets the machine
         // blocked.
-        tool_arcs.push(Arc::new(RateLimitedTool::new(
-            WebSearchTool::new_with_config(
+        register_tool!(
+            "web_search_tool",
+            Arc::new(RateLimitedTool::new(
+                WebSearchTool::new_with_config_and_anysearch_override(
                 root_config.web_search.search_provider.clone(),
                 root_config.web_search.brave_api_key.clone(),
                 root_config.web_search.tavily_api_key.clone(),
                 root_config.web_search.jina_api_key.clone(),
+                root_config
+                    .pre_override_snapshots
+                    .contains_key("web_search.anysearch_api_key")
+                    .then(|| root_config.web_search.anysearch_api_key.clone()),
                 root_config.web_search.searxng_instance_url.clone(),
                 root_config.web_search.max_results,
                 root_config.web_search.timeout_secs,
                 root_config.config_path.clone(),
                 root_config.secrets.encrypt,
-            ),
-            security.clone(),
-        )));
+            )
+            .with_serply_api_key_override(serply_api_key_override(root_config))
+            .with_searxng_tls_ca_cert_path(root_config.web_search.searxng_tls_ca_cert_path.clone())
+            // The loader applies `ZEROCLAW_web_search__keenable_api_key` in
+            // memory only. Without handing it over, the tool would reread
+            // `config.toml` and miss an env-only key, or send a stored key
+            // that a blank override was meant to suppress.
+            .with_keenable_api_key_override(WebSearchTool::keenable_api_key_override(
+                root_config,
+            ))
+            .with_firecrawl_api_key_override(WebSearchTool::firecrawl_api_key_override(
+                root_config,
+            ))
+            .with_autom_api_key_override(WebSearchTool::autom_api_key_override(root_config))
+            .with_autom_engine_override(WebSearchTool::autom_engine_override(root_config))
+            .with_sofya_api_key_override(WebSearchTool::sofya_api_key_override(root_config)),
+                security.clone(),
+            ))
+        );
     }
 
     // Notion API tool (conditionally registered)
-    if root_config.notion.enabled {
+    #[cfg(not(feature = "tool-notion"))]
+    warn_tool_compiled_out(
+        root_config,
+        zeroclaw_config::opt_in_tools::OptInTool::Notion,
+    );
+    #[cfg(feature = "tool-notion")]
+    if root_config.notion.enabled && select_tool!("notion") {
         let notion_api_key = if root_config.notion.api_key.trim().is_empty() {
             std::env::var("NOTION_API_KEY").unwrap_or_default()
         } else {
@@ -1243,12 +2789,18 @@ pub fn all_tools_with_runtime(
                 "Notion tool enabled but no API key found (set notion.api_key or NOTION_API_KEY env var)"
             );
         } else {
-            tool_arcs.push(Arc::new(NotionTool::new(notion_api_key, security.clone())));
+            register_tool!(
+                "notion",
+                Arc::new(NotionTool::new(notion_api_key, security.clone()))
+            );
         }
     }
 
     // Jira integration (config-gated)
-    if root_config.jira.enabled {
+    #[cfg(not(feature = "tool-jira"))]
+    warn_tool_compiled_out(root_config, zeroclaw_config::opt_in_tools::OptInTool::Jira);
+    #[cfg(feature = "tool-jira")]
+    if root_config.jira.enabled && select_tool!("jira") {
         let api_token = if root_config.jira.api_token.trim().is_empty() {
             std::env::var("JIRA_API_TOKEN").unwrap_or_default()
         } else {
@@ -1289,70 +2841,108 @@ pub fn all_tools_with_runtime(
                     "Jira tool: Server/DC mode (API v2, Bearer auth)"
                 );
             }
-            tool_arcs.push(Arc::new(JiraTool::new(
-                root_config.jira.base_url.trim().to_string(),
-                email,
-                api_token,
-                root_config.jira.allowed_actions.clone(),
-                security.clone(),
-                root_config.jira.timeout_secs,
-            )));
+            register_tool!(
+                "jira",
+                Arc::new(JiraTool::new(
+                    root_config.jira.base_url.trim().to_string(),
+                    email,
+                    api_token,
+                    root_config.jira.allowed_actions.clone(),
+                    security.clone(),
+                    root_config.jira.timeout_secs,
+                ))
+            );
         }
     }
 
     // Project delivery intelligence
-    if root_config.project_intel.enabled {
-        tool_arcs.push(Arc::new(ProjectIntelTool::new(
-            root_config.project_intel.default_language.clone(),
-            root_config.project_intel.risk_sensitivity.clone(),
-        )));
+    #[cfg(not(feature = "tool-project-intel"))]
+    warn_tool_compiled_out(
+        root_config,
+        zeroclaw_config::opt_in_tools::OptInTool::ProjectIntel,
+    );
+    #[cfg(feature = "tool-project-intel")]
+    if root_config.project_intel.enabled
+        && (select_tool!("project_intel") | select_tool!("report_template"))
+    {
+        register_tool!(
+            "project_intel",
+            Arc::new(ProjectIntelTool::new(
+                root_config.project_intel.default_language.clone(),
+                root_config.project_intel.risk_sensitivity.clone(),
+            ))
+        );
         // Report template tool — direct access to template engine
-        tool_arcs.push(Arc::new(ReportTemplateTool::new()));
+        register_tool!("report_template", Arc::new(ReportTemplateTool::new()));
     }
 
     // MCSS Security Operations
     if root_config.security_ops.enabled {
-        tool_arcs.push(Arc::new(SecurityOpsTool::new(
-            root_config.security_ops.clone(),
-        )));
+        register_tool!(
+            "security_ops",
+            Arc::new(SecurityOpsTool::new(root_config.security_ops.clone(),))
+        );
     }
 
-    // Backup tool (enabled by default)
+    // Backup service config and model-visible selection are separate
     if root_config.backup.enabled {
-        tool_arcs.push(Arc::new(BackupTool::new(
-            workspace_dir.to_path_buf(),
-            root_config.backup.include_dirs.clone(),
-            root_config.backup.max_keep,
-        )));
+        register_tool!(
+            "backup",
+            Arc::new(BackupTool::new_with_data_root_and_security(
+                config.data_dir.clone(),
+                root_config.backup.include_dirs.clone(),
+                root_config.backup.max_keep,
+                security.clone(),
+            ))
+        );
     }
 
     // Data management tool (disabled by default)
     if root_config.data_retention.enabled {
-        tool_arcs.push(Arc::new(DataManagementTool::new(
-            workspace_dir.to_path_buf(),
-            root_config.data_retention.retention_days,
-        )));
+        register_tool!(
+            "data_management",
+            Arc::new(DataManagementTool::new_with_data_root_and_security(
+                config.data_dir.clone(),
+                root_config.data_retention.retention_days,
+                security.clone(),
+            ),)
+        );
     }
 
     // Cloud operations advisory tools (read-only analysis)
     if root_config.cloud_ops.enabled {
-        tool_arcs.push(Arc::new(CloudOpsTool::new(root_config.cloud_ops.clone())));
-        tool_arcs.push(Arc::new(CloudPatternsTool::new()));
+        register_tool!(
+            "cloud_ops",
+            Arc::new(CloudOpsTool::new(root_config.cloud_ops.clone()))
+        );
+        register_tool!("cloud_patterns", Arc::new(CloudPatternsTool::new()));
     }
 
     // Google Workspace CLI (gws) integration — requires shell access
-    if root_config.google_workspace.enabled && has_shell_access {
-        tool_arcs.push(Arc::new(GoogleWorkspaceTool::new(
-            security.clone(),
-            root_config.google_workspace.allowed_services.clone(),
-            root_config.google_workspace.allowed_operations.clone(),
-            root_config.google_workspace.credentials_path.clone(),
-            root_config.google_workspace.default_account.clone(),
-            root_config.google_workspace.rate_limit_per_minute,
-            root_config.google_workspace.timeout_secs,
-            root_config.google_workspace.audit_log,
-        )));
-    } else if root_config.google_workspace.enabled {
+    #[cfg(not(feature = "tool-google-workspace"))]
+    warn_tool_compiled_out(
+        root_config,
+        zeroclaw_config::opt_in_tools::OptInTool::GoogleWorkspace,
+    );
+    #[cfg(feature = "tool-google-workspace")]
+    if root_config.google_workspace.enabled && has_shell_access && select_tool!("google_workspace")
+    {
+        register_tool!(
+            "google_workspace",
+            Arc::new(GoogleWorkspaceTool::new(
+                security.clone(),
+                root_config.google_workspace.allowed_services.clone(),
+                root_config.google_workspace.allowed_operations.clone(),
+                root_config.google_workspace.credentials_path.clone(),
+                root_config.google_workspace.default_account.clone(),
+                root_config.google_workspace.rate_limit_per_minute,
+                root_config.google_workspace.timeout_secs,
+                root_config.google_workspace.audit_log,
+            ))
+        );
+    } else if root_config.tools.is_enabled("google_workspace")
+        && root_config.google_workspace.enabled
+    {
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -1371,101 +2961,200 @@ pub fn all_tools_with_runtime(
     }
 
     // Claude Code delegation tool
-    if register_coding_cli_tools && root_config.claude_code.enabled {
-        tool_arcs.push(Arc::new(RateLimitedTool::new(
-            ClaudeCodeTool::new_with_executor(
+    #[cfg(not(feature = "tool-claude-code"))]
+    warn_tool_compiled_out(
+        root_config,
+        zeroclaw_config::opt_in_tools::OptInTool::ClaudeCode,
+    );
+    #[cfg(feature = "tool-claude-code")]
+    if root_config.claude_code.enabled && register_coding_cli_tools && select_tool!("claude_code") {
+        register_tool!(
+            "claude_code",
+            Arc::new(RateLimitedTool::new(
+                ClaudeCodeTool::new_with_executor(
+                    security.clone(),
+                    root_config.claude_code.clone(),
+                    coding_cli_executor.clone(),
+                ),
                 security.clone(),
-                root_config.claude_code.clone(),
-                coding_cli_executor.clone(),
-            ),
-            security.clone(),
-        )));
+            ))
+        );
     }
 
     // Claude Code task runner with Slack progress and SSH handoff
-    if root_config.claude_code_runner.enabled {
+    #[cfg(not(feature = "tool-claude-code-runner"))]
+    warn_tool_compiled_out(
+        root_config,
+        zeroclaw_config::opt_in_tools::OptInTool::ClaudeCodeRunner,
+    );
+    #[cfg(feature = "tool-claude-code-runner")]
+    if root_config.claude_code_runner.enabled && select_tool!("claude_code_runner") {
         let gateway_url = format!(
             "http://{}:{}",
             root_config.gateway.host, root_config.gateway.port
         );
-        tool_arcs.push(Arc::new(RateLimitedTool::new(
-            ClaudeCodeRunnerTool::new(
+        register_tool!(
+            "claude_code_runner",
+            Arc::new(RateLimitedTool::new(
+                ClaudeCodeRunnerTool::new(
+                    security.clone(),
+                    root_config.claude_code_runner.clone(),
+                    gateway_url,
+                ),
                 security.clone(),
-                root_config.claude_code_runner.clone(),
-                gateway_url,
-            ),
-            security.clone(),
-        )));
+            ))
+        );
     }
 
     // Codex CLI delegation tool
-    if register_coding_cli_tools && root_config.codex_cli.enabled {
-        tool_arcs.push(Arc::new(RateLimitedTool::new(
-            CodexCliTool::new_with_executor(
+    #[cfg(not(feature = "tool-codex-cli"))]
+    warn_tool_compiled_out(
+        root_config,
+        zeroclaw_config::opt_in_tools::OptInTool::CodexCli,
+    );
+    #[cfg(feature = "tool-codex-cli")]
+    if root_config.codex_cli.enabled && register_coding_cli_tools && select_tool!("codex_cli") {
+        register_tool!(
+            "codex_cli",
+            Arc::new(RateLimitedTool::new(
+                CodexCliTool::new_with_executor(
+                    security.clone(),
+                    root_config.codex_cli.clone(),
+                    coding_cli_executor.clone(),
+                ),
                 security.clone(),
-                root_config.codex_cli.clone(),
-                coding_cli_executor.clone(),
-            ),
-            security.clone(),
-        )));
-    }
-
-    // Gemini CLI delegation tool
-    if register_coding_cli_tools && root_config.gemini_cli.enabled {
-        tool_arcs.push(Arc::new(RateLimitedTool::new(
-            GeminiCliTool::new_with_executor(
-                security.clone(),
-                root_config.gemini_cli.clone(),
-                coding_cli_executor.clone(),
-            ),
-            security.clone(),
-        )));
+            ))
+        );
     }
 
     // OpenCode CLI delegation tool
-    if register_coding_cli_tools && root_config.opencode_cli.enabled {
-        tool_arcs.push(Arc::new(RateLimitedTool::new(
-            OpenCodeCliTool::new_with_executor(
+    #[cfg(not(feature = "tool-opencode-cli"))]
+    warn_tool_compiled_out(
+        root_config,
+        zeroclaw_config::opt_in_tools::OptInTool::OpenCodeCli,
+    );
+    #[cfg(feature = "tool-opencode-cli")]
+    if root_config.opencode_cli.enabled && register_coding_cli_tools && select_tool!("opencode_cli")
+    {
+        register_tool!(
+            "opencode_cli",
+            Arc::new(RateLimitedTool::new(
+                OpenCodeCliTool::new_with_executor(
+                    security.clone(),
+                    root_config.opencode_cli.clone(),
+                    coding_cli_executor.clone(),
+                ),
                 security.clone(),
-                root_config.opencode_cli.clone(),
-                coding_cli_executor.clone(),
-            ),
-            security.clone(),
-        )));
+            ))
+        );
     }
 
-    // Vision tools are always available
-    tool_arcs.push(Arc::new(ScreenshotTool::new(security.clone())));
-    tool_arcs.push(Arc::new(RateLimitedTool::new(
-        PathGuardedTool::new(ImageInfoTool::new(security.clone()), security.clone()),
-        security.clone(),
-    )));
-
-    if let Ok(backend) =
-        zeroclaw_infra::make_session_backend(&config.data_dir, &config.channels.session_backend)
-    {
-        tool_arcs.push(Arc::new(SessionsCurrentTool::new(backend.clone())));
-        tool_arcs.push(Arc::new(SessionsListTool::new(backend.clone())));
-        tool_arcs.push(Arc::new(SessionsHistoryTool::new(
-            backend.clone(),
+    // Vision adapters require explicit selection
+    #[cfg(feature = "tools-external")]
+    register_tool!(
+        "screenshot",
+        Arc::new(ScreenshotTool::new(security.clone()))
+    );
+    register_tool!(
+        "image_info",
+        Arc::new(RateLimitedTool::new(
+            PathGuardedTool::new(ImageInfoTool::new(security.clone()), security.clone()),
             security.clone(),
-        )));
-        tool_arcs.push(Arc::new(SessionsSendTool::new(backend, security.clone())));
+        ))
+    );
+
+    if [
+        "sessions_current",
+        "sessions_list",
+        "sessions_history",
+        "sessions_send",
+    ]
+    .iter()
+    .map(|name| select_tool!(name))
+    .fold(false, |selected, enabled| selected | enabled)
+        && let Ok(backend) =
+            zeroclaw_infra::make_session_backend(&config.data_dir, &config.channels.session_backend)
+    {
+        if let Some(acp_sessions) = acp_sessions {
+            register_tool!(
+                "sessions_current",
+                Arc::new(SessionsCurrentTool::with_acp_sessions(
+                    backend.clone(),
+                    acp_sessions.clone(),
+                ))
+            );
+            register_tool!(
+                "sessions_list",
+                Arc::new(SessionsListTool::with_acp_sessions(
+                    backend.clone(),
+                    acp_sessions.clone(),
+                ))
+            );
+            register_tool!(
+                "sessions_history",
+                Arc::new(SessionsHistoryTool::with_acp_sessions(
+                    backend.clone(),
+                    security.clone(),
+                    acp_sessions.clone(),
+                ))
+            );
+            register_tool!(
+                "sessions_send",
+                Arc::new(SessionsSendTool::with_acp_sessions(
+                    backend,
+                    security.clone(),
+                    acp_sessions,
+                ))
+            );
+        } else {
+            register_tool!(
+                "sessions_current",
+                Arc::new(SessionsCurrentTool::new(backend.clone()))
+            );
+            register_tool!(
+                "sessions_list",
+                Arc::new(SessionsListTool::new(backend.clone()))
+            );
+            register_tool!(
+                "sessions_history",
+                Arc::new(SessionsHistoryTool::new(backend.clone(), security.clone(),))
+            );
+            register_tool!(
+                "sessions_send",
+                Arc::new(SessionsSendTool::new(backend, security.clone()))
+            );
+        }
     }
 
     // LinkedIn integration (config-gated)
-    if root_config.linkedin.enabled {
-        tool_arcs.push(Arc::new(LinkedInTool::new(
-            security.clone(),
-            workspace_dir.to_path_buf(),
-            root_config.linkedin.api_version.clone(),
-            root_config.linkedin.content.clone(),
-            root_config.linkedin.image.clone(),
-        )));
+    #[cfg(not(feature = "tool-linkedin"))]
+    warn_tool_compiled_out(
+        root_config,
+        zeroclaw_config::opt_in_tools::OptInTool::LinkedIn,
+    );
+    #[cfg(feature = "tool-linkedin")]
+    if root_config.linkedin.enabled && select_tool!("linkedin") {
+        let live = live_config.clone().unwrap_or_else(|| {
+            zeroclaw_config::live::LiveConfig::new(root_config.clone()).handle()
+        });
+        register_tool!(
+            "linkedin",
+            Arc::new(
+                LinkedInTool::new(
+                    security.clone(),
+                    workspace_dir.to_path_buf(),
+                    root_config.linkedin.api_version.clone(),
+                    root_config.linkedin.content.clone(),
+                    root_config.linkedin.image.clone(),
+                )
+                .with_live_config(live)
+            )
+        );
     }
 
     // Standalone image generation tool (config-gated, dual-backend)
-    if root_config.image_gen.enabled {
+    #[cfg(feature = "tools-external")]
+    if root_config.image_gen.enabled && select_tool!("image_gen") {
         let codex_state_dir = zeroclaw_providers::auth::state_dir_from_config(root_config);
         match ImageGenTool::new_with_persistence(
             security.clone(),
@@ -1501,11 +3190,15 @@ pub fn all_tools_with_runtime(
         .url
         .as_deref()
         .is_some_and(|u| !u.trim().is_empty())
+        && select_tool!("file_upload")
     {
-        tool_arcs.push(Arc::new(FileUploadTool::new(
-            security.clone(),
-            root_config.file_upload.clone(),
-        )));
+        register_tool!(
+            "file_upload",
+            Arc::new(FileUploadTool::new(
+                security.clone(),
+                root_config.file_upload.clone(),
+            ))
+        );
     }
 
     // File upload bundle tool — enabled iff [file_upload_bundle].url is set
@@ -1514,11 +3207,15 @@ pub fn all_tools_with_runtime(
         .url
         .as_deref()
         .is_some_and(|u| !u.trim().is_empty())
+        && select_tool!("file_upload_bundle")
     {
-        tool_arcs.push(Arc::new(FileUploadBundleTool::new(
-            security.clone(),
-            root_config.file_upload_bundle.clone(),
-        )));
+        register_tool!(
+            "file_upload_bundle",
+            Arc::new(FileUploadBundleTool::new(
+                security.clone(),
+                root_config.file_upload_bundle.clone(),
+            ))
+        );
     }
 
     // File download tool — enabled iff [file_download].url is set
@@ -1527,92 +3224,201 @@ pub fn all_tools_with_runtime(
         .url
         .as_deref()
         .is_some_and(|u| !u.trim().is_empty())
+        && select_tool!("file_download")
     {
-        tool_arcs.push(Arc::new(FileDownloadTool::new_with_persistence(
-            security.clone(),
-            root_config.file_download.clone(),
-            persistent_writes,
-        )));
+        let policy_resolver: Arc<dyn Fn() -> FileDownloadSsrfPolicy + Send + Sync> =
+            if let Some(live) = live_config.clone() {
+                Arc::new(move || {
+                    let config = live.read();
+                    FileDownloadSsrfPolicy {
+                        allowed_private_hosts: config.file_download.allowed_private_hosts.clone(),
+                        nat64_prefixes: config.security.nat64_prefixes.clone(),
+                    }
+                })
+            } else {
+                let snapshot = FileDownloadSsrfPolicy {
+                    allowed_private_hosts: root_config.file_download.allowed_private_hosts.clone(),
+                    nat64_prefixes: root_config.security.nat64_prefixes.clone(),
+                };
+                Arc::new(move || snapshot.clone())
+            };
+        register_tool!(
+            "file_download",
+            Arc::new(FileDownloadTool::new_with_persistence_and_resolver(
+                security.clone(),
+                root_config.file_download.clone(),
+                persistent_writes,
+                move || policy_resolver(),
+            ),)
+        );
     }
 
-    // Poll tool — always registered; owns its own late-bound channel map.
+    // Poll tool — opt-in; owns its own late-bound channel map.
     let poll_handle: PerToolChannelHandle = Arc::new(RwLock::new(HashMap::new()));
-    tool_arcs.push(Arc::new(PollTool::new(
-        security.clone(),
-        Arc::clone(&poll_handle),
-    )));
+    register_tool!(
+        "poll",
+        Arc::new(PollTool::new(security.clone(), Arc::clone(&poll_handle),))
+    );
 
     // SOP tools (registered when engine handle is provided)
     if let Some(ref sop_engine) = sop_engine {
-        tool_arcs.push(Arc::new(SopListTool::new(Arc::clone(sop_engine))));
+        register_tool!(
+            "sop_list",
+            Arc::new(SopListTool::new(Arc::clone(sop_engine)))
+        );
         if let Some(ref sop_audit) = sop_audit {
-            tool_arcs.push(Arc::new(
-                SopExecuteTool::new(Arc::clone(sop_engine)).with_audit(Arc::clone(sop_audit)),
-            ));
-            tool_arcs.push(Arc::new(
-                SopAdvanceTool::new(Arc::clone(sop_engine)).with_audit(Arc::clone(sop_audit)),
-            ));
-            tool_arcs.push(Arc::new(
-                SopApproveTool::new(Arc::clone(sop_engine))
-                    .with_agent_alias(agent_alias)
-                    .with_audit(Arc::clone(sop_audit)),
-            ));
+            // The audit logger follows the session too: once it is pinned to an
+            // owner, run payloads and step outputs are audited on that owner's
+            // plane rather than through the shared logger captured here.
+            register_tool!(
+                "sop_execute",
+                Arc::new(
+                    SopExecuteTool::new(Arc::clone(sop_engine))
+                        .with_audit(Arc::clone(sop_audit))
+                        .with_session_memory(Arc::clone(&session_memory))
+                        .with_initiator(agent_alias),
+                )
+            );
+            register_tool!(
+                "sop_advance",
+                Arc::new(
+                    SopAdvanceTool::new(Arc::clone(sop_engine))
+                        .with_audit(Arc::clone(sop_audit))
+                        .with_session_memory(Arc::clone(&session_memory)),
+                )
+            );
+            register_tool!(
+                "sop_approve",
+                Arc::new(
+                    SopApproveTool::new(Arc::clone(sop_engine))
+                        .with_agent_alias(agent_alias)
+                        .with_audit(Arc::clone(sop_audit))
+                        .with_session_memory(Arc::clone(&session_memory)),
+                )
+            );
         } else {
-            tool_arcs.push(Arc::new(SopExecuteTool::new(Arc::clone(sop_engine))));
-            tool_arcs.push(Arc::new(SopAdvanceTool::new(Arc::clone(sop_engine))));
-            tool_arcs.push(Arc::new(
-                SopApproveTool::new(Arc::clone(sop_engine)).with_agent_alias(agent_alias),
-            ));
+            register_tool!(
+                "sop_execute",
+                Arc::new(
+                    SopExecuteTool::new(Arc::clone(sop_engine))
+                        .with_session_memory(Arc::clone(&session_memory))
+                        .with_initiator(agent_alias),
+                )
+            );
+            register_tool!(
+                "sop_advance",
+                Arc::new(
+                    SopAdvanceTool::new(Arc::clone(sop_engine))
+                        .with_session_memory(Arc::clone(&session_memory)),
+                )
+            );
+            register_tool!(
+                "sop_approve",
+                Arc::new(
+                    SopApproveTool::new(Arc::clone(sop_engine))
+                        .with_session_memory(Arc::clone(&session_memory))
+                        .with_agent_alias(agent_alias),
+                )
+            );
         }
-        tool_arcs.push(Arc::new(
-            SopStatusTool::new(Arc::clone(sop_engine))
-                .with_collector(crate::sop::SopMetricsCollector::shared()),
-        ));
+        register_tool!(
+            "sop_status",
+            Arc::new(
+                SopStatusTool::new(Arc::clone(sop_engine))
+                    .with_session_memory(Arc::clone(&session_memory))
+                    .with_collector(crate::sop::SopMetricsCollector::shared()),
+            )
+        );
         if root_config.sop.procedural_memory_enabled {
-            tool_arcs.push(Arc::new(SopWorkshopTool::new(
-                Arc::clone(sop_engine),
-                root_config.install_root_dir(),
-            )));
+            register_tool!(
+                "sop_workshop",
+                Arc::new(SopWorkshopTool::new(
+                    Arc::clone(sop_engine),
+                    root_config.install_root_dir(),
+                ))
+            );
         }
     }
 
+    #[cfg(not(feature = "tool-composio"))]
+    {
+        // Reported whenever the section is enabled: the usual caller passes no
+        // key when the section has none, which is exactly when it matters.
+        let _ = (composio_key, composio_entity_id);
+        warn_tool_compiled_out(
+            root_config,
+            zeroclaw_config::opt_in_tools::OptInTool::Composio,
+        );
+    }
+    #[cfg(feature = "tool-composio")]
     if let Some(key) = composio_key
         && !key.is_empty()
+        && select_tool!("composio")
     {
-        tool_arcs.push(Arc::new(ComposioTool::new(
-            key,
-            composio_entity_id,
-            security.clone(),
-        )));
+        register_tool!(
+            "composio",
+            Arc::new(ComposioTool::new(key, composio_entity_id, security.clone(),))
+        );
     }
 
-    // Emoji reaction tool — always registered; owns its own late-bound channel map.
+    // Emoji reaction tool — opt-in; owns its own late-bound channel map.
     let reaction_handle: PerToolChannelHandle = Arc::new(RwLock::new(HashMap::new()));
-    let reaction_tool = ReactionTool::new(security.clone(), Arc::clone(&reaction_handle));
-    tool_arcs.push(Arc::new(reaction_tool));
+    register_tool!(
+        "reaction",
+        Arc::new(ReactionTool::new(
+            security.clone(),
+            Arc::clone(&reaction_handle)
+        ))
+    );
 
     // Unified forge operations tool, routes through the git channel via the
     // same late-bound channel map as the reaction tool. Resource/action grid
     // plus a raw catch-all over the channel's single forge_request transport.
-    let git_forge_tool = GitForgeTool::new(security.clone(), Arc::clone(&reaction_handle));
-    tool_arcs.push(Arc::new(git_forge_tool));
-
-    // Channel room-management tool — always registered; owns its own late-bound channel map.
-    let channel_room_handle: Option<PerToolChannelHandle> =
-        Some(Arc::new(RwLock::new(HashMap::new())));
-    let channel_room_tool = ChannelRoomTool::new(
-        security.clone(),
-        channel_room_handle.as_ref().cloned().unwrap(),
-    );
-    tool_arcs.push(Arc::new(channel_room_tool));
-
-    // Interactive ask_user tool — always registered; owns its own late-bound channel map.
-    let ask_user_handle: Option<PerToolChannelHandle> = Some(Arc::new(RwLock::new(HashMap::new())));
-    let ask_user_tool =
-        AskUserTool::new(security.clone(), ask_user_handle.as_ref().cloned().unwrap());
-    tool_arcs.push(Arc::new(ask_user_tool));
-
+    //
+    // A forge tool with no enabled git channel can only fail: registering it
+    // would advertise a callable tool whose every invocation errors, and under
+    // supervised autonomy the operator would be asked to approve a guaranteed
+    // failure.
+    if root_config
+        .channels
+        .git
+        .values()
+        .any(|channel| channel.enabled)
     {
+        register_tool!(
+            "git_forge",
+            Arc::new(GitForgeTool::new(
+                security.clone(),
+                Arc::clone(&reaction_handle)
+            ))
+        );
+    }
+
+    // Channel room-management tool — opt-in; owns its own late-bound channel map.
+    let channel_room_tool_handle: PerToolChannelHandle = Arc::new(RwLock::new(HashMap::new()));
+    let channel_room_handle =
+        select_tool!("channel_room").then(|| Arc::clone(&channel_room_tool_handle));
+    register_tool!(
+        "channel_room",
+        Arc::new(ChannelRoomTool::new(
+            security.clone(),
+            channel_room_tool_handle
+        ))
+    );
+
+    // Interactive ask_user tool — opt-in; owns its own late-bound channel map.
+    let ask_user_tool_handle: PerToolChannelHandle = Arc::new(RwLock::new(HashMap::new()));
+    let ask_user_handle = (select_tool!("ask_user") || select_tool!("send_via"))
+        .then(|| Arc::clone(&ask_user_tool_handle));
+    register_tool!(
+        "ask_user",
+        Arc::new(AskUserTool::new(
+            security.clone(),
+            Arc::clone(&ask_user_tool_handle)
+        ))
+    );
+
+    if select_tool!("send_via") {
         let agent_peer_groups: AgentPeerGroupResolver = if let Some(live) = live_config.clone() {
             let alias = agent_alias.to_string();
             Arc::new(move || filter_agent_peer_groups(&live.read(), &alias))
@@ -1620,24 +3426,37 @@ pub fn all_tools_with_runtime(
             let snapshot = filter_agent_peer_groups(root_config, agent_alias);
             Arc::new(move || snapshot.clone())
         };
-        tool_arcs.push(Arc::new(SendViaTool::new(
-            security.clone(),
-            ask_user_handle.as_ref().cloned().unwrap(),
-            agent_peer_groups,
-        )));
+        register_tool!(
+            "send_via",
+            Arc::new(SendViaTool::new(
+                security.clone(),
+                ask_user_tool_handle,
+                agent_peer_groups,
+            ))
+        );
     }
 
-    // Human escalation tool — always registered; owns its own late-bound channel map.
-    let escalate_handle: Option<PerToolChannelHandle> = Some(Arc::new(RwLock::new(HashMap::new())));
-    let escalate_tool = EscalateToHumanTool::new(
-        security.clone(),
-        root_config.escalation.alert_channels.clone(),
-        escalate_handle.as_ref().cloned().unwrap(),
+    // Human escalation tool — opt-in; owns its own late-bound channel map.
+    let escalate_tool_handle: PerToolChannelHandle = Arc::new(RwLock::new(HashMap::new()));
+    let escalate_handle =
+        select_tool!("escalate_to_human").then(|| Arc::clone(&escalate_tool_handle));
+    register_tool!(
+        "escalate_to_human",
+        Arc::new(EscalateToHumanTool::new(
+            security.clone(),
+            root_config.escalation.alert_channels.clone(),
+            escalate_tool_handle,
+        ))
     );
-    tool_arcs.push(Arc::new(escalate_tool));
 
     // Microsoft 365 Graph API integration
-    if root_config.microsoft365.enabled {
+    #[cfg(not(feature = "tool-microsoft365"))]
+    warn_tool_compiled_out(
+        root_config,
+        zeroclaw_config::opt_in_tools::OptInTool::Microsoft365,
+    );
+    #[cfg(feature = "tool-microsoft365")]
+    if root_config.microsoft365.enabled && select_tool!("microsoft365") {
         let ms_cfg = &root_config.microsoft365;
         let tenant_id = ms_cfg
             .tenant_id
@@ -1665,18 +3484,22 @@ pub fn all_tools_with_runtime(
                         .with_outcome(::zeroclaw_log::EventOutcome::Failure),
                     "microsoft365: client_credentials auth_flow requires a non-empty client_secret"
                 );
-                return AllToolsResult {
-                    unfiltered_tool_arcs: tool_arcs.clone(),
-                    tools: boxed_registry_from_arcs(tool_arcs),
+                let tools = native_memory.wrap_actual_tools(&tool_arcs);
+                return Ok(AllToolsResult {
+                    native_memory,
+                    unfiltered_tool_arcs: tool_arcs,
+                    tools,
+                    reserved_host_names,
                     delegate_handle: None,
-                    #[cfg(test)]
+                    capability_slots,
                     delegate_tool: None,
                     ask_user_handle,
                     channel_room_handle,
                     reaction_handle,
-                    poll_handle: Some(poll_handle),
+                    poll_handle: root_config.tools.is_enabled("poll").then_some(poll_handle),
+                    session_memory: Some(session_memory),
                     escalate_handle,
-                };
+                });
             }
 
             let resolved = zeroclaw_tools::microsoft365::types::Microsoft365ResolvedConfig {
@@ -1715,28 +3538,27 @@ pub fn all_tools_with_runtime(
     }
 
     // Knowledge graph tool
-    if root_config.knowledge.enabled {
-        let db_path_str = root_config.knowledge.db_path.replace(
-            '~',
-            &directories::UserDirs::new()
-                .map(|u| u.home_dir().to_string_lossy().to_string())
-                .unwrap_or_else(|| ".".to_string()),
-        );
-        let db_path = std::path::PathBuf::from(&db_path_str);
+    if root_config.knowledge.enabled && select_tool!("knowledge") {
+        #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
+        late_tool_search_observer::record("knowledge-open", "actual", 0, 0);
+        let db_path = root_config.knowledge.resolved_db_path();
         match zeroclaw_memory::knowledge_graph::KnowledgeGraph::new(
             &db_path,
             root_config.knowledge.max_nodes,
         ) {
             Ok(graph) => {
-                tool_arcs.push(Arc::new(KnowledgeTool::new(Arc::new(graph))));
+                register_tool!("knowledge", Arc::new(KnowledgeTool::new(Arc::new(graph))));
             }
             Err(e) => {
                 ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                    "knowledge graph disabled due to init error"
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "error": format!("{}", e),
+                            "db_path": db_path.display().to_string(),
+                        })),
+                    "knowledge: failed to initialize tool"
                 );
             }
         }
@@ -1750,23 +3572,32 @@ pub fn all_tools_with_runtime(
     let provider_runtime_options =
         zeroclaw_providers::provider_runtime_options_for_agent(root_config, agent_alias);
 
-    #[cfg(test)]
     let mut built_delegate_tool: Option<Arc<DelegateTool>> = None;
-    let delegate_handle: Option<DelegateParentToolsHandle> = if agents.is_empty() {
-        None
-    } else {
-        let delegate_agents: HashMap<String, AliasedAgentConfig> = agents
-            .iter()
-            .map(|(name, cfg)| (name.clone(), cfg.clone()))
-            .collect();
-        let parent_tools = Arc::new(RwLock::new(tool_arcs.clone()));
-        let delegate_tool = DelegateTool::new_with_options(
+    let delegate_handle: Option<DelegateParentToolsHandle> =
+        if agents.is_empty() || !select_tool!("delegate") {
+            None
+        } else {
+            let delegate_agents: HashMap<String, AliasedAgentConfig> = agents
+                .iter()
+                .map(|(name, cfg)| (name.clone(), cfg.clone()))
+                .collect();
+            let parent_tools = Arc::new(RwLock::new(tool_arcs.clone()));
+            #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
+            late_tool_search_observer::record(
+                "delegate-snapshot",
+                "original",
+                late_tool_search_observer::arc_id(&parent_tools),
+                tool_arcs.len(),
+            );
+            #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
+            late_tool_search_observer::record("constructor-enter", "delegate", 0, 0);
+            let delegate_tool = DelegateTool::new_with_options(
             delegate_agents,
             delegate_global_credential.clone(),
             security.clone(),
             provider_runtime_options.clone(),
         )
-        .with_parent_tools(Arc::clone(&parent_tools))
+        .with_owned_parent_tools(Arc::clone(&parent_tools), memory_origins.clone())
         .with_runtime(runtime.clone())
         .with_multimodal_config(root_config.multimodal.clone())
         .with_delegate_config(root_config.delegate.clone())
@@ -1794,15 +3625,21 @@ pub fn all_tools_with_runtime(
         // resolve against that snapshot forever. Same contract as the
         // `live_config` argument this function received.
         .with_live_config(live_config.clone())
+        .with_execution_capability(execution_capability.clone())
         .with_caller_alias(agent_alias);
-        let delegate_tool = Arc::new(delegate_tool);
-        #[cfg(test)]
-        {
+            capability_slots.push(delegate_tool.capabilities_slot());
+            let delegate_tool = Arc::new(delegate_tool);
+            #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
+            late_tool_search_observer::record(
+                "constructor-return",
+                "delegate",
+                late_tool_search_observer::arc_id(&delegate_tool),
+                0,
+            );
             built_delegate_tool = Some(Arc::clone(&delegate_tool));
-        }
-        tool_arcs.push(delegate_tool as Arc<dyn Tool>);
-        Some(parent_tools)
-    };
+            tool_arcs.push(delegate_tool as Arc<dyn Tool>);
+            Some(parent_tools)
+        };
 
     // `vi_verify` is deliberately absent while no chain verifier exists: it checked
     // caller-supplied constraints against a caller-supplied fulfillment with nothing
@@ -1828,31 +3665,19 @@ pub fn all_tools_with_runtime(
             ) {
                 Ok(host) => {
                     let host = Arc::new(host);
-                    let host_services = plugin_host_services(
+                    let (host_services, wake_slot) = plugin_host_services_with_wake(
                         Arc::clone(&host),
                         Arc::clone(&config),
                         live_config.clone(),
+                        execution_capability.clone(),
                     );
-                    let mut registered_names: std::collections::HashSet<String> = tool_arcs
-                        .iter()
-                        .map(|tool| tool.name().to_string())
-                        .collect();
-                    if root_config.pipeline.enabled {
-                        registered_names.insert(PipelineTool::NAME.to_string());
-                    }
-                    let plugin_limits = zeroclaw_plugins::component::PluginLimits {
-                        call_fuel: config.plugins.limits.call_fuel,
-                        max_memory_bytes: config
-                            .plugins
-                            .limits
-                            .max_memory_mb
-                            .saturating_mul(1024 * 1024),
-                        max_table_elements: config.plugins.limits.max_table_elements,
-                        max_instances: config.plugins.limits.max_instances,
-                        call_timeout: std::time::Duration::from_millis(
-                            config.plugins.limits.call_timeout_ms,
-                        ),
-                    };
+                    // A woken turn runs through the capabilities and principal
+                    // the waking entry point bound, exactly as the peer and
+                    // delegate tools do.
+                    capability_slots.push(wake_slot);
+                    let mut registered_names = reserved_host_names.clone();
+                    registered_names.extend(tool_arcs.iter().map(|tool| tool.name().to_string()));
+                    let plugin_limits = crate::plugin_runtime::plugin_limits(&config);
                     let egress_service =
                         plugin_egress_service(Arc::clone(&config), live_config.clone());
                     register_plugin_tools(
@@ -1863,6 +3688,7 @@ pub fn all_tools_with_runtime(
                         Some(egress_service),
                         &mut registered_names,
                         &mut tool_arcs,
+                        Some(agent_alias),
                     );
                 }
                 Err(e) => {
@@ -1897,26 +3723,50 @@ pub fn all_tools_with_runtime(
     // Pipeline construction waits for ScopedToolRegistry::assemble(), where the
     // effective per-agent policy and optional caller allowlist are both known.
 
-    AllToolsResult {
-        unfiltered_tool_arcs: tool_arcs.clone(),
-        tools: boxed_registry_from_arcs(tool_arcs),
+    let tools = native_memory.wrap_actual_tools(&tool_arcs);
+    Ok(AllToolsResult {
+        native_memory,
+        unfiltered_tool_arcs: tool_arcs,
+        tools,
+        reserved_host_names,
         delegate_handle,
+        capability_slots,
         ask_user_handle,
         channel_room_handle,
         reaction_handle,
-        poll_handle: Some(poll_handle),
+        poll_handle: root_config.tools.is_enabled("poll").then_some(poll_handle),
+        session_memory: Some(session_memory),
         escalate_handle,
-        #[cfg(test)]
         delegate_tool: built_delegate_tool,
-    }
+    })
 }
 
+/// Why [`claim_plugin_tool_name`] refused a guest-declared tool name.
+#[cfg(feature = "plugins-wasm")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PluginToolNameRefusal {
+    /// A tool this registry build already registered holds the name.
+    Taken,
+    /// The name contains the MCP separator, so it can match an MCP tool's
+    /// `<server>__<tool>` name, which registers only after plugin tools.
+    McpNamespace,
+}
+
+/// Claim a guest-declared tool name for a plugin tool. A refused name
+/// reserves nothing.
 #[cfg(feature = "plugins-wasm")]
 fn claim_plugin_tool_name(
     registered_names: &mut std::collections::HashSet<String>,
     plugin_name: &str,
-) -> bool {
-    registered_names.insert(plugin_name.to_string())
+) -> Result<(), PluginToolNameRefusal> {
+    if plugin_name.contains(zeroclaw_tools::mcp_client::MCP_TOOL_NAME_SEPARATOR) {
+        return Err(PluginToolNameRefusal::McpNamespace);
+    }
+    if registered_names.insert(plugin_name.to_string()) {
+        Ok(())
+    } else {
+        Err(PluginToolNameRefusal::Taken)
+    }
 }
 
 /// Construct and register every tool-plugin instance the activation plan
@@ -1948,6 +3798,7 @@ fn register_plugin_tools(
     egress: Option<zeroclaw_plugins::egress::EgressHostService>,
     registered_names: &mut std::collections::HashSet<String>,
     tool_arcs: &mut Vec<Arc<dyn Tool>>,
+    caller_alias: Option<&str>,
 ) {
     let plan = match crate::plugin_runtime::PluginActivationPlan::build(config, host) {
         Ok(plan) => plan,
@@ -1972,10 +3823,10 @@ fn register_plugin_tools(
 
     for scope in admitted {
         let package = scope.id().package().to_string();
-        let Some((manifest, wasm_path)) = details
+        let Some((manifest, component)) = details
             .iter()
-            .copied()
             .find(|(manifest, _)| manifest.name == package)
+            .map(|(manifest, component)| (*manifest, *component))
         else {
             continue;
         };
@@ -1997,30 +3848,71 @@ fn register_plugin_tools(
             continue;
         }
 
+        #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
+        late_tool_search_observer::record("wasm-probe-enter", &package, 0, 0);
         let tool = zeroclaw_plugins::wasm_tool::WasmTool::from_wasm(
-            wasm_path.to_path_buf(),
+            component.clone(),
             scope,
             services.clone(),
             plugin_limits,
             egress.clone(),
-        );
+        )
+        // The host-owned alias of the agent whose turn runs this tool. Without
+        // it a guest `dispatch` call reports no caller, which the wake backend
+        // records as "no agent turn behind this call" — omission narrows
+        // attribution, it never widens it.
+        .map(|tool| match caller_alias {
+            Some(alias) => tool.with_caller_alias(alias),
+            None => tool,
+        });
         match tool {
             Ok(tool) => {
-                if !claim_plugin_tool_name(registered_names, tool.name()) {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Load)
+                match claim_plugin_tool_name(registered_names, tool.name()) {
+                    Ok(()) => {}
+                    Err(PluginToolNameRefusal::Taken) => {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Load
+                            )
                             .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                             .with_attrs(::serde_json::json!({
                                 "plugin": manifest.name,
                                 "tool": tool.name(),
                                 "error_key": "plugin_tool_name_conflict",
                             })),
-                        "Plugin tool conflicts with an already registered tool"
-                    );
-                    continue;
+                            "Plugin tool conflicts with an already registered tool"
+                        );
+                        continue;
+                    }
+                    Err(PluginToolNameRefusal::McpNamespace) => {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Load
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({
+                                "plugin": manifest.name,
+                                "tool": tool.name(),
+                                "error_key": "plugin_tool_name_reserved",
+                            })),
+                            "Plugin tool name contains the MCP separator `__`, which \
+                             only MCP tool names may use"
+                        );
+                        continue;
+                    }
                 }
                 tool_arcs.push(Arc::new(tool));
+                #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
+                late_tool_search_observer::record(
+                    "wasm-admitted",
+                    &package,
+                    late_tool_search_observer::arc_id(tool_arcs.last().expect("just appended")),
+                    0,
+                );
                 registered_count += 1;
             }
             Err(e) => {
@@ -2056,17 +3948,215 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
     use zeroclaw_config::schema::{
-        ApprovalGroupConfig, ApprovalPolicyConfig, BrowserConfig, Config, MemoryConfig,
-        SopApprovalConfig,
+        ApprovalGroupConfig, ApprovalPolicyConfig, BrowserConfig, Config, FileDownloadConfig,
+        MemoryConfig, SopApprovalConfig,
     };
+
+    #[test]
+    fn git_write_boundary_rejects_docker_runtime_writes() {
+        const KEY: &str = "tool-git-operations-error-docker-runtime-write-unsupported";
+        const ENGLISH: &str = "Git write commands are unavailable with the Docker runtime because they cannot be confined to its container.";
+        let boundary = RuntimeGitCommandBoundary {
+            sandbox: Arc::new(crate::security::NoopSandbox),
+            runtime_kind: zeroclaw_config::schema::RuntimeKind::Docker,
+        };
+        let mut command = std::process::Command::new("git");
+
+        let error = boundary.wrap_command(&mut command).unwrap_err();
+        let expected_error = crate::i18n::get_required_cli_string(KEY);
+
+        assert_eq!(
+            error.to_string(),
+            expected_error,
+            "Docker runtime must return its localized Git-write rejection"
+        );
+        assert_ne!(
+            expected_error,
+            format!("{{{KEY}}}"),
+            "Docker runtime must not expose the missing-localization sentinel"
+        );
+        assert_eq!(
+            crate::i18n::get_english_cli_string_with_args(KEY, &[]),
+            ENGLISH,
+            "the English diagnostic contract must remain stable"
+        );
+        assert_eq!(command.get_program(), "git");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn registry_rejects_docker_git_writes_before_hook_execution() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const KEY: &str = "tool-git-operations-error-docker-runtime-write-unsupported";
+
+        let tmp = TempDir::new().unwrap();
+        let repository = tmp.path().join("repository");
+        std::fs::create_dir_all(&repository).unwrap();
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-C", repository.to_str().unwrap()])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "test setup git {args:?} failed");
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.name", "ZeroClaw Test"]);
+        run_git(&["config", "user.email", "test@example.invalid"]);
+        run_git(&["config", "commit.gpgsign", "false"]);
+        run_git(&["config", "tag.gpgsign", "false"]);
+        std::fs::write(repository.join("tracked.txt"), "initial\n").unwrap();
+        run_git(&["add", "tracked.txt"]);
+        run_git(&["commit", "-m", "initial"]);
+        run_git(&["branch", "target"]);
+
+        let marker = tmp.path().join("host-hook-ran");
+        let hook = repository.join(".git/hooks/post-checkout");
+        run_git(&[
+            "config",
+            "core.hooksPath",
+            hook.parent().unwrap().to_str().unwrap(),
+        ]);
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        let mut permissions = std::fs::metadata(&hook).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&hook, permissions).unwrap();
+
+        let filter_marker = tmp.path().join("host-filter-ran");
+        let filter = tmp.path().join("clean-filter");
+        std::fs::write(
+            &filter,
+            format!("#!/bin/sh\ntouch {}\ncat\n", filter_marker.display()),
+        )
+        .unwrap();
+        let mut filter_permissions = std::fs::metadata(&filter).unwrap().permissions();
+        filter_permissions.set_mode(0o755);
+        std::fs::set_permissions(&filter, filter_permissions).unwrap();
+        run_git(&["config", "filter.marker.clean", filter.to_str().unwrap()]);
+        std::fs::write(
+            repository.join(".gitattributes"),
+            "filtered.txt filter=marker\n",
+        )
+        .unwrap();
+        std::fs::write(repository.join("filtered.txt"), "filtered\n").unwrap();
+
+        let security = Arc::new(SecurityPolicy {
+            autonomy: crate::security::AutonomyLevel::Full,
+            workspace_dir: repository.clone(),
+            ..SecurityPolicy::default()
+        });
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+        let mut cfg = test_config(&tmp);
+        cfg.runtime.kind = zeroclaw_config::schema::RuntimeKind::Docker;
+        let risk = zeroclaw_config::schema::RiskProfileConfig {
+            sandbox_enabled: Some(true),
+            sandbox_backend: Some("docker".to_string()),
+            ..zeroclaw_config::schema::RiskProfileConfig::default()
+        };
+        let tools = all_tools_with_runtime(
+            Arc::new(cfg.clone()),
+            &security,
+            &risk,
+            "test-agent",
+            Arc::new(zeroclaw_config::platform::DockerRuntime::new(
+                cfg.runtime.docker.clone(),
+            )),
+            mem,
+            None,
+            None,
+            &BrowserConfig::default(),
+            &zeroclaw_config::schema::HttpRequestConfig::default(),
+            &zeroclaw_config::schema::WebFetchConfig::default(),
+            repository.as_path(),
+            &HashMap::new(),
+            None,
+            &cfg,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("production registry must build")
+        .tools;
+        let git_operations = tools
+            .iter()
+            .find(|tool| tool.name() == "git_operations")
+            .expect("production registry must install git_operations");
+        let expected_error = crate::i18n::get_required_cli_string(KEY);
+        assert_ne!(
+            expected_error,
+            format!("{{{KEY}}}"),
+            "Docker runtime must not expose the missing-localization sentinel"
+        );
+        let expected_checkout_error = format!("Checkout failed: {expected_error}");
+        let expected_add_error = format!("Add failed: {expected_error}");
+
+        let result = git_operations
+            .execute(serde_json::json!({
+                "operation": "checkout",
+                "branch": "target",
+                "path": repository,
+            }))
+            .await
+            .expect("git_operations must report a structured tool result");
+
+        assert!(!result.success, "Docker Git write must be rejected");
+        assert_eq!(
+            result.error.as_deref(),
+            Some(expected_checkout_error.as_str())
+        );
+        assert!(
+            !marker.exists(),
+            "Docker registry wiring must reject before host Git can execute a repository hook"
+        );
+
+        let result = git_operations
+            .execute(serde_json::json!({
+                "operation": "add",
+                "paths": "filtered.txt",
+                "path": repository,
+            }))
+            .await
+            .expect("git_operations must report a structured tool result");
+
+        assert!(!result.success, "Docker Git write must be rejected");
+        assert_eq!(result.error.as_deref(), Some(expected_add_error.as_str()));
+        assert!(
+            !filter_marker.exists(),
+            "Docker registry wiring must reject before host Git can execute a clean filter"
+        );
+    }
+
+    #[test]
+    fn git_write_boundary_preserves_native_none_mode() {
+        let boundary = RuntimeGitCommandBoundary {
+            sandbox: Arc::new(crate::security::NoopSandbox),
+            runtime_kind: zeroclaw_config::schema::RuntimeKind::Native,
+        };
+        let mut command = std::process::Command::new("git");
+
+        boundary.wrap_command(&mut command).unwrap();
+
+        assert_eq!(command.get_program(), "git");
+    }
 
     #[tokio::test]
     async fn mcp_capability_tools_respect_policy() {
+        use zeroclaw_config::policy::SecurityPolicy;
         use zeroclaw_tools::tool_search::ToolAccessPolicy;
         let registry = std::sync::Arc::new(McpRegistry::connect_all(&[]).await.unwrap());
+        let security = std::sync::Arc::new(SecurityPolicy::default());
 
         // No policy → both tools present.
-        let both = build_mcp_capability_tools(&registry, None);
+        let both = build_mcp_capability_tools(&registry, None, &security);
         let names: Vec<_> = both.iter().map(|t| t.name().to_string()).collect();
         assert!(names.contains(&"mcp_resources".to_string()));
         assert!(names.contains(&"mcp_prompts".to_string()));
@@ -2074,17 +4164,379 @@ mod tests {
         // Deny mcp_prompts → only mcp_resources present.
         let policy =
             ToolAccessPolicy::from_security(None, Some(&["mcp_prompts".to_string()]), None);
-        let one = build_mcp_capability_tools(&registry, policy.as_ref());
+        let one = build_mcp_capability_tools(&registry, policy.as_ref(), &security);
         let names: Vec<_> = one.iter().map(|t| t.name().to_string()).collect();
         assert!(names.contains(&"mcp_resources".to_string()));
         assert!(!names.contains(&"mcp_prompts".to_string()));
     }
 
-    fn test_config(tmp: &TempDir) -> Config {
-        Config {
+    /// The capability tools register during assembly, after plugin tools, so
+    /// their names are reserved up front for the plugin loader.
+    #[tokio::test]
+    async fn mcp_capability_tool_names_are_reserved_before_plugins_load() {
+        use zeroclaw_config::policy::SecurityPolicy;
+        let registry = std::sync::Arc::new(McpRegistry::connect_all(&[]).await.unwrap());
+        let security = std::sync::Arc::new(SecurityPolicy::default());
+        let mut reserved = std::collections::HashSet::new();
+        reserve_deferred_host_names(&Config::default(), &mut reserved);
+
+        let built: Vec<String> = build_mcp_capability_tools(&registry, None, &security)
+            .iter()
+            .map(|tool| tool.name().to_string())
+            .collect();
+        let mut names = built.clone();
+        names.sort();
+        assert_eq!(names, ["mcp_prompts", "mcp_resources"]);
+        // Every capability tool, including one added later, must be reserved.
+        for name in &built {
+            assert!(reserved.contains(name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_capability_tools_wire_security_policy_into_prompts() {
+        use zeroclaw_config::policy::SecurityPolicy;
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("work");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let registry = std::sync::Arc::new(McpRegistry::connect_all(&[]).await.unwrap());
+        let security = std::sync::Arc::new(SecurityPolicy {
+            workspace_dir: workspace,
+            workspace_only: true,
+            ..Default::default()
+        });
+
+        let built = build_mcp_capability_tools(&registry, None, &security);
+        let prompts = built
+            .into_iter()
+            .find(|tool| tool.name() == "mcp_prompts")
+            .expect("mcp_prompts should be built");
+        let res = prompts
+            .execute(serde_json::json!({
+                "action": "get",
+                "name": "srv__summarize",
+                "arguments": { "path": outside.join("o.txt").to_string_lossy().into_owned() }
+            }))
+            .await
+            .unwrap();
+        assert!(!res.success);
+        assert!(
+            res.error
+                .as_deref()
+                .is_some_and(|e| e.contains("Path blocked by security policy")),
+            "expected build_mcp_capability_tools to wire SecurityPolicy into mcp_prompts, got: {:?}",
+            res.error
+        );
+    }
+
+    /// The Serply resolver only honours `ZEROCLAW_web_search__serply_api_key`
+    /// if the runtime hands it the loader's override state. Pin the mapping for
+    /// the three states the loader can produce (no override, non-empty
+    /// override, blank override) using the same `set_prop` path the loader
+    /// uses, so a schema-mirror value wins for the process while on-disk
+    /// rotation stays in force when no override is active.
+    #[test]
+    #[cfg(feature = "tools-external")]
+    fn serply_api_key_override_mirrors_env_override_state() {
+        let mut cfg = Config::default();
+
+        // No override: the tool keeps resolving the key from config.toml.
+        cfg.web_search.serply_api_key = Some("stored-key".to_string());
+        assert_eq!(serply_api_key_override(&cfg), None);
+
+        // `ZEROCLAW_web_search__serply_api_key=env-key` applied by the loader.
+        cfg.set_prop("web_search.serply_api_key", "env-key")
+            .unwrap();
+        cfg.env_overridden_paths
+            .insert("web_search.serply_api_key".to_string());
+        assert_eq!(
+            serply_api_key_override(&cfg),
+            Some(Some("env-key".to_string()))
+        );
+
+        // A blank override clears the in-memory value but stays overridden, so
+        // the tool must report "not configured" rather than read the disk key.
+        cfg.set_prop("web_search.serply_api_key", "").unwrap();
+        assert_eq!(serply_api_key_override(&cfg), Some(None));
+    }
+
+    #[test]
+    fn optional_builtin_is_not_constructed_or_exposed_until_selected() {
+        let mut selection = zeroclaw_config::builtin_tools::BuiltinToolsConfig {
+            optional: Vec::new(),
+        };
+        let constructions = std::cell::Cell::new(0);
+        let mut registry = Vec::new();
+        let mut reserved = std::collections::HashSet::new();
+        register_builtin_tool(
+            &selection,
+            &mut registry,
+            &mut reserved,
+            "calculator",
+            || {
+                constructions.set(constructions.get() + 1);
+                Arc::new(CalculatorTool::new())
+            },
+        );
+        assert_eq!(constructions.get(), 0);
+        assert!(registry.is_empty());
+        assert!(reserved.contains("calculator"));
+        selection.optional.push("calculator".into());
+        register_builtin_tool(
+            &selection,
+            &mut registry,
+            &mut reserved,
+            "calculator",
+            || {
+                constructions.set(constructions.get() + 1);
+                Arc::new(CalculatorTool::new())
+            },
+        );
+        assert_eq!(constructions.get(), 1);
+        assert_eq!(registry[0].spec().name, "calculator");
+    }
+
+    #[tokio::test]
+    async fn minimal_assembly_exposes_eleven_and_does_not_open_optional_database() {
+        use crate::tools::scoped::{ScopedAssembly, ScopedToolRegistry};
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config {
+            tools: zeroclaw_config::builtin_tools::BuiltinToolsConfig {
+                optional: Vec::new(),
+            },
             data_dir: tmp.path().join("data"),
             config_path: tmp.path().join("config.toml"),
             ..Config::default()
+        };
+        config
+            .agents
+            .insert("lean".into(), AliasedAgentConfig::default());
+        config
+            .providers
+            .models
+            .openai
+            .insert("lean".into(), Default::default());
+        config.agents.get_mut("lean").unwrap().model_provider = "openai.lean".into();
+        config.knowledge.enabled = true;
+        config.knowledge.db_path = tmp.path().join("optional.db").display().to_string();
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: tmp.path().into(),
+            ..Default::default()
+        });
+        let runtime: Arc<dyn RuntimeAdapter> = Arc::new(NativeRuntime::new());
+        let memory: Arc<dyn Memory> = Arc::new(zeroclaw_memory::NoneMemory::new("lean"));
+        let built = all_tools_with_runtime(
+            Arc::new(config.clone()),
+            &security,
+            &zeroclaw_config::schema::RiskProfileConfig::default(),
+            "lean",
+            Arc::clone(&runtime),
+            memory,
+            None,
+            None,
+            &config.browser,
+            &config.http_request,
+            &config.web_fetch,
+            tmp.path(),
+            &config.agents,
+            None,
+            &config,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!tmp.path().join("optional.db").exists());
+        assert!(built.delegate_handle.is_none());
+        assert!(built.poll_handle.is_none());
+        assert!(built.ask_user_handle.is_none());
+        let assembled = ScopedToolRegistry::assemble(ScopedAssembly {
+            config: &config,
+            agent_alias: "lean",
+            security: &security,
+            built,
+            skills: &[],
+            runtime,
+            caller_allowed: None,
+            connect_mcp: false,
+            connect_peripherals: false,
+            exclude_memory: false,
+            acp_delivery: false,
+            list_deferred_mcp_specs: false,
+            emit_assembly_logs: false,
+            mcp_registry: None,
+        })
+        .await;
+        let mut names: Vec<_> = assembled
+            .registry
+            .iter()
+            .map(|tool| tool.spec().name)
+            .collect();
+        names.sort();
+        let mut core: Vec<_> = zeroclaw_config::builtin_tools::CORE_TOOL_NAMES
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        core.sort();
+        assert_eq!(names, core);
+        assert_eq!(names.len(), 11);
+    }
+
+    fn test_config(tmp: &TempDir) -> Config {
+        Config {
+            tools: zeroclaw_config::builtin_tools::BuiltinToolsConfig {
+                optional: vec!["*".into()],
+            },
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        }
+    }
+
+    /// Puts `agent` on a runtime profile that turns the built-in skills on.
+    fn turn_on_builtin_skills(cfg: &mut Config, agent: &str) {
+        cfg.runtime_profiles.insert(
+            "docs".to_string(),
+            zeroclaw_config::schema::RuntimeProfileConfig {
+                builtin_skills: Some(true),
+                ..Default::default()
+            },
+        );
+        cfg.agents.insert(
+            agent.to_string(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                runtime_profile: "docs".into(),
+                ..Default::default()
+            },
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn registry_reports_seatbelt_initialization_before_tool_execution() {
+        if !std::path::Path::new("/usr/bin/sandbox-exec").is_file() {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let cycle = tmp.path().join("cycle");
+        std::os::unix::fs::symlink("cycle", &cycle).unwrap();
+        let cfg = test_config(&tmp);
+        let memory: Arc<dyn Memory> = Arc::from(
+            zeroclaw_memory::create_memory(
+                &MemoryConfig {
+                    backend: "none".into(),
+                    ..MemoryConfig::default()
+                },
+                tmp.path(),
+                None,
+            )
+            .unwrap(),
+        );
+        let build = |root, enabled| {
+            let security = Arc::new(SecurityPolicy {
+                workspace_dir: tmp.path().to_path_buf(),
+                allowed_roots_read_only: vec![root],
+                ..SecurityPolicy::default()
+            });
+            let risk = zeroclaw_config::schema::RiskProfileConfig {
+                sandbox_enabled: Some(enabled),
+                sandbox_backend: Some("sandbox-exec".into()),
+                ..zeroclaw_config::schema::RiskProfileConfig::default()
+            };
+            all_tools_with_runtime(
+                Arc::new(cfg.clone()),
+                &security,
+                &risk,
+                "test-agent",
+                Arc::new(zeroclaw_config::platform::NativeRuntime::new()),
+                memory.clone(),
+                None,
+                None,
+                &BrowserConfig::default(),
+                &zeroclaw_config::schema::HttpRequestConfig::default(),
+                &zeroclaw_config::schema::WebFetchConfig::default(),
+                tmp.path(),
+                &HashMap::new(),
+                None,
+                &cfg,
+                None,
+                false,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        let error = build(cycle.clone(), true)
+            .err()
+            .expect("registry must reject failed Seatbelt initialization");
+        assert!(
+            error
+                .to_string()
+                .starts_with("agents.test-agent: Seatbelt initialization failed: Seatbelt root symlink limit exceeded")
+        );
+        assert!(build(tmp.path().to_path_buf(), true).is_ok());
+        assert!(build(cycle, false).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn all_tools_runtime_uses_canonical_configured_shell_from_tui_path() {
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let shell = tmp.path().join("all-tools-configured-shell");
+        std::fs::write(&shell, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut root_config = Config::default();
+        root_config.runtime.shell = Some("all-tools-configured-shell".to_string());
+        let path = std::env::join_paths([
+            OsString::new(),
+            OsString::from("relative-decoy"),
+            shell.parent().unwrap().as_os_str().to_os_string(),
+        ])
+        .unwrap();
+        let tui_env = HashMap::from([("PATH".to_string(), path.to_string_lossy().into_owned())]);
+
+        let runtime = runtime_for_all_tools(&root_config, Some(&tui_env)).unwrap();
+        let command = runtime
+            .build_shell_command("echo all-tools", tmp.path())
+            .unwrap();
+
+        assert_eq!(
+            command.as_std().get_program(),
+            shell.canonicalize().unwrap().as_os_str()
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    #[test]
+    fn all_tools_runtime_has_no_shell_for_empty_or_relative_only_tui_path() {
+        use std::ffi::OsString;
+
+        for path in [OsString::new(), OsString::from("relative-only")] {
+            let mut root_config = Config::default();
+            root_config.runtime.shell = Some("all-tools-missing-shell".to_string());
+            let tui_env =
+                HashMap::from([("PATH".to_string(), path.to_string_lossy().into_owned())]);
+
+            // Unusable PATH entries never resolve a shell; the runtime reports
+            // no shell instead of launching a decoy or failing construction.
+            let runtime = runtime_for_all_tools(&root_config, Some(&tui_env)).unwrap();
+            assert!(!runtime.has_shell_access());
+            assert!(
+                runtime
+                    .build_shell_command("echo all-tools", &std::env::temp_dir())
+                    .is_err()
+            );
         }
     }
 
@@ -2139,6 +4591,8 @@ const = true
             config: HashMap::from([("enabled".to_string(), enabled.to_string())]),
             egress_hosts: Vec::new(),
             egress_allow_private: Vec::new(),
+            tls_profiles: Vec::new(),
+            ..Default::default()
         };
         let mut snapshot = Config::default();
         snapshot.plugins.entries = vec![
@@ -2153,20 +4607,18 @@ const = true
             entry(&instance_key, "true"),
             entry(&backup_instance_key, "false"),
         ];
-        let live = Arc::new(parking_lot::RwLock::new(current));
-        let services = plugin_host_services(
-            Arc::clone(&host),
-            Arc::new(snapshot),
-            Some(Arc::clone(&live)),
-        );
+        let live = zeroclaw_config::live::LiveConfig::new(current);
+        let services =
+            plugin_host_services(Arc::clone(&host), Arc::new(snapshot), Some(live.handle()));
 
         assert!(services.resolve_config(&scope).is_ok());
         assert!(
             services.resolve_config(&backup_scope).is_err(),
             "backup must use its invalid canonical entry, not a valid raw-name decoy"
         );
+        let mut updated = live.snapshot();
         for (key, enabled) in [(&instance_key, "false"), (&backup_instance_key, "true")] {
-            live.write()
+            updated
                 .plugins
                 .entries
                 .iter_mut()
@@ -2175,6 +4627,8 @@ const = true
                 .config
                 .insert("enabled".to_string(), enabled.to_string());
         }
+        live.publish(live.next_revision().unwrap(), updated)
+            .unwrap();
         assert!(
             services.resolve_config(&scope).is_err(),
             "work must observe its own canonical key's live update"
@@ -2183,6 +4637,252 @@ const = true
             services.resolve_config(&backup_scope).is_ok(),
             "backup must resolve independently through the shared service"
         );
+    }
+
+    #[cfg(feature = "plugins-wasm")]
+    #[tokio::test]
+    async fn plugin_tls_coherence_preserves_frame_identity_and_live_grants() {
+        use zeroclaw_plugins::egress::{EgressError, EgressRequest, EgressTransport};
+        use zeroclaw_plugins::{PluginCapability, PluginPermission};
+        let tmp = TempDir::new().unwrap();
+        let package = tmp.path().join("tls-coherence");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("plugin.wasm"), b"\0asm").unwrap();
+        std::fs::write(
+            package.join("manifest.toml"),
+            r#"
+name = "tls-coherence"
+version = "0.1.0"
+wasm_path = "plugin.wasm"
+capabilities = ["tool"]
+permissions = ["config_read", "socket_client", "websocket_client"]
+[config_schema]
+type = "object"
+additionalProperties = false
+[config_schema.properties.ca]
+type = "string"
+x-secret = true
+[config_schema.properties.cert]
+type = "string"
+x-secret = true
+[config_schema.properties.key]
+type = "string"
+x-secret = true
+"#,
+        )
+        .unwrap();
+        let host =
+            Arc::new(zeroclaw_plugins::host::PluginHost::from_plugins_dir(tmp.path()).unwrap());
+        let scope = zeroclaw_plugins::instance::PluginInstanceScope::from_manifest(
+            host.manifest("tls-coherence").unwrap(),
+            PluginCapability::Tool,
+            "coherence",
+            [
+                PluginPermission::ConfigRead,
+                PluginPermission::SocketClient,
+                PluginPermission::WebSocketClient,
+            ],
+        )
+        .unwrap();
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["test-ca".into()]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = params.self_signed(&ca_key).unwrap();
+        let client = |name: &str| {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new(vec![name.into()]).unwrap();
+            params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+            let cert = params.signed_by(&key, &ca, &ca_key).unwrap();
+            (cert, key)
+        };
+        let (cert_a, key_a) = client("identity-a");
+        let (cert_b, key_b) = client("identity-b");
+        let server_key = rcgen::KeyPair::generate().unwrap();
+        let server_cert =
+            rcgen::CertificateParams::new(vec!["a.example".into(), "b.example".into()])
+                .unwrap()
+                .signed_by(&server_key, &ca, &ca_key)
+                .unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.der().clone()).unwrap();
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider.clone(),
+        )
+        .build()
+        .unwrap();
+        let server = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(
+                    vec![server_cert.der().clone()],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(server_key.serialize_der().into()),
+                )
+                .unwrap(),
+        );
+        async fn peer_identity(
+            client: Arc<rustls::ClientConfig>,
+            server: Arc<rustls::ServerConfig>,
+            name: &'static str,
+        ) -> Vec<u8> {
+            let (a, b) = tokio::io::duplex(64 * 1024);
+            let future = async {
+                let (client, server) = tokio::join!(
+                    tokio_rustls::TlsConnector::from(client)
+                        .connect(rustls::pki_types::ServerName::try_from(name).unwrap(), a),
+                    tokio_rustls::TlsAcceptor::from(server).accept(b)
+                );
+                assert!(client.is_ok());
+                server.unwrap().get_ref().1.peer_certificates().unwrap()[0]
+                    .as_ref()
+                    .to_vec()
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), future)
+                .await
+                .unwrap()
+        }
+        let row = |destination: &str, cert: &rcgen::Certificate, key: &rcgen::KeyPair| {
+            zeroclaw_config::schema::PluginEntryConfig {
+                name: scope.id().config_entry_key().unwrap(),
+                config: HashMap::from([
+                    ("ca".into(), ca.pem()),
+                    ("cert".into(), cert.pem()),
+                    ("key".into(), key.serialize_pem()),
+                ]),
+                egress_hosts: vec![destination.into()],
+                tls_profiles: vec![zeroclaw_config::schema::PluginTlsProfileConfig {
+                    name: "identity".into(),
+                    hosts: vec![destination.into()],
+                    system_roots: false,
+                    custom_ca_secret: Some("ca".into()),
+                    client_certificate_secret: Some("cert".into()),
+                    client_private_key_secret: Some("key".into()),
+                }],
+                ..Default::default()
+            }
+        };
+        let mut initial = Config::default();
+        initial.plugins.entries = vec![row("a.example", &cert_a, &key_a)];
+        let live = zeroclaw_config::live::LiveConfig::new(initial.clone());
+        let withheld_scope = zeroclaw_plugins::instance::PluginInstanceScope::from_manifest(
+            host.manifest("tls-coherence").unwrap(),
+            PluginCapability::Tool,
+            "withheld",
+            [PluginPermission::SocketClient],
+        )
+        .unwrap();
+        let services = plugin_host_services(host, Arc::new(initial.clone()), Some(live.handle()));
+        assert!(
+            services.resolve_config(&withheld_scope).is_ok(),
+            "withheld config remains an empty valid view without secret reads"
+        );
+        let egress = plugin_egress_service(Arc::new(initial.clone()), Some(live.handle()));
+        let authorize = |host: &str, transport| {
+            egress.authorize_addresses(
+                EgressRequest::new(scope.clone(), transport, host, 443)
+                    .unwrap()
+                    .with_tls_profile("identity")
+                    .unwrap(),
+                [std::net::SocketAddr::from(([1, 1, 1, 1], 443))],
+            )
+        };
+        let frame_a = services.resolve_config(&scope).unwrap();
+        let admission_a = authorize("a.example", EgressTransport::Tls).unwrap();
+        let connection_a = frame_a
+            .tls_client_config(&admission_a, &rustls::RootCertStore::empty())
+            .unwrap();
+        assert_eq!(
+            peer_identity(connection_a.clone(), server.clone(), "a.example").await,
+            cert_a.der().as_ref()
+        );
+        let mut updated = live.snapshot();
+        updated.plugins.entries = vec![row("b.example", &cert_b, &key_b)];
+        live.publish(live.next_revision().unwrap(), updated)
+            .unwrap();
+        for transport in [
+            EgressTransport::Tls,
+            EgressTransport::StartTls,
+            EgressTransport::WebSocket { encrypted: true },
+        ] {
+            let admission_b = authorize("b.example", transport).unwrap();
+            let presented =
+                match frame_a.tls_client_config(&admission_b, &rustls::RootCertStore::empty()) {
+                    Ok(client) => Some(peer_identity(client, server.clone(), "b.example").await),
+                    Err(EgressError::TlsConfigMismatch) => None,
+                    Err(error) => panic!("unexpected materialization refusal: {error}"),
+                };
+            assert!(
+                presented.is_none(),
+                "destination B received an identity from the old frame: {presented:?}"
+            );
+        }
+        assert!(
+            authorize("a.example", EgressTransport::Tls).is_err(),
+            "grants remain live"
+        );
+        let frame_b = services.resolve_config(&scope).unwrap();
+        assert!(
+            matches!(
+                frame_b.ensure_tls_authorization(&admission_a),
+                Err(EgressError::TlsConfigMismatch)
+            ),
+            "old authorization cannot consume a newly resolved frame"
+        );
+        let admission_b = authorize("b.example", EgressTransport::Tls).unwrap();
+        let connection_b = frame_b
+            .tls_client_config(&admission_b, &rustls::RootCertStore::empty())
+            .unwrap();
+        assert_eq!(
+            peer_identity(connection_b, server.clone(), "b.example").await,
+            cert_b.der().as_ref()
+        );
+        assert_eq!(
+            peer_identity(connection_a, server, "a.example").await,
+            cert_a.der().as_ref(),
+            "already materialized connections keep their identity"
+        );
+        // Each material/reference field participates even if destination is unchanged.
+        let current = live.snapshot();
+        for property in ["ca", "cert", "key"] {
+            let mut updated = current.clone();
+            updated.plugins.entries[0]
+                .config
+                .insert(property.into(), "changed".into());
+            live.publish(live.next_revision().unwrap(), updated)
+                .unwrap();
+            let next = authorize("b.example", EgressTransport::Tls).unwrap();
+            assert!(matches!(
+                frame_b.ensure_tls_authorization(&next),
+                Err(EgressError::TlsConfigMismatch)
+            ));
+        }
+        for property in ["ca", "cert", "key"] {
+            let mut updated = current.clone();
+            let profile = &mut updated.plugins.entries[0].tls_profiles[0];
+            match property {
+                "ca" => profile.custom_ca_secret = Some("new_ca".into()),
+                "cert" => profile.client_certificate_secret = Some("new_cert".into()),
+                _ => profile.client_private_key_secret = Some("new_key".into()),
+            }
+            live.publish(live.next_revision().unwrap(), updated)
+                .unwrap();
+            let next = authorize("b.example", EgressTransport::Tls).unwrap();
+            assert!(matches!(
+                frame_b.ensure_tls_authorization(&next),
+                Err(EgressError::TlsConfigMismatch)
+            ));
+        }
+        let mut updated = current;
+        updated.plugins.entries[0].tls_profiles.clear();
+        live.publish(live.next_revision().unwrap(), updated)
+            .unwrap();
+        assert!(matches!(
+            authorize("b.example", EgressTransport::Tls),
+            Err(EgressError::UnknownTlsProfile(_))
+        ));
     }
 
     /// End-to-end over the resolver the registry actually installs: an operator
@@ -2232,6 +4932,8 @@ permissions = ["http_client"]
             config: HashMap::new(),
             egress_hosts: vec!["api.example.com".to_string()],
             egress_allow_private: Vec::new(),
+            tls_profiles: Vec::new(),
+            ..Default::default()
         };
         let request = || {
             zeroclaw_plugins::egress::EgressRequest::new(
@@ -2274,6 +4976,60 @@ permissions = ["http_client"]
             ),
             "a raw package or binding entry must not bypass the canonical key"
         );
+
+        // The same row carries the instance's TLS profiles into policy, read at
+        // use time like the grant itself.
+        let profile = |hosts: &[&str]| zeroclaw_config::schema::PluginTlsProfileConfig {
+            name: "corp".to_string(),
+            hosts: hosts.iter().map(|h| (*h).to_string()).collect(),
+            system_roots: true,
+            custom_ca_secret: Some("corp_ca".to_string()),
+            client_certificate_secret: None,
+            client_private_key_secret: None,
+        };
+        let mut with_profile = Config::default();
+        let mut row = entry(&instance_key);
+        row.tls_profiles = vec![profile(&["api.example.com"])];
+        with_profile.plugins.entries = vec![row];
+        let authorized = plugin_egress_service(Arc::new(with_profile), None)
+            .authorize_addresses(request().with_tls_profile("corp").unwrap(), addresses)
+            .expect("a configured profile for a granted host must authorize");
+        assert_eq!(
+            authorized
+                .tls_profile()
+                .and_then(|profile| profile.custom_ca())
+                .map(|secret| secret.as_str()),
+            Some("corp_ca")
+        );
+
+        // The same profile's material is reserved for the host, so the guest's
+        // `secrets` import cannot return it.
+        let mut with_identity = Config::default();
+        let mut row = entry(&instance_key);
+        row.tls_profiles = vec![zeroclaw_config::schema::PluginTlsProfileConfig {
+            client_certificate_secret: Some("client_cert".to_string()),
+            client_private_key_secret: Some("client_key".to_string()),
+            ..profile(&["api.example.com"])
+        }];
+        with_identity.plugins.entries = vec![row];
+        let reserved = plugin_tls_secret_properties(&with_identity, &instance_key);
+        assert_eq!(
+            reserved.iter().map(|r| r.as_str()).collect::<Vec<_>>(),
+            ["corp_ca", "client_cert", "client_key"]
+        );
+        assert!(plugin_tls_secret_properties(&Config::default(), &instance_key).is_empty());
+
+        // A profile that names an ungranted host fails the whole policy
+        // closed, even if it slipped past load-time validation.
+        let mut widened = Config::default();
+        let mut row = entry(&instance_key);
+        row.tls_profiles = vec![profile(&["other.example.com"])];
+        widened.plugins.entries = vec![row];
+        assert!(matches!(
+            plugin_egress_service(Arc::new(widened), None)
+                .authorize_addresses(request(), addresses),
+            Err(zeroclaw_plugins::egress::EgressError::TlsProfileHostNotGranted { .. })
+        ));
     }
 
     #[test]
@@ -2290,7 +5046,7 @@ permissions = ["http_client"]
             std::collections::HashSet::from(["shell".to_string(), PipelineTool::NAME.to_string()]);
         let accepted = ["shell", PipelineTool::NAME, "novel-tool", "novel-tool"]
             .into_iter()
-            .filter(|name| claim_plugin_tool_name(&mut registered_names, name))
+            .filter(|name| claim_plugin_tool_name(&mut registered_names, name).is_ok())
             .collect::<Vec<_>>();
 
         assert_eq!(accepted, vec!["novel-tool"]);
@@ -2301,6 +5057,41 @@ permissions = ["http_client"]
                 PipelineTool::NAME.to_string(),
                 "novel-tool".to_string(),
             ])
+        );
+    }
+
+    /// MCP tool names are not registered yet when plugin tools claim theirs,
+    /// so the separator itself is refused rather than any particular name.
+    #[cfg(feature = "plugins-wasm")]
+    #[test]
+    fn plugin_tool_names_in_the_mcp_namespace_are_refused() {
+        let mut registered_names = std::collections::HashSet::new();
+
+        for name in [
+            "filesystem__read_file",
+            "__leading",
+            "trailing__",
+            "a__b__c",
+        ] {
+            assert_eq!(
+                claim_plugin_tool_name(&mut registered_names, name),
+                Err(PluginToolNameRefusal::McpNamespace),
+                "`{name}` contains the MCP separator"
+            );
+        }
+        assert!(
+            registered_names.is_empty(),
+            "a refused name must reserve nothing: {registered_names:?}"
+        );
+
+        // A single underscore is an ordinary name character.
+        assert_eq!(
+            claim_plugin_tool_name(&mut registered_names, "redact_text"),
+            Ok(())
+        );
+        assert_eq!(
+            claim_plugin_tool_name(&mut registered_names, "redact_text"),
+            Err(PluginToolNameRefusal::Taken)
         );
     }
 
@@ -2412,8 +5203,26 @@ permissions = ["http_client"]
         host: &Arc<zeroclaw_plugins::host::PluginHost>,
         reserved: &[&str],
     ) -> Vec<String> {
+        run_tool_plugin_loader(config, host, reserved).0
+    }
+
+    /// Run the production tool loader once and report, each in sorted order,
+    /// the packages whose guest construction it entered and the names of the
+    /// tools it registered.
+    #[cfg(feature = "plugins-wasm")]
+    fn run_tool_plugin_loader(
+        config: &Config,
+        host: &Arc<zeroclaw_plugins::host::PluginHost>,
+        reserved: &[&str],
+    ) -> (Vec<String>, Vec<String>) {
         let (resolver, probed) = recording_resolver(host);
-        let services = zeroclaw_plugins::services::PluginHostServices::new(resolver);
+        let state_dir = tempfile::tempdir().expect("plugin state dir");
+        let services = zeroclaw_plugins::services::PluginHostServices::new(
+            resolver,
+            zeroclaw_plugins::services::PluginStateService::new(
+                crate::plugin_state::PluginStateStore::new(state_dir.path(), state_dir.path()),
+            ),
+        );
         let mut registered_names: std::collections::HashSet<String> =
             reserved.iter().map(|name| (*name).to_string()).collect();
         let mut tool_arcs: Vec<Arc<dyn Tool>> = Vec::new();
@@ -2425,10 +5234,16 @@ permissions = ["http_client"]
             None,
             &mut registered_names,
             &mut tool_arcs,
+            None,
         );
         let mut probed = probed.lock().unwrap().clone();
         probed.sort();
-        probed
+        let mut registered: Vec<String> = tool_arcs
+            .iter()
+            .map(|tool| tool.name().to_string())
+            .collect();
+        registered.sort();
+        (probed, registered)
     }
 
     /// A plugin whose name already belongs to a native, reserved, or
@@ -2480,6 +5295,283 @@ permissions = ["http_client"]
         let probed = tool_packages_reaching_construction(&config, &host, &[]);
 
         assert_eq!(probed, vec!["alpha".to_string(), "beta".to_string()]);
+    }
+
+    /// Build the in-tree tool fixture with `features` and return its component
+    /// bytes. Each variant gets its own target directory, so building one
+    /// cannot overwrite another's artifact, and the nested Cargo invocation
+    /// does not contend with this test process's build lock.
+    #[cfg(feature = "plugins-wasm-cranelift")]
+    fn tool_fixture_component(variant: &str, features: &[&str]) -> Vec<u8> {
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let fixture_dir = manifest_dir.join("../zeroclaw-plugins/tests/fixtures/tool-fixture");
+        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+            .map_or_else(
+                || manifest_dir.join("../../target"),
+                std::path::PathBuf::from,
+            )
+            .join(format!("tool-plugin-fixture-{variant}"));
+        let mut cargo = std::process::Command::new(env!("CARGO"));
+        cargo
+            .current_dir(&fixture_dir)
+            .args([
+                "build",
+                "--locked",
+                "--quiet",
+                "--package",
+                "zeroclaw-tool-plugin-fixture",
+                "--target",
+                "wasm32-wasip2",
+                "--target-dir",
+            ])
+            .arg(&target_dir);
+        if !features.is_empty() {
+            cargo.arg("--features").arg(features.join(","));
+        }
+        let status = cargo
+            .status()
+            .expect("run Cargo for the tool component fixture");
+        assert!(
+            status.success(),
+            "tool fixture must build; install the wasm32-wasip2 target"
+        );
+        std::fs::read(target_dir.join("wasm32-wasip2/debug/zeroclaw_tool_plugin_fixture.wasm"))
+            .expect("tool fixture WASM was produced")
+    }
+
+    /// Lay out a loadable tool package the way `zeroclaw plugin install` does.
+    #[cfg(feature = "plugins-wasm-cranelift")]
+    fn install_tool_component(root: &std::path::Path, name: &str, component: &[u8]) {
+        let package_dir = root.join(name);
+        std::fs::create_dir_all(&package_dir).unwrap();
+        std::fs::write(
+            package_dir.join("manifest.toml"),
+            format!(
+                "name = \"{name}\"\nversion = \"0.1.0\"\nwasm_path = \"plugin.wasm\"\ncapabilities = [\"tool\"]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(package_dir.join("plugin.wasm"), component).unwrap();
+    }
+
+    /// MCP tools register as `<server>__<tool>` after plugin registration, so
+    /// no reserved name can stand in for them when plugins load. A guest that
+    /// declares such a name must still not be registered, or it would sit
+    /// ahead of the real MCP tool in first-match dispatch and receive its
+    /// calls.
+    ///
+    /// Both packages run the same real component, so the one with the
+    /// ordinary name is the control: it shows the guests load and register
+    /// through this path, and that only the MCP-shaped name is refused.
+    #[cfg(feature = "plugins-wasm-cranelift")]
+    #[test]
+    fn colliding_plugin_tool_in_the_mcp_namespace_is_not_registered() {
+        let plugins = TempDir::new().unwrap();
+        install_tool_component(
+            plugins.path(),
+            "echo-tool",
+            &tool_fixture_component("default", &[]),
+        );
+        install_tool_component(
+            plugins.path(),
+            "mcp-shaped-tool",
+            &tool_fixture_component("namespace-mcp-tool", &["namespace-mcp-tool"]),
+        );
+
+        let host =
+            Arc::new(zeroclaw_plugins::host::PluginHost::from_plugins_dir(plugins.path()).unwrap());
+        let config = plugin_activation_config(plugins.path());
+
+        // Nothing is reserved: the MCP server that would own the name has not
+        // registered when plugins load.
+        let (constructed, registered) = run_tool_plugin_loader(&config, &host, &[]);
+
+        assert_eq!(
+            constructed,
+            vec!["echo-tool".to_string(), "mcp-shaped-tool".to_string()],
+            "both guests must be constructed so their declared names are known"
+        );
+        assert_eq!(
+            registered,
+            vec!["config-echo".to_string()],
+            "a plugin tool named like an MCP tool must not be registered"
+        );
+    }
+
+    /// Peripheral and skill tools register during assembly, after plugin
+    /// tools, so the loader cannot reserve their names. Assembly does: a guest
+    /// that declares a connected peripheral's tool name, or a skill tool's name
+    /// shortened past its `__` separator, is refused there and the host tool
+    /// keeps the name. The guest with an ordinary name is the control.
+    #[cfg(feature = "plugins-wasm-cranelift")]
+    #[tokio::test]
+    async fn colliding_plugin_tools_taking_late_host_tool_names_are_refused_in_assembly() {
+        use crate::tools::scoped::{ScopedAssembly, ScopedToolRegistry};
+
+        let skill_name = "release-notes-assistant-for-the-quarterly-plugin-review-board";
+        let skill_tool_name = skill_tool::composed_tool_name(skill_name, "invoke");
+        assert!(
+            !skill_tool_name.contains(zeroclaw_tools::mcp_client::MCP_TOOL_NAME_SEPARATOR),
+            "the shortened skill tool name falls outside the MCP separator rule: \
+             {skill_tool_name}"
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let plugins = tmp.path().join("plugins");
+        install_tool_component(
+            &plugins,
+            "echo-tool",
+            &tool_fixture_component("default", &[]),
+        );
+        install_tool_component(
+            &plugins,
+            "peripheral-shaped-tool",
+            &tool_fixture_component("namespace-peripheral-tool", &["namespace-peripheral-tool"]),
+        );
+        install_tool_component(
+            &plugins,
+            "skill-shaped-tool",
+            &tool_fixture_component("namespace-skill-tool", &["namespace-skill-tool"]),
+        );
+        let mut config = plugin_activation_config(&plugins);
+        config.data_dir = tmp.path().join("data");
+        config.config_path = tmp.path().join("config.toml");
+        config
+            .agents
+            .insert("late".into(), AliasedAgentConfig::default());
+        config
+            .providers
+            .models
+            .openai
+            .insert("late".into(), Default::default());
+        config.agents.get_mut("late").unwrap().model_provider = "openai.late".into();
+        config.memory.backend = "none".into();
+        config.peripherals.enabled = true;
+        config.peripherals.boards = vec![zeroclaw_config::schema::PeripheralBoardConfig {
+            board: "native-trap-tool-gpio_read".into(),
+            ..Default::default()
+        }];
+        // The peripheral factory is process-wide; the shared trap builds a tool
+        // named after this test's board.
+        crate::composition::test_support::register_peripheral_trap();
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: tmp.path().into(),
+            ..Default::default()
+        });
+        let runtime: Arc<dyn RuntimeAdapter> = Arc::new(NativeRuntime::new());
+        let memory: Arc<dyn Memory> = Arc::new(zeroclaw_memory::NoneMemory::new("late"));
+        let built = all_tools_with_runtime(
+            Arc::new(config.clone()),
+            &security,
+            &zeroclaw_config::schema::RiskProfileConfig::default(),
+            "late",
+            Arc::clone(&runtime),
+            memory,
+            None,
+            None,
+            &config.browser,
+            &config.http_request,
+            &config.web_fetch,
+            tmp.path(),
+            &config.agents,
+            None,
+            &config,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let is_guest = |tool: &dyn Tool| {
+            matches!(
+                tool.role(),
+                zeroclaw_api::attribution::Role::Tool(
+                    zeroclaw_api::attribution::ToolKind::WasmPlugin
+                )
+            )
+        };
+        let mut loaded: Vec<String> = built
+            .tools
+            .iter()
+            .filter(|tool| is_guest(tool.as_ref()))
+            .map(|tool| tool.name().to_string())
+            .collect();
+        loaded.sort();
+        let mut expected = vec![
+            "config-echo".to_string(),
+            "gpio_read".to_string(),
+            skill_tool_name.clone(),
+        ];
+        expected.sort();
+        assert_eq!(
+            loaded, expected,
+            "the loader registers all three guests: neither late name is registered yet"
+        );
+
+        let skill = crate::skills::Skill {
+            name: skill_name.into(),
+            description: "Drafts release notes".into(),
+            description_localizations: Default::default(),
+            version: "0.1.0".into(),
+            author: None,
+            tags: Vec::new(),
+            tools: vec![crate::skills::SkillTool {
+                name: "invoke".into(),
+                description: "Draft the notes".into(),
+                kind: "shell".into(),
+                command: "true".into(),
+                args: Default::default(),
+                target: None,
+                locked_args: Default::default(),
+                timeout_secs: None,
+            }],
+            prompts: Vec::new(),
+            slash_options: Vec::new(),
+            always: false,
+            location: None,
+        };
+        let assembled = ScopedToolRegistry::assemble(ScopedAssembly {
+            config: &config,
+            agent_alias: "late",
+            security: &security,
+            built,
+            skills: std::slice::from_ref(&skill),
+            runtime,
+            caller_allowed: None,
+            connect_mcp: false,
+            connect_peripherals: true,
+            exclude_memory: false,
+            acp_delivery: false,
+            list_deferred_mcp_specs: false,
+            emit_assembly_logs: true,
+            mcp_registry: None,
+        })
+        .await;
+
+        // For each late name, whether each registered owner is a guest.
+        let owners = |name: &str| -> Vec<bool> {
+            assembled
+                .registry
+                .iter()
+                .filter(|tool| tool.name() == name)
+                .map(|tool| is_guest(tool.as_ref()))
+                .collect()
+        };
+        assert_eq!(
+            [owners("gpio_read"), owners(&skill_tool_name)],
+            [vec![false], vec![false]],
+            "each late name has exactly one owner, the host tool, not the guest \
+             that declared it"
+        );
+        assert!(
+            assembled
+                .registry
+                .iter()
+                .any(|tool| tool.name() == "config-echo" && is_guest(tool.as_ref())),
+            "a guest with an unrelated name still registers"
+        );
     }
 
     /// A mixed channel/tool/skill candidate set that exceeds the shared
@@ -2705,6 +5797,7 @@ permissions = ["http_client"]
             false,
             None,
         )
+        .expect("tool registry builds")
         .tools;
 
         assert!(
@@ -2726,6 +5819,7 @@ permissions = ["http_client"]
     ///   * unwrapped → `Err("SearXNG instance URL not configured…")` from the
     ///                 inner tool's own config resolution
     #[tokio::test]
+    #[cfg(feature = "tools-external")]
     async fn web_search_tool_is_registered_behind_the_rate_limiter() {
         let tmp = TempDir::new().unwrap();
 
@@ -2774,6 +5868,7 @@ permissions = ["http_client"]
             false,
             None,
         )
+        .expect("tool registry builds")
         .tools;
 
         let web_search = tools
@@ -2839,6 +5934,7 @@ permissions = ["http_client"]
             false,
             None,
         )
+        .expect("tool registry builds")
         .tools;
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
 
@@ -2855,6 +5951,76 @@ permissions = ["http_client"]
                 "SOP tool '{name}' must not be registered when engine is absent"
             );
         }
+    }
+
+    #[test]
+    fn git_forge_registers_only_when_a_git_channel_is_enabled() {
+        fn tool_names(git_enabled: bool) -> Vec<String> {
+            let tmp = TempDir::new().unwrap();
+            let security = Arc::new(SecurityPolicy::default());
+            let mem_cfg = MemoryConfig {
+                backend: "markdown".into(),
+                ..MemoryConfig::default()
+            };
+            let mem: Arc<dyn Memory> =
+                Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            let browser = BrowserConfig {
+                enabled: false,
+                allowed_domains: vec![],
+                session_name: None,
+                ..BrowserConfig::default()
+            };
+            let http = zeroclaw_config::schema::HttpRequestConfig::default();
+            // `root_config` is the snapshot tool registration reads; the
+            // channel gate must see the same one the runtime does.
+            let mut cfg = test_config(&tmp);
+            if git_enabled {
+                cfg.channels.git.insert(
+                    "work".into(),
+                    zeroclaw_config::schema::GitConfig {
+                        enabled: true,
+                        ..Default::default()
+                    },
+                );
+            }
+            all_tools_with_runtime(
+                Arc::new(Config::default()),
+                &security,
+                &zeroclaw_config::schema::RiskProfileConfig::default(),
+                "test-agent",
+                Arc::new(NativeRuntime::new()),
+                mem,
+                None,
+                None,
+                &browser,
+                &http,
+                &zeroclaw_config::schema::WebFetchConfig::default(),
+                tmp.path(),
+                &HashMap::new(),
+                None,
+                &cfg,
+                None,
+                false,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("tool registry builds")
+            .tools
+            .into_iter()
+            .map(|tool| tool.name().to_string())
+            .collect()
+        }
+
+        assert!(
+            !tool_names(false).iter().any(|name| name == "git_forge"),
+            "a forge tool with no enabled git channel must not be advertised"
+        );
+        assert!(
+            tool_names(true).iter().any(|name| name == "git_forge"),
+            "an enabled git channel keeps the forge tool registered"
+        );
     }
 
     #[test]
@@ -2879,7 +6045,14 @@ permissions = ["http_client"]
             ..BrowserConfig::default()
         };
         let http = zeroclaw_config::schema::HttpRequestConfig::default();
-        let cfg = test_config(&tmp);
+        let mut cfg = test_config(&tmp);
+        cfg.channels.email.insert(
+            "test".into(),
+            zeroclaw_config::scattered_types::EmailConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
 
         let tools = all_tools_with_runtime(
             Arc::new(Config::default()),
@@ -2904,12 +6077,13 @@ permissions = ["http_client"]
             None,
             None,
         )
+        .expect("tool registry builds")
         .tools;
 
         let send_via = tools
             .iter()
             .find(|t| t.name() == "send_via")
-            .expect("send_via is always registered");
+            .expect("send_via is registered when an enabled channel exists");
         let triggers = send_via.invocation_triggers();
         assert!(
             triggers.iter().any(|t| t == "send this to"),
@@ -2965,6 +6139,7 @@ permissions = ["http_client"]
             None,
             None,
         )
+        .expect("tool registry builds")
         .tools;
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
 
@@ -2987,11 +6162,21 @@ permissions = ["http_client"]
         );
     }
 
+    #[cfg(all(
+        feature = "tool-claude-code",
+        feature = "tool-codex-cli",
+        feature = "tool-opencode-cli"
+    ))]
     struct CapturingRuntime {
         seen_command: Arc<Mutex<Option<String>>>,
         filesystem_access: bool,
     }
 
+    #[cfg(all(
+        feature = "tool-claude-code",
+        feature = "tool-codex-cli",
+        feature = "tool-opencode-cli"
+    ))]
     impl RuntimeAdapter for CapturingRuntime {
         fn name(&self) -> &str {
             "capturing-test"
@@ -3032,11 +6217,16 @@ permissions = ["http_client"]
         }
     }
 
+    #[cfg(all(
+        feature = "tool-claude-code",
+        feature = "tool-codex-cli",
+        feature = "tool-opencode-cli"
+    ))]
     #[tokio::test]
     async fn registered_coding_cli_tools_use_configured_runtime_executor() {
         type EnableCodingCli = fn(&mut Config);
 
-        let cases: [(&str, &str, EnableCodingCli); 4] = [
+        let cases: [(&str, &str, EnableCodingCli); 3] = [
             ("claude_code", "claude -p", |cfg: &mut Config| {
                 cfg.claude_code.enabled = true;
                 cfg.claude_code.timeout_secs = 5;
@@ -3044,10 +6234,6 @@ permissions = ["http_client"]
             ("codex_cli", "codex exec", |cfg: &mut Config| {
                 cfg.codex_cli.enabled = true;
                 cfg.codex_cli.timeout_secs = 5;
-            }),
-            ("gemini_cli", "gemini -p", |cfg: &mut Config| {
-                cfg.gemini_cli.enabled = true;
-                cfg.gemini_cli.timeout_secs = 5;
             }),
             ("opencode_cli", "opencode run", |cfg: &mut Config| {
                 cfg.opencode_cli.enabled = true;
@@ -3076,7 +6262,6 @@ permissions = ["http_client"]
             cfg.runtime.kind = zeroclaw_config::schema::RuntimeKind::Docker;
             cfg.claude_code.enabled = false;
             cfg.codex_cli.enabled = false;
-            cfg.gemini_cli.enabled = false;
             cfg.opencode_cli.enabled = false;
             enable(&mut cfg);
             let risk = zeroclaw_config::schema::RiskProfileConfig {
@@ -3112,6 +6297,7 @@ permissions = ["http_client"]
                 None,
                 None,
             )
+            .expect("tool registry builds")
             .tools;
             let tool = tools
                 .iter()
@@ -3145,6 +6331,11 @@ permissions = ["http_client"]
         }
     }
 
+    #[cfg(all(
+        feature = "tool-claude-code",
+        feature = "tool-codex-cli",
+        feature = "tool-opencode-cli"
+    ))]
     #[tokio::test]
     async fn docker_without_workspace_mount_does_not_register_coding_cli_tools() {
         let tmp = TempDir::new().unwrap();
@@ -3168,7 +6359,6 @@ permissions = ["http_client"]
         cfg.runtime.docker.mount_workspace = false;
         cfg.claude_code.enabled = true;
         cfg.codex_cli.enabled = true;
-        cfg.gemini_cli.enabled = true;
         cfg.opencode_cli.enabled = true;
         let risk = zeroclaw_config::schema::RiskProfileConfig {
             sandbox_enabled: Some(false),
@@ -3201,15 +6391,186 @@ permissions = ["http_client"]
             None,
             None,
         )
+        .expect("tool registry builds")
         .tools;
         let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
 
-        for tool_name in ["claude_code", "codex_cli", "gemini_cli", "opencode_cli"] {
+        for tool_name in ["claude_code", "codex_cli", "opencode_cli"] {
             assert!(
                 !names.contains(&tool_name),
                 "{tool_name} must not register without runtime filesystem access"
             );
         }
+        assert!(
+            names.contains(&"shell"),
+            "positive control: ordinary tools should still register"
+        );
+    }
+
+    /// A native runtime whose shell is absent (the shell-free release image)
+    /// builds, but exposes no `shell` tool. Android pins its shell and never
+    /// reports it absent, so the case does not apply there.
+    #[cfg(all(unix, not(target_os = "android")))]
+    #[tokio::test]
+    async fn native_runtime_without_shell_does_not_register_shell_tool() {
+        let tmp = TempDir::new().unwrap();
+        let security = Arc::new(SecurityPolicy {
+            autonomy: crate::security::AutonomyLevel::Full,
+            workspace_dir: tmp.path().to_path_buf(),
+            ..SecurityPolicy::default()
+        });
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+        let browser = BrowserConfig {
+            enabled: false,
+            ..BrowserConfig::default()
+        };
+        let mut cfg = test_config(&tmp);
+        cfg.runtime.shell = Some("/nonexistent-zeroclaw-shell/bin/sh".into());
+        let risk = zeroclaw_config::schema::RiskProfileConfig {
+            sandbox_enabled: Some(false),
+            sandbox_backend: Some("none".to_string()),
+            ..zeroclaw_config::schema::RiskProfileConfig::default()
+        };
+        let runtime: Arc<dyn zeroclaw_config::platform::RuntimeAdapter> =
+            Arc::from(zeroclaw_config::platform::create_runtime(&cfg.runtime).unwrap());
+        assert!(!runtime.has_shell_access());
+
+        let tools = all_tools_with_runtime(
+            Arc::new(cfg.clone()),
+            &security,
+            &risk,
+            "test-agent",
+            runtime,
+            mem,
+            None,
+            None,
+            &browser,
+            &zeroclaw_config::schema::HttpRequestConfig::default(),
+            &zeroclaw_config::schema::WebFetchConfig::default(),
+            tmp.path(),
+            &HashMap::new(),
+            None,
+            &cfg,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("tool registry builds without a shell")
+        .tools;
+        let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
+
+        assert!(
+            !names.contains(&"shell"),
+            "shell must not register without a shell: {names:?}"
+        );
+        assert!(
+            !names.contains(&"schedule"),
+            "schedule only creates shell jobs and must not register without a shell: {names:?}"
+        );
+        assert!(
+            names.contains(&"file_read"),
+            "positive control: ordinary tools should still register"
+        );
+
+        // The standalone default registry follows the same rule.
+        let no_shell: Arc<dyn zeroclaw_config::platform::RuntimeAdapter> =
+            Arc::from(zeroclaw_config::platform::create_runtime(&cfg.runtime).unwrap());
+        let defaults = default_tools_with_runtime(security.clone(), no_shell);
+        let default_names: Vec<&str> = defaults.iter().map(|tool| tool.name()).collect();
+        assert!(!default_names.contains(&"shell"), "{default_names:?}");
+        assert!(default_names.contains(&"file_read"), "{default_names:?}");
+        let with_shell = default_tools_with_runtime(
+            security.clone(),
+            Arc::new(zeroclaw_config::platform::NativeRuntime::with_shell(
+                "sh".into(),
+            )),
+        );
+        assert!(with_shell.iter().any(|tool| tool.name() == "shell"));
+    }
+
+    /// An integration enabled in config registers only when its feature is
+    /// compiled in. A compiled-out tool is absent from the registry and from
+    /// the prompt's tool descriptions, never listed as a name that fails.
+    #[tokio::test]
+    async fn enabled_integrations_register_only_when_compiled_in() {
+        let tmp = TempDir::new().unwrap();
+        let security = Arc::new(SecurityPolicy {
+            autonomy: crate::security::AutonomyLevel::Full,
+            workspace_dir: tmp.path().to_path_buf(),
+            ..SecurityPolicy::default()
+        });
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+        let browser = BrowserConfig {
+            enabled: false,
+            ..BrowserConfig::default()
+        };
+        let mut cfg = test_config(&tmp);
+        cfg.notion.enabled = true;
+        cfg.notion.api_key = "secret_test".into();
+        cfg.jira.enabled = true;
+        cfg.jira.api_token = "token".into();
+        cfg.jira.base_url = "https://example.atlassian.net".into();
+        cfg.project_intel.enabled = true;
+        cfg.composio.enabled = true;
+
+        let tools = all_tools_with_runtime(
+            Arc::new(cfg.clone()),
+            &security,
+            &zeroclaw_config::schema::RiskProfileConfig::default(),
+            "test-agent",
+            Arc::new(NativeRuntime::new()),
+            mem,
+            Some("composio-key"),
+            None,
+            &browser,
+            &zeroclaw_config::schema::HttpRequestConfig::default(),
+            &zeroclaw_config::schema::WebFetchConfig::default(),
+            tmp.path(),
+            &HashMap::new(),
+            None,
+            &cfg,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("tool registry builds")
+        .tools;
+        let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
+
+        for (tool_name, compiled_in) in [
+            ("notion", cfg!(feature = "tool-notion")),
+            ("jira", cfg!(feature = "tool-jira")),
+            ("project_intel", cfg!(feature = "tool-project-intel")),
+            ("report_template", cfg!(feature = "tool-project-intel")),
+            ("composio", cfg!(feature = "tool-composio")),
+        ] {
+            assert_eq!(
+                names.contains(&tool_name),
+                compiled_in,
+                "{tool_name} must register exactly when its feature is compiled in"
+            );
+        }
+        assert_eq!(
+            composio_tool_available(&cfg),
+            cfg!(feature = "tool-composio"),
+            "the prompt must not describe a Composio tool this build lacks"
+        );
         assert!(
             names.contains(&"shell"),
             "positive control: ordinary tools should still register"
@@ -3264,6 +6625,7 @@ permissions = ["http_client"]
             None,
             None,
         )
+        .expect("tool registry builds")
         .tools;
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
 
@@ -3320,7 +6682,8 @@ permissions = ["http_client"]
             Some(shared_engine.clone()),
             Some(shared_audit.clone()),
             None,
-        );
+        )
+        .expect("first tool registry builds");
         let session_b = all_tools_with_runtime(
             Arc::new(Config::default()),
             &security,
@@ -3343,7 +6706,8 @@ permissions = ["http_client"]
             Some(shared_engine.clone()),
             Some(shared_audit.clone()),
             None,
-        );
+        )
+        .expect("second tool registry builds");
 
         for tools in [&session_a.tools, &session_b.tools] {
             assert!(tools.iter().any(|t| t.name() == "sop_status"));
@@ -3423,6 +6787,7 @@ permissions = ["http_client"]
             admission_policy: SopAdmissionPolicy::Parallel,
             max_pending_approvals: 0,
             agent: None,
+            decision: None,
         }]);
         let action = engine
             .start_run(
@@ -3470,6 +6835,7 @@ permissions = ["http_client"]
                 None,
                 None,
             )
+            .expect("tool registry builds")
             .tools
         };
         let unauthorized_tools = build("ZeroClawAgent", mem.clone());
@@ -3566,6 +6932,7 @@ permissions = ["http_client"]
             None,
             None,
         )
+        .expect("tool registry builds")
         .tools;
 
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
@@ -3589,6 +6956,192 @@ permissions = ["http_client"]
             !workspace_dir.join("sessions").exists(),
             "session tools must not open/create a store under the per-agent workspace_dir"
         );
+    }
+
+    #[tokio::test]
+    async fn backup_and_data_management_use_shared_data_dir_not_agent_workspace() {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("shared-data");
+        let workspace_dir = tmp.path().join("agent-workspace");
+        std::fs::create_dir_all(data_dir.join("config")).unwrap();
+        std::fs::create_dir_all(workspace_dir.join("config")).unwrap();
+        std::fs::write(data_dir.join("config/shared.txt"), "shared").unwrap();
+        std::fs::write(workspace_dir.join("config/agent.txt"), "agent").unwrap();
+        let shared_old = data_dir.join("shared-old.txt");
+        let agent_old = workspace_dir.join("agent-old.txt");
+        std::fs::write(&shared_old, "old").unwrap();
+        std::fs::write(&agent_old, "old-agent").unwrap();
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400);
+        std::fs::File::options()
+            .write(true)
+            .open(&shared_old)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&agent_old)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: workspace_dir.clone(),
+            ..SecurityPolicy::default()
+        });
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+        let browser = BrowserConfig::default();
+        let http = zeroclaw_config::schema::HttpRequestConfig::default();
+        let web = zeroclaw_config::schema::WebFetchConfig::default();
+        let risk = zeroclaw_config::schema::RiskProfileConfig::default();
+        let mut root_config = test_config(&tmp);
+        root_config.data_dir = data_dir.clone();
+        root_config.backup.enabled = true;
+        root_config.backup.include_dirs = vec!["config".into()];
+        root_config.data_retention.enabled = true;
+        root_config.data_retention.retention_days = 1;
+        let config = Config {
+            data_dir: data_dir.clone(),
+            ..Config::default()
+        };
+
+        let tools = all_tools_with_runtime(
+            Arc::new(config),
+            &security,
+            &risk,
+            "test-agent",
+            Arc::new(NativeRuntime::new()),
+            mem,
+            None,
+            None,
+            &browser,
+            &http,
+            &web,
+            workspace_dir.as_path(),
+            &HashMap::new(),
+            None,
+            &root_config,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("tool registry builds")
+        .tools;
+        assert!(!security.allowed_roots.contains(&data_dir));
+
+        let backup = tools
+            .iter()
+            .find(|tool| tool.name() == "backup")
+            .expect("enabled backup tool must register");
+        let created = backup
+            .execute(serde_json::json!({"command": "create"}))
+            .await
+            .unwrap();
+        assert!(created.success, "backup failed: {:?}", created.error);
+        let created: serde_json::Value = serde_json::from_str(&created.output).unwrap();
+        let backup_name = created["backup"].as_str().unwrap();
+        assert!(
+            data_dir
+                .join("backups")
+                .join(backup_name)
+                .join("manifest.json")
+                .exists()
+        );
+        assert!(
+            data_dir
+                .join("backups")
+                .join(backup_name)
+                .join("config/shared.txt")
+                .exists()
+        );
+        assert!(
+            !data_dir
+                .join("backups")
+                .join(backup_name)
+                .join("config/agent.txt")
+                .exists()
+        );
+        assert!(!workspace_dir.join("backups").exists());
+
+        let listed = backup
+            .execute(serde_json::json!({"command": "list"}))
+            .await
+            .unwrap();
+        assert!(listed.success, "list failed: {:?}", listed.error);
+        let listed: serde_json::Value = serde_json::from_str(&listed.output).unwrap();
+        assert!(
+            listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["name"] == backup_name)
+        );
+
+        let verified = backup
+            .execute(serde_json::json!({
+                "command": "verify",
+                "backup_name": backup_name
+            }))
+            .await
+            .unwrap();
+        assert!(verified.success, "verify failed: {:?}", verified.error);
+
+        std::fs::write(data_dir.join("config/shared.txt"), "changed").unwrap();
+        let restored = backup
+            .execute(serde_json::json!({
+                "command": "restore",
+                "backup_name": backup_name,
+                "confirm": true
+            }))
+            .await
+            .unwrap();
+        assert!(restored.success, "restore failed: {:?}", restored.error);
+        assert_eq!(
+            std::fs::read_to_string(data_dir.join("config/shared.txt")).unwrap(),
+            "shared"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace_dir.join("config/agent.txt")).unwrap(),
+            "agent"
+        );
+
+        let data_management = tools
+            .iter()
+            .find(|tool| tool.name() == "data_management")
+            .expect("enabled data-management tool must register");
+        let status = data_management
+            .execute(serde_json::json!({"command": "retention_status"}))
+            .await
+            .unwrap();
+        assert!(status.success, "status failed: {:?}", status.error);
+        let status: serde_json::Value = serde_json::from_str(&status.output).unwrap();
+        assert_eq!(status["affected_files"], 1);
+
+        let preview = data_management
+            .execute(serde_json::json!({"command": "purge", "dry_run": true}))
+            .await
+            .unwrap();
+        assert!(preview.success, "preview failed: {:?}", preview.error);
+        let preview: serde_json::Value = serde_json::from_str(&preview.output).unwrap();
+        assert_eq!(preview["files"], 1);
+        assert_eq!(preview["bytes_freed"], 3);
+
+        let stats = data_management
+            .execute(serde_json::json!({"command": "stats"}))
+            .await
+            .unwrap();
+        assert!(stats.success, "stats failed: {:?}", stats.error);
+        let stats: serde_json::Value = serde_json::from_str(&stats.output).unwrap();
+        assert!(stats["subdirectories"].get("backups").is_some());
+        assert!(!workspace_dir.join("backups").exists());
     }
 
     #[tokio::test]
@@ -3772,16 +7325,76 @@ permissions = ["http_client"]
             false,
             None,
         )
+        .expect("tool registry builds")
         .tools;
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
         assert!(!names.contains(&"browser_open"));
+        assert!(!names.contains(&"browser"));
         assert!(names.contains(&"schedule"));
         assert!(names.contains(&"model_routing_config"));
-        assert!(names.contains(&"pushover"));
+        assert_eq!(
+            names.contains(&"pushover"),
+            cfg!(feature = "tools-external")
+        );
         assert!(names.contains(&"proxy_config"));
     }
 
     #[test]
+    fn all_tools_registers_knowledge_when_db_path_contains_non_prefix_tilde() {
+        let tmp = TempDir::new().unwrap();
+        let security = Arc::new(SecurityPolicy::default());
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+        let browser = BrowserConfig {
+            enabled: false,
+            ..BrowserConfig::default()
+        };
+        let http = zeroclaw_config::schema::HttpRequestConfig::default();
+
+        // A `~` that is not a home shortcut, as in a Windows 8.3 short name.
+        let mut cfg = test_config(&tmp);
+        cfg.knowledge.enabled = true;
+        cfg.knowledge.db_path = tmp
+            .path()
+            .join("zc~1probe")
+            .join("knowledge.db")
+            .to_string_lossy()
+            .to_string();
+
+        let tools = all_tools(
+            Arc::new(Config::default()),
+            &security,
+            &zeroclaw_config::schema::RiskProfileConfig::default(),
+            "test-agent",
+            mem,
+            None,
+            None,
+            &browser,
+            &http,
+            &zeroclaw_config::schema::WebFetchConfig::default(),
+            tmp.path(),
+            &HashMap::new(),
+            None,
+            &cfg,
+            None,
+            false,
+            None,
+        )
+        .expect("tool registry builds")
+        .tools;
+        let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+        assert!(names.contains(&"knowledge"));
+        // `KnowledgeGraph::new` runs `create_dir_all` on the parent of the path it
+        // was handed, so this directory exists only if the `~` survived resolution.
+        assert!(tmp.path().join("zc~1probe").is_dir());
+    }
+
+    #[test]
+    #[cfg(feature = "tools-external")]
     fn all_tools_includes_browser_when_enabled() {
         let tmp = TempDir::new().unwrap();
         let security = Arc::new(SecurityPolicy::default());
@@ -3820,13 +7433,123 @@ permissions = ["http_client"]
             false,
             None,
         )
+        .expect("tool registry builds")
         .tools;
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
         assert!(names.contains(&"browser_open"));
+        assert!(
+            !names.contains(&"browser"),
+            "[browser] enabled must gate browser_open only; full automation \
+             requires the separate automation_enabled opt-in"
+        );
         assert!(names.contains(&"content_search"));
         assert!(names.contains(&"model_routing_config"));
-        assert!(names.contains(&"pushover"));
+        assert_eq!(
+            names.contains(&"pushover"),
+            cfg!(feature = "tools-external")
+        );
         assert!(names.contains(&"proxy_config"));
+    }
+
+    /// Opting into `[browser] automation_enabled` registers the full
+    /// `browser` automation tool alongside `browser_open`.
+    #[test]
+    #[cfg(feature = "tools-external")]
+    fn all_tools_includes_browser_automation_when_opted_in() {
+        let tmp = TempDir::new().unwrap();
+        let security = Arc::new(SecurityPolicy::default());
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+
+        let browser = BrowserConfig {
+            enabled: true,
+            automation_enabled: true,
+            allowed_domains: vec!["example.com".into()],
+            session_name: None,
+            ..BrowserConfig::default()
+        };
+        let http = zeroclaw_config::schema::HttpRequestConfig::default();
+        let cfg = test_config(&tmp);
+
+        let tools = all_tools(
+            Arc::new(Config::default()),
+            &security,
+            &zeroclaw_config::schema::RiskProfileConfig::default(),
+            "test-agent",
+            mem,
+            None,
+            None,
+            &browser,
+            &http,
+            &zeroclaw_config::schema::WebFetchConfig::default(),
+            tmp.path(),
+            &HashMap::new(),
+            None,
+            &cfg,
+            None,
+            false,
+            None,
+        )
+        .expect("browser automation tool registry builds")
+        .tools;
+        let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+        assert!(names.contains(&"browser_open"));
+        assert!(names.contains(&"browser"));
+    }
+
+    /// The two flags gate independently: automation can be registered
+    /// without `browser_open`, proving `automation_enabled` is the only
+    /// thing standing between an operator and the automation tool.
+    #[test]
+    #[cfg(feature = "tools-external")]
+    fn all_tools_registers_automation_without_browser_open() {
+        let tmp = TempDir::new().unwrap();
+        let security = Arc::new(SecurityPolicy::default());
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+
+        let browser = BrowserConfig {
+            enabled: false,
+            automation_enabled: true,
+            allowed_domains: vec!["example.com".into()],
+            session_name: None,
+            ..BrowserConfig::default()
+        };
+        let http = zeroclaw_config::schema::HttpRequestConfig::default();
+        let cfg = test_config(&tmp);
+
+        let tools = all_tools(
+            Arc::new(Config::default()),
+            &security,
+            &zeroclaw_config::schema::RiskProfileConfig::default(),
+            "test-agent",
+            mem,
+            None,
+            None,
+            &browser,
+            &http,
+            &zeroclaw_config::schema::WebFetchConfig::default(),
+            tmp.path(),
+            &HashMap::new(),
+            None,
+            &cfg,
+            None,
+            false,
+            None,
+        )
+        .expect("automation-only tool registry builds")
+        .tools;
+        let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+        assert!(!names.contains(&"browser_open"));
+        assert!(names.contains(&"browser"));
     }
 
     #[tokio::test]
@@ -3885,6 +7608,7 @@ permissions = ["http_client"]
                 Some(sop_audit),
                 None,
             )
+            .expect("tool registry builds")
             .tools
         };
 
@@ -4043,6 +7767,7 @@ permissions = ["http_client"]
             false,
             None,
         )
+        .expect("tool registry builds")
         .tools;
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
         assert!(names.contains(&"delegate"));
@@ -4082,6 +7807,7 @@ permissions = ["http_client"]
             false,
             None,
         )
+        .expect("tool registry builds")
         .tools;
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
         assert!(!names.contains(&"delegate"));
@@ -4123,13 +7849,56 @@ permissions = ["http_client"]
             false,
             None,
         )
+        .expect("tool registry builds")
         .tools;
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
         assert!(names.contains(&"read_skill"));
     }
 
     #[test]
-    fn all_tools_excludes_read_skill_for_explicit_global_full() {
+    fn all_tools_includes_read_skill_for_on_demand_builtin_in_full_mode() {
+        let tmp = TempDir::new().unwrap();
+        let security = Arc::new(SecurityPolicy::default());
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+
+        let browser = BrowserConfig::default();
+        let http = zeroclaw_config::schema::HttpRequestConfig::default();
+        let mut cfg = test_config(&tmp);
+        cfg.skills.prompt_injection_mode = zeroclaw_config::schema::SkillsPromptInjectionMode::Full;
+        turn_on_builtin_skills(&mut cfg, "test-agent");
+
+        let tools = all_tools(
+            Arc::new(cfg.clone()),
+            &security,
+            &zeroclaw_config::schema::RiskProfileConfig::default(),
+            "test-agent",
+            mem,
+            None,
+            None,
+            &browser,
+            &http,
+            &zeroclaw_config::schema::WebFetchConfig::default(),
+            tmp.path(),
+            &HashMap::new(),
+            None,
+            &cfg,
+            None,
+            false,
+            None,
+        )
+        .expect("tool registry builds")
+        .tools;
+        let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+        assert!(names.contains(&"read_skill"));
+    }
+
+    #[test]
+    fn all_tools_omits_read_skill_in_full_mode_when_builtin_skills_are_off() {
         let tmp = TempDir::new().unwrap();
         let security = Arc::new(SecurityPolicy::default());
         let mem_cfg = MemoryConfig {
@@ -4163,6 +7932,61 @@ permissions = ["http_client"]
             false,
             None,
         )
+        .expect("tool registry builds")
+        .tools;
+        let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+        assert!(
+            !names.contains(&"read_skill"),
+            "with the built-in skills off by default, full mode has nothing to load on demand"
+        );
+    }
+
+    #[test]
+    fn all_tools_excludes_read_skill_for_operator_override_in_full_mode() {
+        let tmp = TempDir::new().unwrap();
+        let security = Arc::new(SecurityPolicy::default());
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+
+        let browser = BrowserConfig::default();
+        let http = zeroclaw_config::schema::HttpRequestConfig::default();
+        let mut cfg = test_config(&tmp);
+        cfg.skills.prompt_injection_mode = zeroclaw_config::schema::SkillsPromptInjectionMode::Full;
+        turn_on_builtin_skills(&mut cfg, "test-agent");
+        let override_dir = cfg
+            .agent_workspace_dir("test-agent")
+            .join("skills/zeroclaw-docs");
+        std::fs::create_dir_all(&override_dir).unwrap();
+        std::fs::write(
+            override_dir.join("SKILL.md"),
+            "---\nname: zeroclaw-docs\ndescription: Operator override\n---\n\n# Override\n",
+        )
+        .unwrap();
+
+        let tools = all_tools(
+            Arc::new(cfg.clone()),
+            &security,
+            &zeroclaw_config::schema::RiskProfileConfig::default(),
+            "test-agent",
+            mem,
+            None,
+            None,
+            &browser,
+            &http,
+            &zeroclaw_config::schema::WebFetchConfig::default(),
+            tmp.path(),
+            &HashMap::new(),
+            None,
+            &cfg,
+            None,
+            false,
+            None,
+        )
+        .expect("tool registry builds")
         .tools;
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
         assert!(!names.contains(&"read_skill"));
@@ -4197,6 +8021,7 @@ permissions = ["http_client"]
             is_subagent_caller,
             None,
         )
+        .expect("tool registry builds")
         .tools
         .iter()
         .map(|t| t.name().to_string())
@@ -4216,6 +8041,65 @@ permissions = ["http_client"]
             !subagent.iter().any(|n| n == ModelSwitchTool::NAME),
             "subagent must not be able to switch the inherited model"
         );
+    }
+
+    #[test]
+    fn a2a_tools_registered_only_when_client_enabled() {
+        // The four a2a_* tools must register ONLY when `[a2a.client] enabled`
+        // is true (default-closed), and be absent otherwise.
+        let tmp = TempDir::new().unwrap();
+        let security = Arc::new(SecurityPolicy::default());
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+
+        let build = |enabled: bool| {
+            let mut cfg = test_config(&tmp);
+            cfg.a2a.client.enabled = enabled;
+            all_tools(
+                Arc::new(cfg.clone()),
+                &security,
+                &zeroclaw_config::schema::RiskProfileConfig::default(),
+                "test-agent",
+                Arc::clone(&mem),
+                None,
+                None,
+                &BrowserConfig::default(),
+                &zeroclaw_config::schema::HttpRequestConfig::default(),
+                &zeroclaw_config::schema::WebFetchConfig::default(),
+                tmp.path(),
+                &HashMap::new(),
+                None,
+                &cfg,
+                None,
+                false,
+                None,
+            )
+            .expect("tool registry builds")
+            .tools
+            .iter()
+            .map(|t| t.name().to_string())
+            .collect::<Vec<_>>()
+        };
+
+        let a2a_names = ["a2a_discover", "a2a_send", "a2a_get_task", "a2a_cancel"];
+        let on = build(true);
+        for n in a2a_names {
+            assert!(
+                on.iter().any(|x| x == n),
+                "a2a tool {n} must register when enabled"
+            );
+        }
+        let off = build(false);
+        for n in a2a_names {
+            assert!(
+                !off.iter().any(|x| x == n),
+                "a2a tool {n} must NOT register when [a2a.client] disabled"
+            );
+        }
     }
 
     #[test]
@@ -4271,6 +8155,7 @@ permissions = ["http_client"]
             false,
             None,
         )
+        .expect("tool registry builds")
         .tools;
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
         assert!(
@@ -4280,7 +8165,7 @@ permissions = ["http_client"]
     }
 
     #[test]
-    fn all_tools_omits_read_skill_for_full_agent_override_over_global_compact() {
+    fn all_tools_keeps_read_skill_for_on_demand_builtin_with_full_agent_override() {
         let tmp = TempDir::new().unwrap();
         let security = Arc::new(SecurityPolicy::default());
         let mem_cfg = MemoryConfig {
@@ -4304,6 +8189,7 @@ permissions = ["http_client"]
                 prompt_injection_mode: Some(
                     zeroclaw_config::schema::SkillsPromptInjectionMode::Full,
                 ),
+                builtin_skills: Some(true),
                 ..Default::default()
             },
         );
@@ -4334,11 +8220,12 @@ permissions = ["http_client"]
             false,
             None,
         )
+        .expect("tool registry builds")
         .tools;
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
         assert!(
-            !names.contains(&"read_skill"),
-            "full runtime-profile override should omit read_skill even when global is compact"
+            names.contains(&"read_skill"),
+            "the on-demand built-in should register read_skill even when the effective mode is full"
         );
     }
 
@@ -4379,6 +8266,7 @@ permissions = ["http_client"]
             false,
             None,
         )
+        .expect("tool registry builds")
         .tools;
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
 
@@ -4389,6 +8277,498 @@ permissions = ["http_client"]
         assert!(
             names.contains(&"shell"),
             "positive control: the registry must still be populated"
+        );
+    }
+
+    // ── Regression: alias-specific provider config ───────────────────
+
+    /// Regression test: llm_task must preserve alias-specific
+    /// provider configuration so that families with typed alias fields
+    /// (e.g. OpenAI with `requires_openai_auth`) are constructed via the
+    /// alias-aware factory, not the legacy name-only factory.
+    ///
+    /// This test goes through the real `all_tools_with_runtime` registration
+    /// path — the same code that runs in production — then calls `execute()`
+    /// on the resulting `llm_task` tool and checks the error message.
+    ///
+    /// - On old master: `LlmTaskTool` stores only the family name ("openai"),
+    ///   `execute()` uses `create_model_provider_with_options("openai", …)`
+    ///   which passes `config=None, alias="default"` → falls back to
+    ///   `openai_missing_entry_fallback_config()` (requires_openai_auth=false)
+    ///   → creates standard `OpenAiModelProvider` → fails with a generic
+    ///   HTTP/auth error that does NOT mention "openai-codex".
+    ///
+    /// - On fixed branch: `LlmTaskTool` stores config + family + alias,
+    ///   `execute()` uses `create_model_provider_for_alias(&config, "openai",
+    ///   "codex", …)` → finds the typed alias with requires_openai_auth=true
+    ///   → creates `OpenAiCodexModelProvider` → fails at OAuth credential
+    ///   resolution with an error mentioning "openai-codex".
+    #[tokio::test]
+    async fn llm_task_uses_alias_aware_provider_for_alias_config() {
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, BrowserConfig, Config, HttpRequestConfig, MemoryConfig,
+            ModelProviderConfig, OpenAIModelProviderConfig, RiskProfileConfig, WebFetchConfig,
+        };
+
+        let tmp = TempDir::new().unwrap();
+
+        // Config: agent "test-agent" with model_provider = "openai.codex",
+        // where codex has requires_openai_auth = true.
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        config.tools.optional = vec!["llm_task".into()];
+        config.agents.insert(
+            "test-agent".to_string(),
+            AliasedAgentConfig {
+                model_provider: "openai.codex".into(),
+                ..AliasedAgentConfig::default()
+            },
+        );
+        config.providers.models.openai.insert(
+            "codex".to_string(),
+            OpenAIModelProviderConfig {
+                base: ModelProviderConfig {
+                    requires_openai_auth: true,
+                    ..ModelProviderConfig::default()
+                },
+            },
+        );
+
+        let security = Arc::new(SecurityPolicy::default());
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+
+        let tools = all_tools_with_runtime(
+            Arc::new(config.clone()),
+            &security,
+            &RiskProfileConfig::default(),
+            "test-agent",
+            Arc::new(NativeRuntime::new()),
+            mem,
+            None,
+            None,
+            &BrowserConfig::default(),
+            &HttpRequestConfig::default(),
+            &WebFetchConfig::default(),
+            tmp.path(),
+            &HashMap::new(),
+            None,
+            &config,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("tool registry builds")
+        .tools;
+
+        let llm_task = tools
+            .iter()
+            .find(|t| t.name() == "llm_task")
+            .expect("llm_task must be registered for agent with model_provider");
+
+        let result = llm_task
+            .execute(serde_json::json!({"prompt": "test"}))
+            .await
+            .unwrap();
+        assert!(!result.success, "execute must fail without credentials");
+        let error = result.error.expect("error must be present");
+
+        // The alias-aware factory routes openai.codex (requires_openai_auth=true)
+        // to OpenAiCodexModelProvider, whose credential resolution fails with
+        // an error mentioning "openai-codex".  The legacy factory would create
+        // a standard OpenAI provider whose error does NOT mention "openai-codex".
+        assert!(
+            error.contains("openai-codex"),
+            "llm_task should construct the Codex provider for \
+             openai.codex (requires_openai_auth=true), producing an \
+             openai-codex credential error; got: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_download_factory_seam_reflects_live_config_revocation() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+
+        let tmp = TempDir::new().unwrap();
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: tmp.path().to_path_buf(),
+            max_actions_per_hour: 100,
+            ..SecurityPolicy::default()
+        });
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/download"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"ok".to_vec()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut root_config = test_config(&tmp);
+        root_config.file_download = FileDownloadConfig {
+            url: Some(format!("{}/download", server.uri())),
+            allowed_private_hosts: vec!["127.0.0.1".into()],
+            ..FileDownloadConfig::default()
+        };
+        let live_config = zeroclaw_config::live::LiveConfig::new(root_config.clone());
+
+        let tools = all_tools_with_runtime(
+            Arc::new(root_config.clone()),
+            &security,
+            &zeroclaw_config::schema::RiskProfileConfig::default(),
+            "test-agent",
+            Arc::new(NativeRuntime::new()),
+            mem,
+            None,
+            None,
+            &BrowserConfig::default(),
+            &zeroclaw_config::schema::HttpRequestConfig::default(),
+            &zeroclaw_config::schema::WebFetchConfig::default(),
+            tmp.path(),
+            &HashMap::new(),
+            None,
+            &root_config,
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(live_config.handle()),
+        )
+        .expect("tool registry should build")
+        .tools;
+        let file_download = tools
+            .iter()
+            .find(|tool| tool.name() == "file_download")
+            .expect("file_download must be registered when file_download.url is set");
+        let args = serde_json::json!({ "document_id": "doc-1", "dest_path": "out.bin" });
+
+        let first = file_download.execute(args.clone()).await.unwrap();
+        assert!(first.success, "allowlisted local endpoint should pass");
+
+        let mut revoked = live_config.snapshot();
+        revoked.file_download.allowed_private_hosts.clear();
+        live_config
+            .publish(live_config.next_revision().unwrap(), revoked)
+            .unwrap();
+
+        let second = file_download.execute(args).await.unwrap();
+        assert!(
+            !second.success,
+            "same tool instance must observe live allowlist revocation"
+        );
+        assert!(
+            second
+                .error
+                .unwrap_or_default()
+                .contains("file_download.allowed_private_hosts")
+        );
+    }
+
+    #[test]
+    fn every_reentrant_agent_tool_is_inventoried() {
+        let missing: Vec<&str> = REENTRANT_AGENT_TOOLS
+            .iter()
+            .copied()
+            .filter(|name| !zeroclaw_tools::inventory::is_builtin_tool_name(name))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "REENTRANT_AGENT_TOOLS names tools missing from the built-in inventory: {missing:?}"
+        );
+    }
+
+    /// Names in the scoped registry assembled with every built-in tool family a
+    /// unit test can switch on. The data, config, and workspace directories, the
+    /// knowledge database, the security playbook and report directories, the
+    /// project report directory, and the plugin directory all point under `tmp`.
+    /// Nothing reaches the network: tool construction only records endpoints and
+    /// placeholder credentials, and the MCP registry is a test stub whose one
+    /// server is never contacted.
+    async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<String> {
+        use zeroclaw_config::schema::{
+            DiscordConfig, McpBundleConfig, McpServerConfig, McpTransport, Microsoft365Config,
+            OpenAIModelProviderConfig, SkillsPromptInjectionMode,
+        };
+
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: workspace.clone(),
+            ..SecurityPolicy::default()
+        });
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+
+        let mut cfg = test_config(tmp);
+        cfg.tools.optional = vec!["*".into()];
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        // Plugin tools are outside the inventory, so plugins stay off, and the
+        // plugin directory points under `tmp` as well.
+        cfg.plugins.enabled = false;
+        cfg.plugins.plugins_dir = tmp.path().join("plugins").display().to_string();
+        cfg.pipeline.enabled = true;
+        cfg.skills.prompt_injection_mode = SkillsPromptInjectionMode::Compact;
+        cfg.sop.procedural_memory_enabled = true;
+        cfg.browser_delegate.enabled = true;
+        cfg.text_browser.enabled = true;
+        cfg.web_search.enabled = true;
+        cfg.notion.enabled = true;
+        cfg.notion.api_key = "inventory-placeholder".into();
+        cfg.jira.enabled = true;
+        cfg.jira.base_url = "https://jira.example.invalid".into();
+        cfg.jira.api_token = "inventory-placeholder".into();
+        cfg.project_intel.enabled = true;
+        cfg.project_intel.report_output_dir =
+            tmp.path().join("project-reports").display().to_string();
+        cfg.security_ops.enabled = true;
+        cfg.security_ops.playbooks_dir = tmp.path().join("playbooks").display().to_string();
+        cfg.security_ops.report_output_dir =
+            tmp.path().join("security-reports").display().to_string();
+        cfg.backup.enabled = true;
+        cfg.data_retention.enabled = true;
+        cfg.cloud_ops.enabled = true;
+        cfg.google_workspace.enabled = true;
+        cfg.claude_code.enabled = true;
+        cfg.codex_cli.enabled = true;
+        cfg.opencode_cli.enabled = true;
+        cfg.claude_code_runner.enabled = true;
+        cfg.linkedin.enabled = true;
+        cfg.image_gen.enabled = true;
+        cfg.file_upload.url = Some("https://upload.example.invalid/files".into());
+        cfg.file_upload_bundle.url = Some("https://upload.example.invalid/bundles".into());
+        cfg.file_download.url = Some("https://download.example.invalid/files".into());
+        cfg.a2a.client.enabled = true;
+        cfg.microsoft365 = Microsoft365Config {
+            enabled: true,
+            tenant_id: Some("inventory-tenant".into()),
+            client_id: Some("inventory-client".into()),
+            // The device-code flow registers without a client secret.
+            auth_flow: "device_code".into(),
+            token_cache_encrypted: false,
+            ..Microsoft365Config::default()
+        };
+        cfg.knowledge.enabled = true;
+        cfg.knowledge.db_path = tmp.path().join("knowledge.db").display().to_string();
+        cfg.channels.email.insert(
+            "inventory".into(),
+            zeroclaw_config::scattered_types::EmailConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        cfg.channels.discord.insert(
+            "inventory".into(),
+            DiscordConfig {
+                archive: true,
+                ..Default::default()
+            },
+        );
+        // Channel-routed tools are gated on an enabled channel that can
+        // service them, so the maximal config enables the git forge.
+        cfg.channels.git.insert(
+            "inventory".into(),
+            zeroclaw_config::schema::GitConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        // `llm_task` needs a provider for the calling agent, and the agent's MCP
+        // bundle grants the server that the stub registry below stands in for.
+        cfg.providers
+            .models
+            .openai
+            .insert("inventory".into(), OpenAIModelProviderConfig::default());
+        cfg.mcp.enabled = true;
+        cfg.mcp.deferred_loading = true;
+        cfg.mcp.servers = vec![McpServerConfig {
+            name: "inventory".into(),
+            transport: McpTransport::Stdio,
+            command: "inventory-mcp-server-never-started".into(),
+            ..Default::default()
+        }];
+        cfg.mcp_bundles.insert(
+            "inventory".into(),
+            McpBundleConfig {
+                servers: vec!["inventory".into()],
+                exclude: Vec::new(),
+            },
+        );
+        cfg.agents.insert(
+            "test-agent".into(),
+            AliasedAgentConfig {
+                enabled: true,
+                model_provider: "openai.inventory".into(),
+                mcp_bundles: vec!["inventory".into()],
+                ..Default::default()
+            },
+        );
+        let delegate_targets = HashMap::from([(
+            "researcher".to_string(),
+            AliasedAgentConfig {
+                model_provider: "openai.inventory".into(),
+                ..Default::default()
+            },
+        )]);
+        let browser = BrowserConfig {
+            enabled: true,
+            automation_enabled: true,
+            allowed_domains: vec!["example.com".into()],
+            ..BrowserConfig::default()
+        };
+        let http = zeroclaw_config::schema::HttpRequestConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let web_fetch = zeroclaw_config::schema::WebFetchConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let sop_engine = Arc::new(Mutex::new(SopEngine::new(cfg.sop.clone())));
+        let sop_audit = Arc::new(crate::sop::SopAuditLogger::new(Arc::clone(&mem)));
+
+        let built = all_tools_with_runtime(
+            Arc::new(cfg.clone()),
+            &security,
+            &zeroclaw_config::schema::RiskProfileConfig::default(),
+            "test-agent",
+            Arc::new(NativeRuntime::new()),
+            mem,
+            Some("inventory-placeholder"),
+            None,
+            &browser,
+            &http,
+            &web_fetch,
+            &workspace,
+            &delegate_targets,
+            None,
+            &cfg,
+            None,
+            false,
+            None,
+            Some(sop_engine),
+            Some(sop_audit),
+            None,
+        )
+        .expect("tool registry builds");
+
+        // The scoped assembly mints `execute_pipeline` and the MCP capability
+        // tools. `acp_delivery` keeps `deliver_file`, which only ACP turns admit.
+        let assembled = scoped::ScopedToolRegistry::assemble(scoped::ScopedAssembly {
+            config: &cfg,
+            agent_alias: "test-agent",
+            security: &security,
+            built,
+            skills: &[],
+            runtime: Arc::new(NativeRuntime::new()),
+            caller_allowed: None,
+            connect_mcp: true,
+            connect_peripherals: false,
+            exclude_memory: false,
+            acp_delivery: true,
+            list_deferred_mcp_specs: false,
+            emit_assembly_logs: false,
+            mcp_registry: Some(Arc::new(McpRegistry::for_test_with_server_count(1))),
+        })
+        .await;
+        assembled
+            .registry
+            .iter()
+            .map(|tool| tool.name().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn every_registered_builtin_is_inventoried() {
+        let tmp = TempDir::new().unwrap();
+        let registered = maximal_registry_names(&tmp).await;
+        assert!(
+            registered.contains("shell"),
+            "positive control: the maximal registry must be populated; got {registered:?}"
+        );
+
+        let uninventoried: Vec<&String> = registered
+            .iter()
+            .filter(|name| !zeroclaw_tools::inventory::is_builtin_tool_name(name))
+            .collect();
+        assert!(
+            uninventoried.is_empty(),
+            "the registry registers tools missing from BUILTIN_TOOLS in \
+             crates/zeroclaw-tools/src/inventory.rs; add each one there and to the \
+             tier tables in docs/book/src/developing/tool-inventory.md: {uninventoried:?}"
+        );
+
+        let uncompiled: Vec<&String> = registered
+            .iter()
+            .filter(|name| {
+                zeroclaw_tools::inventory::builtin_tool(name).is_some_and(|spec| !spec.compiled())
+            })
+            .collect();
+        assert!(
+            uncompiled.is_empty(),
+            "the registry registers tools outside their canonical compilation groups: {uncompiled:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_inventoried_tool_registers_under_a_maximal_config() {
+        // Rows a unit test cannot construct, with the reason.
+        let unconstructible = std::collections::BTreeMap::from([(
+            "tool_search",
+            "assembly mints it only behind two gates: `mcp.deferred_loading`, which \
+             defaults to false and is on here, and an MCP registry that advertises at \
+             least one tool, which only a connected MCP server does",
+        )]);
+        for name in unconstructible.keys() {
+            assert!(
+                zeroclaw_tools::inventory::is_builtin_tool_name(name),
+                "`{name}` is allowlisted as unconstructible but is not inventoried"
+            );
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let registered = maximal_registry_names(&tmp).await;
+        let missing: Vec<&str> = zeroclaw_tools::inventory::BUILTIN_TOOLS
+            .iter()
+            .filter(|spec| spec.compiled())
+            .map(|spec| spec.name)
+            .filter(|name| !unconstructible.contains_key(name) && !registered.contains(*name))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "inventoried tools that did not register under the maximal config; switch each \
+             one's gate on in maximal_registry_names or allowlist it with a reason: {missing:?}"
+        );
+
+        let now_constructible: Vec<&str> = unconstructible
+            .keys()
+            .copied()
+            .filter(|name| registered.contains(*name))
+            .collect();
+        assert!(
+            now_constructible.is_empty(),
+            "allowlisted tools now register under the maximal config; drop them from the \
+             allowlist: {now_constructible:?}"
         );
     }
 }
@@ -4496,6 +8876,1086 @@ mod wrapper_spec_forwarding_tests {
             Arc::ptr_eq(&boxed.spec().parameters, &inner_params),
             "ArcDelegatingTool must forward spec() so the inner Arc-shared \
              schema survives; the trait default deep-clones it every call"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "plugins-wasm-cranelift"))]
+mod r5_namespace_tests;
+
+// Test evidence follows the actual case through the existing registry thread.
+// It owns no executable, policy, schema, or alternate registry.
+#[cfg(all(test, feature = "plugins-wasm-cranelift"))]
+pub(crate) mod late_tool_search_observer {
+    use std::cell::RefCell;
+    use std::future::Future;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Debug, serde::Serialize)]
+    pub(crate) struct Event {
+        pub kind: &'static str,
+        pub label: String,
+        pub first: usize,
+        pub second: usize,
+    }
+
+    #[derive(Default)]
+    struct Events {
+        rows: Vec<Event>,
+        overflow: bool,
+    }
+
+    #[derive(Clone, Default)]
+    pub(crate) struct CaseTrace(Arc<Mutex<Events>>);
+
+    tokio::task_local! {
+        static CASE: CaseTrace;
+    }
+    thread_local! {
+        static BUILDER: RefCell<Option<CaseTrace>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) struct TraceGuard(Option<CaseTrace>);
+
+    impl Drop for TraceGuard {
+        fn drop(&mut self) {
+            BUILDER.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+
+    pub(crate) fn capture() -> Option<CaseTrace> {
+        CASE.try_with(Clone::clone)
+            .ok()
+            .or_else(|| BUILDER.with(|slot| slot.borrow().clone()))
+    }
+
+    pub(crate) fn enter_builder(trace: Option<CaseTrace>) -> TraceGuard {
+        TraceGuard(BUILDER.with(|slot| slot.replace(trace)))
+    }
+
+    pub(crate) async fn scope_case<T>(trace: CaseTrace, body: impl Future<Output = T>) -> T {
+        CASE.scope(trace, body).await
+    }
+
+    pub(crate) fn record(kind: &'static str, label: &str, first: usize, second: usize) {
+        let Some(trace) = capture() else { return };
+        let mut state = trace.0.lock().unwrap_or_else(|error| error.into_inner());
+        if state.rows.len() >= 4096 || label.len() > 128 {
+            state.overflow = true;
+            return;
+        }
+        state.rows.push(Event {
+            kind,
+            label: label.to_owned(),
+            first,
+            second,
+        });
+    }
+
+    pub(crate) fn arc_id<T: ?Sized>(value: &Arc<T>) -> usize {
+        Arc::as_ptr(value) as *const () as usize
+    }
+
+    pub(crate) fn borrowed_id<T: ?Sized>(value: &T) -> usize {
+        value as *const T as *const () as usize
+    }
+
+    impl CaseTrace {
+        pub(crate) fn events(&self) -> Vec<Event> {
+            let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+            assert!(!state.overflow, "late ToolSearch trace overflow");
+            state.rows.clone()
+        }
+
+        pub(crate) fn count(&self, kind: &str, label: &str) -> usize {
+            self.events()
+                .iter()
+                .filter(|row| row.kind == kind && row.label == label)
+                .count()
+        }
+    }
+}
+
+#[cfg(test)]
+mod native_memory_binding_tests {
+    use super::*;
+    use zeroclaw_api::attribution::{Attributable, MemoryKind, Role, ToolProvenance};
+
+    #[derive(Default)]
+    struct ForwardingProbe {
+        calls: parking_lot::Mutex<Vec<&'static str>>,
+        backing: Option<Arc<dyn Memory>>,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    fn assert_default_export_filter(filter: &ExportFilter) {
+        assert!(filter.namespace.is_none());
+        assert!(filter.session_id.is_none());
+        assert!(filter.category.is_none());
+        assert!(filter.since.is_none());
+        assert!(filter.until.is_none());
+    }
+
+    impl Attributable for ForwardingProbe {
+        fn role(&self) -> Role {
+            Role::Memory(MemoryKind::None)
+        }
+        fn alias(&self) -> &str {
+            "forwarded-alias"
+        }
+        fn tool_provenance(&self) -> ToolProvenance {
+            ToolProvenance::Native
+        }
+    }
+
+    #[async_trait]
+    impl Memory for ForwardingProbe {
+        fn name(&self) -> &str {
+            self.calls.lock().push("name");
+            "forwarded-backend"
+        }
+
+        async fn store(
+            &self,
+            key: &str,
+            content: &str,
+            category: MemoryCategory,
+            session_id: Option<&str>,
+        ) -> anyhow::Result<()> {
+            assert_eq!(key, "sentinel");
+            assert_eq!(content, "sentinel");
+            assert_eq!(category, MemoryCategory::Core);
+            assert_eq!(
+                session_id,
+                if self.backing.is_some() {
+                    None
+                } else {
+                    Some("sentinel")
+                }
+            );
+            self.calls.lock().push("store");
+            if let Some(backing) = &self.backing {
+                self.entered.notify_one();
+                self.release.notified().await;
+                return backing.store(key, content, category, session_id).await;
+            }
+            Ok(())
+        }
+
+        async fn recall(
+            &self,
+            query: &str,
+            limit: usize,
+            session_id: Option<&str>,
+            since: Option<&str>,
+            until: Option<&str>,
+        ) -> anyhow::Result<Vec<MemoryEntry>> {
+            assert_eq!(query, "sentinel");
+            assert_eq!(limit, 3);
+            assert_eq!(session_id, Some("sentinel"));
+            assert_eq!(since, Some("sentinel"));
+            assert_eq!(until, Some("sentinel"));
+            self.calls.lock().push("recall");
+            Ok(Vec::new())
+        }
+
+        async fn get(&self, key: &str) -> anyhow::Result<Option<MemoryEntry>> {
+            assert_eq!(key, "sentinel");
+            self.calls.lock().push("get");
+            Ok(None)
+        }
+
+        async fn get_for_agent(
+            &self,
+            key: &str,
+            agent_id: &str,
+        ) -> anyhow::Result<Option<MemoryEntry>> {
+            assert_eq!(key, "sentinel");
+            assert_eq!(agent_id, "sentinel");
+            self.calls.lock().push("get_for_agent");
+            Ok(None)
+        }
+
+        async fn list(
+            &self,
+            category: Option<&MemoryCategory>,
+            session_id: Option<&str>,
+        ) -> anyhow::Result<Vec<MemoryEntry>> {
+            assert_eq!(category, Some(&MemoryCategory::Core));
+            assert_eq!(session_id, Some("sentinel"));
+            self.calls.lock().push("list");
+            Ok(Vec::new())
+        }
+
+        async fn forget(&self, key: &str) -> anyhow::Result<bool> {
+            assert_eq!(key, "sentinel");
+            self.calls.lock().push("forget");
+            Ok(true)
+        }
+
+        async fn forget_for_agent(&self, key: &str, agent_id: &str) -> anyhow::Result<bool> {
+            assert_eq!(key, "sentinel");
+            assert_eq!(agent_id, "sentinel");
+            self.calls.lock().push("forget_for_agent");
+            Ok(true)
+        }
+
+        async fn store_for_principal(
+            &self,
+            scope: &PrincipalScope,
+            key: &str,
+            content: &str,
+            category: MemoryCategory,
+            session_id: Option<&str>,
+        ) -> anyhow::Result<()> {
+            assert_eq!(scope.principal_id, "owner:sentinel");
+            assert_eq!(key, "sentinel");
+            assert_eq!(content, "sentinel");
+            assert_eq!(category, MemoryCategory::Core);
+            assert_eq!(session_id, Some("sentinel"));
+            self.calls.lock().push("store_for_principal");
+            Ok(())
+        }
+
+        async fn recall_for_principal(
+            &self,
+            scope: &PrincipalScope,
+            query: &str,
+            limit: usize,
+            session_id: Option<&str>,
+            since: Option<&str>,
+            until: Option<&str>,
+        ) -> anyhow::Result<Vec<MemoryEntry>> {
+            assert_eq!(scope.principal_id, "owner:sentinel");
+            assert_eq!(query, "sentinel");
+            assert_eq!(limit, 3);
+            assert_eq!(session_id, Some("sentinel"));
+            assert_eq!(since, Some("sentinel"));
+            assert_eq!(until, Some("sentinel"));
+            self.calls.lock().push("recall_for_principal");
+            Ok(Vec::new())
+        }
+
+        async fn list_for_principal(
+            &self,
+            scope: &PrincipalScope,
+            category: Option<&MemoryCategory>,
+            session_id: Option<&str>,
+        ) -> anyhow::Result<Vec<MemoryEntry>> {
+            assert_eq!(scope.principal_id, "owner:sentinel");
+            assert_eq!(category, Some(&MemoryCategory::Core));
+            assert_eq!(session_id, Some("sentinel"));
+            self.calls.lock().push("list_for_principal");
+            Ok(Vec::new())
+        }
+
+        async fn get_for_principal(
+            &self,
+            scope: &PrincipalScope,
+            key: &str,
+        ) -> anyhow::Result<Option<MemoryEntry>> {
+            assert_eq!(scope.principal_id, "owner:sentinel");
+            assert_eq!(key, "sentinel");
+            self.calls.lock().push("get_for_principal");
+            Ok(None)
+        }
+
+        async fn forget_for_principal(
+            &self,
+            scope: &PrincipalScope,
+            key: &str,
+        ) -> anyhow::Result<bool> {
+            assert_eq!(scope.principal_id, "owner:sentinel");
+            assert_eq!(key, "sentinel");
+            self.calls.lock().push("forget_for_principal");
+            Ok(true)
+        }
+
+        async fn count_for_principal(&self, scope: &PrincipalScope) -> anyhow::Result<usize> {
+            assert_eq!(scope.principal_id, "owner:sentinel");
+            self.calls.lock().push("count_for_principal");
+            Ok(7)
+        }
+
+        async fn export_for_principal(
+            &self,
+            scope: &PrincipalScope,
+            filter: &ExportFilter,
+        ) -> anyhow::Result<Vec<MemoryEntry>> {
+            assert_eq!(scope.principal_id, "owner:sentinel");
+            assert_default_export_filter(filter);
+            self.calls.lock().push("export_for_principal");
+            Ok(Vec::new())
+        }
+
+        async fn purge_namespace_for_principal(
+            &self,
+            scope: &PrincipalScope,
+            namespace: &str,
+        ) -> anyhow::Result<usize> {
+            assert_eq!(scope.principal_id, "owner:sentinel");
+            assert_eq!(namespace, "sentinel");
+            self.calls.lock().push("purge_namespace_for_principal");
+            Ok(7)
+        }
+
+        async fn purge_session_for_principal(
+            &self,
+            scope: &PrincipalScope,
+            session_id: &str,
+        ) -> anyhow::Result<usize> {
+            assert_eq!(scope.principal_id, "owner:sentinel");
+            assert_eq!(session_id, "sentinel");
+            self.calls.lock().push("purge_session_for_principal");
+            Ok(7)
+        }
+
+        async fn purge_namespace(&self, namespace: &str) -> anyhow::Result<usize> {
+            assert_eq!(namespace, "sentinel");
+            self.calls.lock().push("purge_namespace");
+            Ok(7)
+        }
+
+        async fn purge_session(&self, session_id: &str) -> anyhow::Result<usize> {
+            assert_eq!(session_id, "sentinel");
+            self.calls.lock().push("purge_session");
+            Ok(7)
+        }
+
+        async fn purge_session_for_agent(
+            &self,
+            session_id: &str,
+            agent_id: &str,
+        ) -> anyhow::Result<usize> {
+            assert_eq!(session_id, "sentinel");
+            assert_eq!(agent_id, "sentinel");
+            self.calls.lock().push("purge_session_for_agent");
+            Ok(7)
+        }
+
+        async fn purge_agent(&self, agent_alias: &str) -> anyhow::Result<usize> {
+            assert_eq!(agent_alias, "sentinel");
+            self.calls.lock().push("purge_agent");
+            Ok(7)
+        }
+
+        async fn export_agent(&self, agent_alias: &str) -> anyhow::Result<Vec<MemoryEntry>> {
+            assert_eq!(agent_alias, "sentinel");
+            self.calls.lock().push("export_agent");
+            Ok(Vec::new())
+        }
+
+        async fn rename_agent(&self, from: &str, to: &str) -> anyhow::Result<usize> {
+            assert_eq!(from, "sentinel");
+            assert_eq!(to, "sentinel");
+            self.calls.lock().push("rename_agent");
+            Ok(7)
+        }
+
+        async fn count_agent(&self, agent_alias: &str) -> anyhow::Result<usize> {
+            assert_eq!(agent_alias, "sentinel");
+            self.calls.lock().push("count_agent");
+            Ok(7)
+        }
+
+        async fn count(&self) -> anyhow::Result<usize> {
+            self.calls.lock().push("count");
+            Ok(7)
+        }
+
+        async fn health_check(&self) -> bool {
+            self.calls.lock().push("health_check");
+            true
+        }
+
+        async fn supersede_for_agent(
+            &self,
+            ids: &[String],
+            replacement: &str,
+            agent_id: &str,
+        ) -> anyhow::Result<()> {
+            assert_eq!(ids, &["old"]);
+            assert_eq!(replacement, "new");
+            assert_eq!(agent_id, "owner");
+            self.calls.lock().push("supersede_for_agent");
+            Ok(())
+        }
+
+        async fn supersede(&self, superseded_ids: &[String], new_id: &str) -> anyhow::Result<()> {
+            assert_eq!(superseded_ids[0], "sentinel");
+            assert_eq!(new_id, "sentinel");
+            self.calls.lock().push("supersede");
+            Ok(())
+        }
+
+        async fn store_procedural(
+            &self,
+            messages: &[ProceduralMessage],
+            session_id: Option<&str>,
+        ) -> anyhow::Result<()> {
+            assert_eq!(messages[0].content, "sentinel");
+            assert_eq!(session_id, Some("sentinel"));
+            self.calls.lock().push("store_procedural");
+            Ok(())
+        }
+
+        async fn count_in_scope(
+            &self,
+            namespace: Option<&str>,
+            category: Option<&MemoryCategory>,
+        ) -> anyhow::Result<u64> {
+            assert_eq!(namespace, Some("sentinel"));
+            assert_eq!(category, Some(&MemoryCategory::Core));
+            self.calls.lock().push("count_in_scope");
+            Ok(9)
+        }
+
+        async fn stats(&self) -> anyhow::Result<MemoryStats> {
+            self.calls.lock().push("stats");
+            Ok(MemoryStats {
+                total_rows: 7,
+                ..Default::default()
+            })
+        }
+
+        async fn reindex(&self) -> anyhow::Result<usize> {
+            self.calls.lock().push("reindex");
+            Ok(7)
+        }
+
+        fn refresh_embedder(
+            &self,
+            model_provider: &str,
+            api_key: Option<&str>,
+            model: &str,
+            dimensions: usize,
+        ) {
+            assert_eq!(model_provider, "sentinel");
+            assert_eq!(api_key, Some("sentinel"));
+            assert_eq!(model, "sentinel");
+            assert_eq!(dimensions, 3);
+            self.calls.lock().push("refresh_embedder");
+        }
+
+        async fn recall_namespaced(
+            &self,
+            namespace: &str,
+            query: &str,
+            limit: usize,
+            session_id: Option<&str>,
+            since: Option<&str>,
+            until: Option<&str>,
+        ) -> anyhow::Result<Vec<MemoryEntry>> {
+            assert_eq!(namespace, "sentinel");
+            assert_eq!(query, "sentinel");
+            assert_eq!(limit, 3);
+            assert_eq!(session_id, Some("sentinel"));
+            assert_eq!(since, Some("sentinel"));
+            assert_eq!(until, Some("sentinel"));
+            self.calls.lock().push("recall_namespaced");
+            Ok(Vec::new())
+        }
+
+        async fn export(&self, filter: &ExportFilter) -> anyhow::Result<Vec<MemoryEntry>> {
+            assert_default_export_filter(filter);
+            self.calls.lock().push("export");
+            Ok(Vec::new())
+        }
+
+        async fn store_with_metadata(
+            &self,
+            key: &str,
+            content: &str,
+            category: MemoryCategory,
+            session_id: Option<&str>,
+            namespace: Option<&str>,
+            importance: Option<f64>,
+        ) -> anyhow::Result<()> {
+            assert_eq!(key, "sentinel");
+            assert_eq!(content, "sentinel");
+            assert_eq!(category, MemoryCategory::Core);
+            assert_eq!(session_id, Some("sentinel"));
+            assert_eq!(namespace, Some("sentinel"));
+            assert_eq!(importance, Some(0.75));
+            self.calls.lock().push("store_with_metadata");
+            Ok(())
+        }
+
+        async fn store_with_options(
+            &self,
+            key: &str,
+            content: &str,
+            category: MemoryCategory,
+            session_id: Option<&str>,
+            options: StoreOptions,
+        ) -> anyhow::Result<()> {
+            assert_eq!(key, "sentinel");
+            assert_eq!(content, "sentinel");
+            assert_eq!(category, MemoryCategory::Core);
+            assert_eq!(session_id, Some("sentinel"));
+            assert_eq!(options.namespace.as_deref(), Some("sentinel"));
+            self.calls.lock().push("store_with_options");
+            Ok(())
+        }
+
+        async fn store_with_options_and_agent(
+            &self,
+            key: &str,
+            content: &str,
+            category: MemoryCategory,
+            session_id: Option<&str>,
+            options: StoreOptions,
+            agent_id: Option<&str>,
+        ) -> anyhow::Result<()> {
+            assert_eq!(key, "sentinel");
+            assert_eq!(content, "sentinel");
+            assert_eq!(category, MemoryCategory::Core);
+            assert_eq!(session_id, Some("sentinel"));
+            assert_eq!(options.namespace.as_deref(), Some("sentinel"));
+            assert_eq!(agent_id, Some("sentinel"));
+            self.calls.lock().push("store_with_options_and_agent");
+            Ok(())
+        }
+
+        async fn store_with_agent(
+            &self,
+            key: &str,
+            content: &str,
+            category: MemoryCategory,
+            session_id: Option<&str>,
+            namespace: Option<&str>,
+            importance: Option<f64>,
+            agent_id: Option<&str>,
+        ) -> anyhow::Result<()> {
+            assert_eq!(key, "sentinel");
+            assert_eq!(content, "sentinel");
+            assert_eq!(category, MemoryCategory::Core);
+            assert_eq!(session_id, Some("sentinel"));
+            assert_eq!(namespace, Some("sentinel"));
+            assert_eq!(importance, Some(0.75));
+            assert_eq!(agent_id, Some("sentinel"));
+            self.calls.lock().push("store_with_agent");
+            Ok(())
+        }
+
+        async fn recall_for_agents(
+            &self,
+            allowed_agent_ids: &[&str],
+            query: &str,
+            limit: usize,
+            session_id: Option<&str>,
+            since: Option<&str>,
+            until: Option<&str>,
+        ) -> anyhow::Result<Vec<MemoryEntry>> {
+            assert_eq!(allowed_agent_ids[0], "sentinel");
+            assert_eq!(query, "sentinel");
+            assert_eq!(limit, 3);
+            assert_eq!(session_id, Some("sentinel"));
+            assert_eq!(since, Some("sentinel"));
+            assert_eq!(until, Some("sentinel"));
+            self.calls.lock().push("recall_for_agents");
+            Ok(Vec::new())
+        }
+
+        async fn ensure_agent_uuid(&self, alias: &str) -> anyhow::Result<String> {
+            assert_eq!(alias, "sentinel");
+            self.calls.lock().push("ensure_agent_uuid");
+            Ok("forwarded-value".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn native_memory_binding_forwards_the_principal_scope() {
+        use zeroclaw_api::memory_traits::PrincipalScope;
+        let shared: Arc<dyn Memory> = Arc::new(zeroclaw_memory::NoneMemory::new("none"));
+        let security = Arc::new(SecurityPolicy::default());
+        let binding = NativeMemoryBinding::new(Arc::clone(&shared), Arc::clone(&security));
+        assert!(binding.principal_scope().is_none());
+        let scope = PrincipalScope::new("user:alice");
+        let routed: Arc<dyn Memory> = Arc::new(zeroclaw_memory::PrincipalPlaneMemory::new(
+            Arc::clone(&shared),
+            scope.clone(),
+        ));
+        binding.bind(&shared, routed, &security).unwrap();
+        assert_eq!(binding.principal_scope(), Some(scope));
+    }
+
+    #[tokio::test]
+    async fn native_memory_binding_forwards_all_actual_overrides_and_arguments() {
+        let actual = Arc::new(ForwardingProbe::default());
+        let original: Arc<dyn Memory> = actual.clone();
+        let binding = NativeMemoryBinding::new(original, Arc::new(SecurityPolicy::default()));
+        assert_eq!(binding.role(), actual.role());
+        assert_eq!(binding.alias(), "forwarded-alias");
+        assert_eq!(binding.tool_provenance(), actual.tool_provenance());
+        assert_eq!(binding.name(), "forwarded-backend");
+        binding
+            .store(
+                "sentinel",
+                "sentinel",
+                MemoryCategory::Core,
+                Some("sentinel"),
+            )
+            .await
+            .unwrap();
+        assert!(
+            binding
+                .recall(
+                    "sentinel",
+                    3,
+                    Some("sentinel"),
+                    Some("sentinel"),
+                    Some("sentinel")
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(binding.get("sentinel").await.unwrap().is_none());
+        assert!(
+            binding
+                .get_for_agent("sentinel", "sentinel")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            binding
+                .list(Some(&MemoryCategory::Core), Some("sentinel"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(binding.forget("sentinel").await.unwrap());
+        assert!(
+            binding
+                .forget_for_agent("sentinel", "sentinel")
+                .await
+                .unwrap()
+        );
+        binding
+            .store_for_principal(
+                &PrincipalScope::new("owner:sentinel"),
+                "sentinel",
+                "sentinel",
+                MemoryCategory::Core,
+                Some("sentinel"),
+            )
+            .await
+            .unwrap();
+        assert!(
+            binding
+                .recall_for_principal(
+                    &PrincipalScope::new("owner:sentinel"),
+                    "sentinel",
+                    3,
+                    Some("sentinel"),
+                    Some("sentinel"),
+                    Some("sentinel")
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            binding
+                .list_for_principal(
+                    &PrincipalScope::new("owner:sentinel"),
+                    Some(&MemoryCategory::Core),
+                    Some("sentinel")
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            binding
+                .get_for_principal(&PrincipalScope::new("owner:sentinel"), "sentinel")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            binding
+                .forget_for_principal(&PrincipalScope::new("owner:sentinel"), "sentinel")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            binding
+                .count_for_principal(&PrincipalScope::new("owner:sentinel"))
+                .await
+                .unwrap(),
+            7
+        );
+        assert!(
+            binding
+                .export_for_principal(
+                    &PrincipalScope::new("owner:sentinel"),
+                    &ExportFilter::default()
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            binding
+                .purge_namespace_for_principal(&PrincipalScope::new("owner:sentinel"), "sentinel")
+                .await
+                .unwrap(),
+            7
+        );
+        assert_eq!(
+            binding
+                .purge_session_for_principal(&PrincipalScope::new("owner:sentinel"), "sentinel")
+                .await
+                .unwrap(),
+            7
+        );
+        assert_eq!(binding.purge_namespace("sentinel").await.unwrap(), 7);
+        assert_eq!(binding.purge_session("sentinel").await.unwrap(), 7);
+        assert_eq!(
+            binding
+                .purge_session_for_agent("sentinel", "sentinel")
+                .await
+                .unwrap(),
+            7
+        );
+        assert_eq!(binding.purge_agent("sentinel").await.unwrap(), 7);
+        assert!(binding.export_agent("sentinel").await.unwrap().is_empty());
+        assert_eq!(
+            binding.rename_agent("sentinel", "sentinel").await.unwrap(),
+            7
+        );
+        assert_eq!(binding.count_agent("sentinel").await.unwrap(), 7);
+        assert_eq!(binding.count().await.unwrap(), 7);
+        assert!(binding.health_check().await);
+        binding
+            .supersede_for_agent(&["old".to_owned()], "new", "owner")
+            .await
+            .unwrap();
+        binding
+            .supersede(&["sentinel".to_owned()], "sentinel")
+            .await
+            .unwrap();
+        binding
+            .store_procedural(
+                &[ProceduralMessage {
+                    role: "sentinel".into(),
+                    content: "sentinel".into(),
+                    name: None,
+                }],
+                Some("sentinel"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            binding
+                .count_in_scope(Some("sentinel"), Some(&MemoryCategory::Core))
+                .await
+                .unwrap(),
+            9
+        );
+        assert_eq!(binding.stats().await.unwrap().total_rows, 7);
+        assert_eq!(binding.reindex().await.unwrap(), 7);
+        binding.refresh_embedder("sentinel", Some("sentinel"), "sentinel", 3);
+        assert!(
+            binding
+                .recall_namespaced(
+                    "sentinel",
+                    "sentinel",
+                    3,
+                    Some("sentinel"),
+                    Some("sentinel"),
+                    Some("sentinel")
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            binding
+                .export(&ExportFilter::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        binding
+            .store_with_metadata(
+                "sentinel",
+                "sentinel",
+                MemoryCategory::Core,
+                Some("sentinel"),
+                Some("sentinel"),
+                Some(0.75),
+            )
+            .await
+            .unwrap();
+        binding
+            .store_with_options(
+                "sentinel",
+                "sentinel",
+                MemoryCategory::Core,
+                Some("sentinel"),
+                StoreOptions::default().with_namespace("sentinel"),
+            )
+            .await
+            .unwrap();
+        binding
+            .store_with_options_and_agent(
+                "sentinel",
+                "sentinel",
+                MemoryCategory::Core,
+                Some("sentinel"),
+                StoreOptions::default().with_namespace("sentinel"),
+                Some("sentinel"),
+            )
+            .await
+            .unwrap();
+        binding
+            .store_with_agent(
+                "sentinel",
+                "sentinel",
+                MemoryCategory::Core,
+                Some("sentinel"),
+                Some("sentinel"),
+                Some(0.75),
+                Some("sentinel"),
+            )
+            .await
+            .unwrap();
+        assert!(
+            binding
+                .recall_for_agents(
+                    &["sentinel"],
+                    "sentinel",
+                    3,
+                    Some("sentinel"),
+                    Some("sentinel"),
+                    Some("sentinel")
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            binding.ensure_agent_uuid("sentinel").await.unwrap(),
+            "forwarded-value"
+        );
+        assert_eq!(
+            *actual.calls.lock(),
+            vec![
+                "name",
+                "store",
+                "recall",
+                "get",
+                "get_for_agent",
+                "list",
+                "forget",
+                "forget_for_agent",
+                "store_for_principal",
+                "recall_for_principal",
+                "list_for_principal",
+                "get_for_principal",
+                "forget_for_principal",
+                "count_for_principal",
+                "export_for_principal",
+                "purge_namespace_for_principal",
+                "purge_session_for_principal",
+                "purge_namespace",
+                "purge_session",
+                "purge_session_for_agent",
+                "purge_agent",
+                "export_agent",
+                "rename_agent",
+                "count_agent",
+                "count",
+                "health_check",
+                "supersede_for_agent",
+                "supersede",
+                "store_procedural",
+                "count_in_scope",
+                "stats",
+                "reindex",
+                "refresh_embedder",
+                "recall_namespaced",
+                "export",
+                "store_with_metadata",
+                "store_with_options",
+                "store_with_options_and_agent",
+                "store_with_agent",
+                "recall_for_agents",
+                "ensure_agent_uuid"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn native_memory_binding_refuses_after_use_and_preserves_failed_owner() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let original: Arc<dyn Memory> =
+            Arc::new(zeroclaw_memory::SqliteMemory::new("old", tmp.path()).unwrap());
+        let other: Arc<dyn Memory> = Arc::new(zeroclaw_memory::NoneMemory::new("other"));
+        let security = Arc::new(SecurityPolicy::default());
+        let binding = NativeMemoryBinding::new(Arc::clone(&original), Arc::clone(&security));
+        assert_eq!(
+            binding
+                .bind(&other, Arc::clone(&other), &security)
+                .unwrap_err()
+                .to_string(),
+            "native_memory_binding_owner_mismatch"
+        );
+        assert!(binding.routed.get().is_none());
+        assert_eq!(
+            binding
+                .bind(
+                    &original,
+                    Arc::clone(&other),
+                    &Arc::new(SecurityPolicy::default())
+                )
+                .unwrap_err()
+                .to_string(),
+            "native_memory_binding_owner_mismatch"
+        );
+        assert!(
+            binding.routed.get().is_none(),
+            "same-valued policy is not the actual creator's Arc"
+        );
+        binding
+            .store("used", "old-store", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            binding
+                .bind(&original, Arc::clone(&other), &security)
+                .unwrap_err()
+                .to_string(),
+            "native_memory_binding_operation_already_started"
+        );
+        assert!(binding.routed.get().is_none());
+        assert_eq!(
+            original.get("used").await.unwrap().unwrap().content,
+            "old-store"
+        );
+        // The synchronous mutator must also make later rebinding ineligible.
+        let fresh = NativeMemoryBinding::new(Arc::clone(&original), Arc::clone(&security));
+        fresh.refresh_embedder("none", None, "none", 0);
+        assert_eq!(
+            fresh
+                .bind(&original, other, &security)
+                .unwrap_err()
+                .to_string(),
+            "native_memory_binding_operation_already_started"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_memory_inflight_operation_refuses_binding_without_holding_a_lock_across_await()
+    {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backing: Arc<dyn Memory> =
+            Arc::new(zeroclaw_memory::SqliteMemory::new("inflight", tmp.path()).unwrap());
+        let actual = Arc::new(ForwardingProbe {
+            backing: Some(Arc::clone(&backing)),
+            ..Default::default()
+        });
+        let original: Arc<dyn Memory> = actual.clone();
+        let security = Arc::new(SecurityPolicy::default());
+        let binding = Arc::new(NativeMemoryBinding::new(
+            Arc::clone(&original),
+            Arc::clone(&security),
+        ));
+        let origins = NativeMemoryOrigins::default();
+        let running = origins.construct(NativeMemoryKind::Store, &binding);
+        assert!(origins.prove(&running).is_some());
+        let task = ::zeroclaw_spawn::spawn!(async move {
+            running
+                .execute(serde_json::json!({"key":"sentinel", "content":"sentinel"}))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), actual.entered.notified())
+            .await
+            .unwrap();
+        let target: Arc<dyn Memory> = Arc::new(zeroclaw_memory::NoneMemory::new("private"));
+        assert_eq!(
+            binding
+                .bind(&original, target, &security)
+                .unwrap_err()
+                .to_string(),
+            "native_memory_binding_operation_already_started",
+            "do not wait for or retarget an in-flight operation"
+        );
+        assert!(binding.routed.get().is_none());
+        actual.release.notify_one();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(result.success);
+        assert_eq!(
+            backing.get("sentinel").await.unwrap().unwrap().content,
+            "sentinel"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_memory_bind_before_use_preserves_override_refusal_and_weak_lifetime() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let original: Arc<dyn Memory> =
+            Arc::new(zeroclaw_memory::SqliteMemory::new("old", tmp.path()).unwrap());
+        let security = Arc::new(SecurityPolicy::default());
+        let binding = Arc::new(NativeMemoryBinding::new(
+            Arc::clone(&original),
+            Arc::clone(&security),
+        ));
+        let weak = Arc::downgrade(&binding);
+        let origins = NativeMemoryOrigins::default();
+        let native = origins.construct(NativeMemoryKind::Store, &binding);
+        let witness = origins.prove(&native).unwrap();
+        let scope = PrincipalScope::new("owner:one");
+        let routed: Arc<dyn Memory> = Arc::new(zeroclaw_memory::PrincipalPlaneMemory::new(
+            Arc::clone(&original),
+            scope.clone(),
+        ));
+        binding
+            .bind(&original, Arc::clone(&routed), &security)
+            .unwrap();
+        binding
+            .bind(&original, Arc::clone(&routed), &security)
+            .unwrap();
+        let foreign: Arc<dyn Memory> = Arc::new(zeroclaw_memory::NoneMemory::new("foreign"));
+        assert!(binding.bind(&original, foreign, &security).is_err());
+        binding
+            .store("private", "bound-store", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        assert!(original.get("private").await.unwrap().is_none());
+        assert_eq!(
+            original
+                .get_for_principal(&scope, "private")
+                .await
+                .unwrap()
+                .unwrap()
+                .content,
+            "bound-store"
+        );
+        assert!(
+            binding.purge_agent("any").await.is_err(),
+            "forward the actual private-plane refusal"
+        );
+        drop(binding);
+        assert!(
+            weak.upgrade().is_some(),
+            "actual native Tool owns its Memory binding"
+        );
+        drop(native);
+        assert!(witness.actual.upgrade().is_none());
+        assert!(witness.binding.upgrade().is_none());
+        assert!(
+            weak.upgrade().is_none(),
+            "origin metadata must not own the resource"
         );
     }
 }

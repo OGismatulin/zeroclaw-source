@@ -129,7 +129,7 @@ async fn start_reasoning_delegate_server(
             }
         }
     });
-    (LocalChatServer { uri, _task: task }, bodies)
+    (LocalChatServer::ungated(uri, task), bodies)
 }
 
 async fn check_delegate_reasoning_mode(
@@ -189,6 +189,13 @@ async fn check_delegate_reasoning_mode_capture(
     if mode == "h2_fallback" {
         config.reliability.provider_retries = 1;
     }
+    let risk_profile = config.agents[&delegate_alias].risk_profile.to_string();
+    config
+        .risk_profiles
+        .get_mut(&risk_profile)
+        .unwrap()
+        .auto_approve
+        .push("echo_tool".into());
     let primary = config.providers.models.custom.get_mut("primary").unwrap();
     primary.base.fallback.clear();
     primary.base.model = Some(fixture_model.clone());
@@ -465,7 +472,7 @@ async fn delegate_stream_reasoning_survives_main_history_owner_next_turn() {
         .clear();
     let tool = fallback_delegate_tool(Arc::new(config.clone()), None);
     let (provider, _, _) = tool
-        .build_target_provider("custom.primary", "custom", None)
+        .build_target_provider("target", "custom.primary", "custom", None)
         .unwrap();
     assert!(provider.supports_reasoning_only_history());
     let registry =
@@ -474,6 +481,7 @@ async fn delegate_stream_reasoning_survives_main_history_owner_next_turn() {
         ChatMessage::system("fixture"),
         ChatMessage::user("first turn"),
     ];
+    let mut history_has_trim_breadcrumb = false;
     for index in 0..2 {
         if index == 1 {
             history.push(ChatMessage::user("next turn"));
@@ -482,6 +490,8 @@ async fn delegate_stream_reasoning_survives_main_history_owner_next_turn() {
             Some(&config),
             provider.as_ref(),
             &mut history,
+            &mut history_has_trim_breadcrumb,
+            &mut None,
             &registry,
             &NoopObserver,
             "custom.primary",
@@ -493,6 +503,7 @@ async fn delegate_stream_reasoning_survives_main_history_owner_next_turn() {
             &config.multimodal,
             6,
             None,
+            None,
             &[],
             &[],
             None,
@@ -500,6 +511,7 @@ async fn delegate_stream_reasoning_survives_main_history_owner_next_turn() {
             false,
             false,
             0,
+            usize::MAX,
             32_000,
             None,
             None,

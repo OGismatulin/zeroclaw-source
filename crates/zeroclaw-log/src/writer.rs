@@ -2,8 +2,8 @@
 //!
 //! RAM contract: a single event lands in two allocations (the JSON line
 //! that goes to disk + the `serde_json::Value` clone that goes to the
-//! broadcast hook). Rolling rotation streams through `BufReader::lines`
-//! into a temp file rather than slurping the whole file into a `String`.
+//! broadcast hook). Rolling trim streams one line of bytes at a time into a
+//! temp file.
 //!
 //! ## Hot-path write concurrency model
 //!
@@ -25,9 +25,9 @@
 //! pending writes.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -40,6 +40,8 @@ use crate::config::{LlmRequestPayloadPolicy, LogConfig, ResolvedPolicy, StorageP
 use crate::event::LogEvent;
 use crate::migrate;
 use crate::observer_bridge;
+use crate::reader::{ArchiveOrder, SEQ_WIDTH, list_archives, split_base_ext};
+use crate::temp_guard::create_exclusive_temp;
 use anyhow::{Context, Result};
 use serde_json::Value;
 
@@ -80,6 +82,17 @@ const IDLE_TICK: Duration = Duration::from_millis(50);
 /// path: reload continues waiting to preserve exclusive ownership.
 const SHUTDOWN_WARN_AFTER: Duration = Duration::from_millis(500);
 
+/// How far a `Rolling` file may run past `max_entries` before it is trimmed,
+/// as a divisor of `max_entries`: 4 lets it hold a quarter more. Trimming
+/// rewrites the whole retained window, so this is what spreads one rewrite
+/// over many appends instead of paying for it on each. See
+/// `trim_rolling_window`.
+const ROLLING_TRIM_SLACK_DIVISOR: usize = 4;
+
+/// `WorkerState::rolling_rows` when the worker holds no current count: at
+/// start, after a trim, and after a failed write.
+const ROLLING_ROWS_UNKNOWN: u64 = u64::MAX;
+
 /// A unit of work sent from the async runtime to the disk-persistence
 /// worker. The `Value` payload is unavoidable because we serialize once
 /// on the producer side to keep the queue small.
@@ -109,10 +122,31 @@ type WorkerDead = Arc<AtomicBool>;
 struct WorkerState {
     policy: ResolvedPolicy,
     worker_dead: WorkerDead,
-    rolling_lines: AtomicUsize,
+    /// Non-empty JSONL lines written to the *current* active segment since
+    /// the last rotation. Reset to `0` whenever `rotate_active` runs
+    /// (date, size, or entry-count trigger). Seeded at worker startup by
+    /// counting the existing active file so a restart resumes the correct
+    /// count instead of rotating prematurely (or too late) after reload.
+    line_count: AtomicU64,
+    /// Non-empty JSONL lines in the active file under `Rolling`, as this
+    /// worker last knew it. The file is the source of truth; this is the
+    /// count read from it, advanced once per append so that an append does
+    /// not have to read the file again. `ROLLING_ROWS_UNKNOWN` when the
+    /// worker starts, after every trim, and after a failed write, so the
+    /// next append reads the file instead of trusting a count that may have
+    /// gone stale. Nothing reads it under any other policy.
+    rolling_rows: AtomicU64,
+    /// Sequence number for the next archive this writer creates.
+    ///
+    /// Stamped into the archive name so segment order is fixed at write time
+    /// rather than inferred by a reader from mtimes. Under a policy that owns
+    /// archives it is seeded at startup from the highest number already on
+    /// disk and the best-effort high-water sidecar, so the series normally
+    /// keeps increasing across restarts and reloads even after retention
+    /// removes older archives. Under any other policy nothing reads it and it
+    /// holds a placeholder (see `initial_archive_seq`).
+    next_archive_seq: AtomicU64,
 }
-
-const LINES_UNKNOWN: usize = usize::MAX;
 
 /// Producer-facing state. The `tx` sender is NOT shared with the worker
 /// so the channel's [`Disconnected`](std::sync::mpsc::TrySendError::Disconnected)
@@ -188,10 +222,17 @@ fn init_from_config_with_migration_and_shutdown_warning<F>(
     let worker_dead: WorkerDead = Arc::new(AtomicBool::new(false));
 
     if policy.storage.is_enabled() {
+        let initial_line_count = if policy.max_entries_per_segment > 0 {
+            seed_line_count(&policy.path)
+        } else {
+            0
+        };
         let worker_state = Arc::new(WorkerState {
             policy: policy.clone(),
             worker_dead: Arc::clone(&worker_dead),
-            rolling_lines: AtomicUsize::new(LINES_UNKNOWN),
+            line_count: AtomicU64::new(initial_line_count),
+            rolling_rows: AtomicU64::new(ROLLING_ROWS_UNKNOWN),
+            next_archive_seq: AtomicU64::new(initial_archive_seq(&policy)),
         });
         spawn_worker(rx, worker_state);
     } else {
@@ -300,6 +341,9 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
     let mut writes_since_sync: u64 = 0;
     let mut last_sync = Instant::now();
     let mut shutdown_ack = None;
+    // A previous writer, or a write that failed partway, may have left a
+    // record without its line terminator.
+    let mut check_tail = true;
 
     loop {
         let job = match rx.recv_timeout(IDLE_TICK) {
@@ -311,7 +355,12 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
         if let Some(job) = job {
             match job {
                 WriterJob::Write(value) => {
-                    if let Err(err) = write_one(&state, &value) {
+                    if let Err(err) = write_one(&state, &value, check_tail) {
+                        check_tail = true;
+                        // The failure may have landed part of a row, or none.
+                        state
+                            .rolling_rows
+                            .store(ROLLING_ROWS_UNKNOWN, Ordering::Relaxed);
                         tracing::warn!(
                             target: "zeroclaw_log_internal",
                             error = ?err,
@@ -319,6 +368,7 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
                             "log: worker write failed"
                         );
                     } else {
+                        check_tail = false;
                         writes_since_sync += 1;
                     }
                 }
@@ -375,21 +425,62 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
 /// rotation hooks inline (so they can rename the file out from under
 /// the next write), and drops the handle on return. No `sync_data` —
 /// durability is the worker's periodic `sync_all`.
-fn write_one(state: &Arc<WorkerState>, value: &Value) -> Result<()> {
+fn write_one(state: &Arc<WorkerState>, value: &Value, check_tail: bool) -> Result<()> {
     // Date-boundary rotation runs *before* the append so a new day's
     // first event lands in a fresh file. Idempotent when no rotation
     // is needed.
     if state.policy.storage == StoragePolicy::Rotating {
-        maybe_rotate_for_date(state)?;
-    }
-    if state.policy.storage == StoragePolicy::Rolling && !state.policy.path.exists() {
-        state.rolling_lines.store(LINES_UNKNOWN, Ordering::Relaxed);
+        if maybe_rotate_for_date(state)? {
+            state.line_count.store(0, Ordering::Relaxed);
+        }
+        // The counter is seeded from the existing active file at startup, so
+        // a file that already sits at (or above) the cap — an operator
+        // enabling this mode on an existing log, or a reload from another
+        // policy — must rotate *before* this append. Rotating only after the
+        // append would leave `cap + 1` entries in the archive and break the
+        // "maximum N entries per segment" contract. A freshly rotated file
+        // has count 0, so this is a no-op on the steady-state path.
+        if maybe_rotate_for_entry_count(state)? {
+            state.line_count.store(0, Ordering::Relaxed);
+        }
     }
     let mut file = open_active_file(state)?;
+    // Read after the pre-append rotations so adding the separator cannot
+    // change the timestamp used to decide which day owns the old file.
+    let needs_separator = if check_tail && file.metadata()?.len() != 0 {
+        match has_unterminated_tail(&state.policy.path) {
+            Ok(needs_separator) => needs_separator,
+            Err(err) => {
+                tracing::warn!(
+                    target: "zeroclaw_log_internal",
+                    error = ?err,
+                    path = %state.policy.path.display(),
+                    "log: could not inspect the last row before append"
+                );
+                // Read access can be unavailable even when the writer can append.
+                // A separator still isolates the new event from any partial row.
+                true
+            }
+        }
+    } else {
+        false
+    };
+    if needs_separator {
+        file.write_all(b"\n")
+            .context("terminating the last log row before append")?;
+    }
     write_jsonl_line(&mut file, value)?;
     match state.policy.storage {
-        StoragePolicy::Rolling => trim_to_last_entries(state)?,
-        StoragePolicy::Rotating => maybe_rotate_for_size(state)?,
+        StoragePolicy::Rolling => trim_rolling_window(state)?,
+        StoragePolicy::Rotating => {
+            state.line_count.fetch_add(1, Ordering::Relaxed);
+            // Triggers are mutually exclusive per write: the first one that
+            // fires rotates the file and resets the count, so a later
+            // trigger in the same call never fires against a stale file.
+            if maybe_rotate_for_size(state)? || maybe_rotate_for_entry_count(state)? {
+                state.line_count.store(0, Ordering::Relaxed);
+            }
+        }
         StoragePolicy::None | StoragePolicy::Full => {}
     }
     Ok(())
@@ -404,10 +495,7 @@ fn sync_active_file(state: &Arc<WorkerState>) -> Result<()> {
     Ok(())
 }
 
-/// Open (or create) the active log file in append mode with the
-/// 0o600 Unix permission bit. Called once at worker startup and again
-/// after any operation that may have renamed the file out from under
-/// us (rotation, rolling trim).
+/// Open or create the active log file in append mode with Unix mode 0o600.
 fn open_active_file(state: &Arc<WorkerState>) -> Result<File> {
     if let Some(parent) = state.policy.path.parent() {
         fs::create_dir_all(parent)
@@ -431,6 +519,16 @@ fn open_active_file(state: &Arc<WorkerState>) -> Result<File> {
     Ok(file)
 }
 
+fn has_unterminated_tail(path: &Path) -> Result<bool> {
+    let mut file = File::open(path).context("opening the active log to read its last byte")?;
+    file.seek(SeekFrom::End(-1))
+        .context("seeking to the last byte of the active log")?;
+    let mut last_byte = [0];
+    file.read_exact(&mut last_byte)
+        .context("reading the last byte of the active log")?;
+    Ok(last_byte != *b"\n")
+}
+
 /// Public accessor for the canonical log file path. Used by the gateway's
 /// `/api/logs` endpoint to know which file to stream.
 pub fn runtime_trace_path() -> Option<PathBuf> {
@@ -449,6 +547,25 @@ pub fn active_log_path() -> Option<PathBuf> {
         .map(|s| s.policy.path.clone())
 }
 
+/// The active log path paired with whether the installed storage policy owns
+/// timestamped archives. `None` when persistence is disabled at the writer
+/// layer, matching [`active_log_path`].
+///
+/// Query entry points need both halves: the path says *where* to read, and the
+/// flag says whether archives next to it are part of this policy's logical
+/// stream. Reading the flag from the same writer state that produced the path
+/// keeps the two consistent; deriving it from a separate config snapshot could
+/// disagree with the writer actually running.
+pub fn active_log_query_scope() -> Option<(PathBuf, bool)> {
+    current_state()
+        .filter(|s| s.policy.storage.is_enabled())
+        .map(|s| (s.policy.path.clone(), s.policy.storage.reads_archives()))
+}
+
+/// Wait for the active persistence writer's ordered flush acknowledgement.
+///
+/// Disabled persistence is a no-op. The final sync and worker errors are
+/// reported; this is not a successful-delivery receipt for each queued event.
 pub fn flush() -> Result<()> {
     let Some(state) = current_state() else {
         return Ok(());
@@ -469,6 +586,7 @@ pub fn flush() -> Result<()> {
         .context("log writer worker disconnected before reporting flush result")?
 }
 
+/// Compatibility entry point for callers using the original test helper.
 pub fn flush_for_test() -> Result<()> {
     flush()
 }
@@ -516,6 +634,7 @@ pub fn record_event(event: LogEvent) {
     };
 
     observer_bridge::forward(&event);
+    crate::export_bridge::forward(&event);
 
     if let Some(hook) = current_broadcast_hook() {
         let mut broadcast_value = value.clone();
@@ -648,66 +767,99 @@ fn write_jsonl_line<W: Write + ?Sized>(writer: &mut W, value: &Value) -> Result<
     Ok(())
 }
 
+/// Rows a `Rolling` file may hold before it is trimmed back to `max_entries`.
+fn rolling_trim_threshold(max_entries: usize) -> u64 {
+    max_entries.saturating_add(max_entries / ROLLING_TRIM_SLACK_DIVISOR) as u64
+}
+
+/// Rolling retention for the row `write_one` has just appended.
+///
+/// Keeping only the newest `max_entries` rows means rewriting the file:
+/// nothing drops rows from the front of a file in place. Doing that after
+/// every append past the cap made each event cost a read and a copy of the
+/// whole window. So the file is allowed to run past the cap by a quarter
+/// (`ROLLING_TRIM_SLACK_DIVISOR`) and is then cut back to exactly
+/// `max_entries`: one rewrite for every `max_entries / 4 + 1` appends. While
+/// this worker is the only writer and its trims succeed, the newest
+/// `max_entries` rows are on disk throughout, with up to a quarter as many
+/// older rows ahead of them until the next trim. A cap under four has no
+/// slack and still trims on every append past it.
+///
+/// The row count is this worker's own. It is read from the file, already
+/// holding the new row, by the first append after the worker starts, after
+/// each trim and after a failed write, and counted up per append in between.
+/// A row another process appends in that stretch is not in it, so the file
+/// can pass the threshold by that much until a worker next reads it. A file
+/// that a writer with no trim of its own keeps appending to is therefore cut
+/// back only as often as this worker's own appends pass the threshold.
+fn trim_rolling_window(state: &Arc<WorkerState>) -> Result<()> {
+    let rows = match state.rolling_rows.load(Ordering::Relaxed) {
+        // The file already holds the row just appended.
+        ROLLING_ROWS_UNKNOWN => count_nonempty_lines(&state.policy.path)? as u64,
+        known => known.saturating_add(1),
+    };
+    if rows <= rolling_trim_threshold(state.policy.max_entries) {
+        state.rolling_rows.store(rows, Ordering::Relaxed);
+        return Ok(());
+    }
+    // The trim replaces the file, and may fail partway. Either way the next
+    // append reads what is on disk rather than a count from before it.
+    state
+        .rolling_rows
+        .store(ROLLING_ROWS_UNKNOWN, Ordering::Relaxed);
+    trim_to_last_entries(state)
+}
+
 /// Rolling trim. Streams the file line-by-line into a temp file, keeping
 /// the last `max_entries` lines, then atomically renames. Never loads the
 /// whole file into memory.
 fn trim_to_last_entries(state: &Arc<WorkerState>) -> Result<()> {
-    // fork(#53): trim in batches off a cached line count; per-event full-file count + rewrite
-    // made the writer queue lag minutes behind under load (prod 2026-10-04).
-    let cached = state.rolling_lines.load(Ordering::Relaxed);
-    let total = if cached == LINES_UNKNOWN {
-        count_nonempty_lines(&state.policy.path)?
-    } else {
-        cached + 1
-    };
-    state.rolling_lines.store(total, Ordering::Relaxed);
-    let slack = (state.policy.max_entries / 10).max(1);
-    if total <= state.policy.max_entries + slack {
+    // Count lines first (cheap pass).
+    let total = count_nonempty_lines(&state.policy.path)?;
+    if total <= state.policy.max_entries {
         return Ok(());
     }
     let skip = total - state.policy.max_entries;
 
     // fork(#35): a unique temp name (tmp.<pid>.<nanos>) under create_new leaked one
     // full copy of the tail every time the writer failed to reach the rename — a
-    // killed daemon (deploy, respawn, machine restart) or any I/O error, since the
-    // error path has no cleanup. Measured 2026-08-26 in production: 51 orphans /
-    // 246 MiB after 13 deploys. A fixed name is self-healing: the next trim reuses
-    // (and truncates) whatever the previous attempt left behind, so at most one temp
-    // file can exist per workspace, and no directory scan lands on this hot path
-    // (rolling storage trims on every event). Safe because the log worker is
-    // single-threaded and the manager reaps the old daemon before spawning its
-    // replacement.
+    // killed daemon (deploy, respawn, machine restart), since the cleanup guard
+    // below never runs there. Measured 2026-08-26 in production: 51 orphans /
+    // 246 MiB after 13 deploys. A fixed name is self-healing: the next trim replaces
+    // whatever the previous attempt left behind, so at most one temp file can exist
+    // per workspace, and no directory scan lands on this path. Safe because the log
+    // worker is single-threaded and the manager reaps the old daemon before spawning
+    // its replacement.
     let tmp = state.policy.path.with_extension("tmp");
+    let _ = fs::remove_file(&tmp);
 
+    // The guard lives outside the inner block and the file is moved into the
+    // `BufWriter` inside it, so the handle is closed before the guard can
+    // remove the temp file.
+    let (out_file, mut temp_cleanup) = create_exclusive_temp(&tmp, "trim")?;
     {
-        let mut opts = OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let out_file = opts
-            .open(&tmp)
-            .with_context(|| format!("creating trim temp file {}", tmp.display()))?;
         let mut out = BufWriter::new(out_file);
 
         let in_file = fs::File::open(&state.policy.path)
             .with_context(|| format!("opening log for trim: {}", state.policy.path.display()))?;
-        let reader = BufReader::new(in_file);
-
-        let mut index: usize = 0;
-        for line in reader.lines() {
-            let line = line.context("reading log line during trim")?;
-            if line.trim().is_empty() {
-                continue;
+        let mut reader = BufReader::new(in_file);
+        let mut line = Vec::new();
+        let mut index = 0;
+        loop {
+            line.clear();
+            if reader
+                .read_until(b'\n', &mut line)
+                .context("reading log line during trim")?
+                == 0
+            {
+                break;
             }
-            if index >= skip {
-                out.write_all(line.as_bytes())
-                    .context("writing trim line")?;
-                out.write_all(b"\n").context("writing trim newline")?;
+            if !is_blank_log_line(&line) {
+                if index >= skip {
+                    out.write_all(&line).context("writing trim line")?;
+                }
+                index += 1;
             }
-            index += 1;
         }
         out.flush().context("flushing trim file")?;
         out.into_inner()
@@ -721,7 +873,7 @@ fn trim_to_last_entries(state: &Arc<WorkerState>) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
-    state.rolling_lines.store(LINES_UNKNOWN, Ordering::Relaxed);
+    before_trim_rename_hook()?;
     fs::rename(&tmp, &state.policy.path).with_context(|| {
         format!(
             "renaming trim temp {} → {}",
@@ -729,38 +881,98 @@ fn trim_to_last_entries(state: &Arc<WorkerState>) -> Result<()> {
             state.policy.path.display()
         )
     })?;
-    state
-        .rolling_lines
-        .store(state.policy.max_entries, Ordering::Relaxed);
+    temp_cleanup.disarm();
 
     Ok(())
+}
+
+// Test seam: fails the trim after the temp file is fully written and before
+// the rename, the window in which every earlier error path leaked the file.
+// Thread-local, so a test must call `trim_to_last_entries` from its own
+// thread rather than through the worker.
+#[cfg(test)]
+thread_local! {
+    static FAIL_BEFORE_TRIM_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn before_trim_rename_hook() -> Result<()> {
+    if FAIL_BEFORE_TRIM_RENAME.with(std::cell::Cell::get) {
+        anyhow::bail!("injected failure before trim rename");
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn before_trim_rename_hook() -> Result<()> {
+    Ok(())
+}
+
+/// Treat undecodable rows as nonblank so they age out with the retained window.
+fn is_blank_log_line(line: &[u8]) -> bool {
+    std::str::from_utf8(line).is_ok_and(|text| text.trim().is_empty())
 }
 
 fn count_nonempty_lines(path: &Path) -> Result<usize> {
     let file = fs::File::open(path)
         .with_context(|| format!("opening log to count lines: {}", path.display()))?;
-    let reader = BufReader::new(file);
-    let mut n = 0usize;
-    for line in reader.lines() {
-        let line = line.context("reading log line for count")?;
-        if !line.trim().is_empty() {
-            n += 1;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut count = 0;
+    loop {
+        line.clear();
+        if reader
+            .read_until(b'\n', &mut line)
+            .context("reading log line for count")?
+            == 0
+        {
+            return Ok(count);
+        }
+        if !is_blank_log_line(&line) {
+            count += 1;
         }
     }
-    Ok(n)
+}
+
+/// Seed the in-memory line counter at worker startup. A missing active file
+/// is the normal state for a fresh workspace and returns `0` silently.
+/// Any other I/O error is logged at `warn` level and also returns `0` so the
+/// worker can start rather than panicking; it will self-correct once enough
+/// events are written to trigger an entry-count rotation.
+fn seed_line_count(path: &Path) -> u64 {
+    match count_nonempty_lines(path) {
+        Ok(n) => n as u64,
+        Err(ref err)
+            if err
+                .root_cause()
+                .downcast_ref::<std::io::Error>()
+                .map(|e| e.kind() == std::io::ErrorKind::NotFound)
+                .unwrap_or(false) =>
+        {
+            0
+        }
+        Err(err) => {
+            tracing::warn!(
+                target: "zeroclaw_log",
+                error = ?err,
+                "log: could not seed entry-count from active file; starting from 0"
+            );
+            0
+        }
+    }
 }
 
 /// Rotate the active file to an archive when it has crossed a UTC day boundary
 /// since its last write. No-op when daily rotation is off, the file is absent,
-/// or it was last written today.
-fn maybe_rotate_for_date(state: &Arc<WorkerState>) -> Result<()> {
+/// or it was last written today. Returns `true` when a rotation occurred.
+fn maybe_rotate_for_date(state: &Arc<WorkerState>) -> Result<bool> {
     if !state.policy.rotate_daily {
-        return Ok(());
+        return Ok(false);
     }
     let path = &state.policy.path;
     let meta = match fs::metadata(path) {
         Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => {
             return Err(err)
                 .with_context(|| format!("stat log for date rotation: {}", path.display()));
@@ -768,27 +980,28 @@ fn maybe_rotate_for_date(state: &Arc<WorkerState>) -> Result<()> {
     };
     // An empty active file has nothing worth archiving.
     if meta.len() == 0 {
-        return Ok(());
+        return Ok(false);
     }
     let modified: DateTime<Utc> = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH).into();
     if modified.date_naive() < Utc::now().date_naive() {
         rotate_active(state, modified)?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Rotate the active file when a just-completed append left it at or above the
 /// configured byte budget. No-op when size rotation is disabled (`max_bytes`
-/// `== 0`) or the file is under budget.
-fn maybe_rotate_for_size(state: &Arc<WorkerState>) -> Result<()> {
+/// `== 0`) or the file is under budget. Returns `true` when a rotation occurred.
+fn maybe_rotate_for_size(state: &Arc<WorkerState>) -> Result<bool> {
     let max = state.policy.max_bytes;
     if max == 0 {
-        return Ok(());
+        return Ok(false);
     }
     let path = &state.policy.path;
     let meta = match fs::metadata(path) {
         Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => {
             return Err(err)
                 .with_context(|| format!("stat log for size rotation: {}", path.display()));
@@ -799,15 +1012,59 @@ fn maybe_rotate_for_size(state: &Arc<WorkerState>) -> Result<()> {
         // matching date rotation, so the archive name reflects its contents.
         let when: DateTime<Utc> = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH).into();
         rotate_active(state, when)?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
+}
+
+/// Rotate the active file when the in-memory line counter says the segment has
+/// reached the configured entry cap. Returns `true` when a rotation occurred.
+fn maybe_rotate_for_entry_count(state: &Arc<WorkerState>) -> Result<bool> {
+    let cap = state.policy.max_entries_per_segment;
+    if cap == 0 {
+        return Ok(false);
+    }
+    let count = state.line_count.load(Ordering::Relaxed);
+    if count < cap as u64 {
+        return Ok(false);
+    }
+    let path = &state.policy.path;
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("stat log for entry-count rotation: {}", path.display()));
+        }
+    };
+    if meta.len() == 0 {
+        return Ok(false);
+    }
+    let when: DateTime<Utc> = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH).into();
+    rotate_active(state, when)?;
+    Ok(true)
 }
 
 fn rotate_active(state: &Arc<WorkerState>, when: DateTime<Utc>) -> Result<()> {
+    // The sequence is only seeded from disk when the policy owns archives, so a
+    // rotation under any other policy would stamp a meaningless number and add
+    // an archive to a series that nothing reads. Refuse before touching the
+    // log: a debug assertion is compiled out of release builds, where the
+    // rotation would go ahead.
+    if !state.policy.storage.reads_archives() {
+        anyhow::bail!("rotate_active reached under a policy that does not own archives");
+    }
     let path = &state.policy.path;
-    let archive = archive_path(path, when)?;
+    // Claim the next number before renaming so the archive name records where
+    // this segment falls in the series.
+    let seq = state.next_archive_seq.fetch_add(1, Ordering::Relaxed);
+    let archive = archive_path(path, when, seq)?;
     fs::rename(path, &archive)
         .with_context(|| format!("rotating log {} → {}", path.display(), archive.display()))?;
+
+    // Record the number before retention runs: retention may delete this very
+    // archive, and the series must not fall back to it on the next restart.
+    record_seq_watermark(path, seq);
 
     #[cfg(unix)]
     {
@@ -819,9 +1076,107 @@ fn rotate_active(state: &Arc<WorkerState>, when: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
+/// Path of the sidecar that records the highest archive sequence ever issued.
+///
+/// Sits next to the active log as `<basename>.seq`, which does not match the
+/// archive-name shape, so `list_archives` never mistakes it for a segment.
+fn seq_watermark_path(active: &Path) -> PathBuf {
+    let dir = active.parent().unwrap_or_else(|| Path::new("."));
+    let name = active
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("runtime-trace");
+    dir.join(format!("{name}.seq"))
+}
+
+/// Record `seq` as the highest number ever issued, if it beats what is stored.
+///
+/// Best-effort: a failure here costs monotonicity across a wipe-and-restart,
+/// which the reader already handles as an unresolvable cursor, so it must never
+/// fail the append that triggered the rotation.
+fn record_seq_watermark(active: &Path, seq: u64) {
+    let path = seq_watermark_path(active);
+    let stored = read_seq_watermark(active);
+    if stored >= seq {
+        return;
+    }
+    if let Err(err) = fs::write(&path, seq.to_string()) {
+        tracing::warn!(
+            target: "zeroclaw_log_internal",
+            error = ?err,
+            path = %path.display(),
+            "log: could not record the rotation sequence high-water mark; a later \
+             restart may reuse a number if retention removes every archive",
+        );
+    }
+}
+
+/// Highest sequence recorded by a previous run, or `0` when there is none.
+fn read_seq_watermark(active: &Path) -> u64 {
+    fs::read_to_string(seq_watermark_path(active))
+        .ok()
+        .and_then(|raw| raw.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// The value `WorkerState::next_archive_seq` starts from.
+///
+/// Only a policy that owns archives reads the disk. Listing the log directory
+/// costs time proportional to its entry count and runs while the daemon holds
+/// config ownership, so the other policies skip it: they never create archives
+/// and never read this number. `1` is what `seed_archive_seq` returns for a
+/// directory with no archives and no sidecar.
+fn initial_archive_seq(policy: &ResolvedPolicy) -> u64 {
+    if policy.storage.reads_archives() {
+        seed_archive_seq(&policy.path)
+    } else {
+        1
+    }
+}
+
+/// The next archive sequence number to issue.
+///
+/// Taken from two sources, whichever is higher: the numbered archives still on
+/// disk, and a small sidecar recording the highest number ever issued. The
+/// archives alone are not enough. Age-based retention can delete every numbered
+/// archive, and a restart would then begin again at 1 while a client still
+/// holds a cursor naming sequence 1. That cursor is supposed to be
+/// unresolvable, but it would instead bind to an unrelated future archive and
+/// show the client history it never asked for. The sidecar keeps the series
+/// monotonic across that wipe.
+///
+/// Legacy archives written before numbering existed contribute nothing here.
+/// They sort before every numbered archive, so starting a fresh series at 1
+/// alongside them is correct.
+fn seed_archive_seq(active: &Path) -> u64 {
+    let on_disk = match list_archives(active) {
+        Ok(archives) => archives
+            .iter()
+            .filter_map(|(_, order)| match order {
+                ArchiveOrder::Seq(n) => Some(*n),
+                ArchiveOrder::Legacy(_) => None,
+            })
+            .max()
+            .unwrap_or(0),
+        Err(err) => {
+            // A directory that cannot be listed is reported by the query path
+            // as well. The watermark below still bounds the series, so this
+            // only loses the archives-on-disk half of the comparison.
+            tracing::warn!(
+                target: "zeroclaw_log",
+                error = ?err,
+                path = %active.display(),
+                "log: could not read existing archives to seed the rotation sequence",
+            );
+            0
+        }
+    };
+    on_disk.max(read_seq_watermark(active)).saturating_add(1)
+}
+
 /// Build the archive path for `path`, stamping the timestamp before the
 /// extension and disambiguating same-second rotations with a numeric suffix.
-fn archive_path(path: &Path, when: DateTime<Utc>) -> Result<PathBuf> {
+fn archive_path(path: &Path, when: DateTime<Utc>, seq: u64) -> Result<PathBuf> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path
         .file_name()
@@ -830,14 +1185,22 @@ fn archive_path(path: &Path, when: DateTime<Utc>) -> Result<PathBuf> {
     let (base, ext) = split_base_ext(file_name);
     let stamp = when.format("%Y%m%d-%H%M%S").to_string();
 
-    // The existence check and subsequent `fs::rename` are called from
-    // the single-threaded worker, so the check-then-rename has no
-    // in-process race.
-    let mut candidate = dir.join(format!("{base}.{stamp}{ext}"));
-    let mut n = 1u32;
+    // The sequence number leads so the name itself carries segment order: a
+    // reader sorts by it and never has to infer order from mtimes, which are
+    // an observation made at enumeration time and can misorder segments when
+    // several rotations land during one read. The stamp stays for operators
+    // reading the directory.
+    //
+    // The existence check and the subsequent `fs::rename` both run on the
+    // single-threaded worker, so this check-then-rename has no in-process
+    // race. A collision here means the seeded series overlapped something on
+    // disk; bumping the sequence keeps names unique and order intact.
+    let mut seq = seq;
+    let width = SEQ_WIDTH;
+    let mut candidate = dir.join(format!("{base}.{seq:0width$}-{stamp}{ext}"));
     while candidate.exists() {
-        candidate = dir.join(format!("{base}.{stamp}.{n}{ext}"));
-        n += 1;
+        seq = seq.saturating_add(1);
+        candidate = dir.join(format!("{base}.{seq:0width$}-{stamp}{ext}"));
     }
     Ok(candidate)
 }
@@ -846,82 +1209,6 @@ fn archive_path(path: &Path, when: DateTime<Utc>) -> Result<PathBuf> {
 /// dot (or is empty). The split is on the *last* dot so multi-dot names keep
 /// only their final extension: `runtime-trace.jsonl` → `("runtime-trace",
 /// ".jsonl")`; `a.b.jsonl` → `("a.b", ".jsonl")`; `trace` → `("trace", "")`.
-fn split_base_ext(file_name: &str) -> (&str, &str) {
-    match file_name.rfind('.') {
-        Some(i) if i > 0 => (&file_name[..i], &file_name[i..]),
-        _ => (file_name, ""),
-    }
-}
-
-/// True when `s` is exactly a `YYYYMMDD-HHMMSS` stamp: 8 digits, `-`, 6 digits.
-fn is_stamp(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 15
-        && b[..8].iter().all(u8::is_ascii_digit)
-        && b[8] == b'-'
-        && b[9..].iter().all(u8::is_ascii_digit)
-}
-
-fn is_archive_core(core: &str) -> bool {
-    match core.split_once('.') {
-        // `<stamp>.<counter>` — counter must be a non-empty run of digits.
-        Some((stamp, counter)) => {
-            !counter.is_empty() && counter.bytes().all(|b| b.is_ascii_digit()) && is_stamp(stamp)
-        }
-        // `<stamp>`
-        None => is_stamp(core),
-    }
-}
-
-fn list_archives(active: &Path) -> Result<Vec<(PathBuf, SystemTime)>> {
-    let dir = active.parent().unwrap_or_else(|| Path::new("."));
-    let active_name = active
-        .file_name()
-        .and_then(|s| s.to_str())
-        .context("log path has no file name")?;
-    let (base, ext) = split_base_ext(active_name);
-    let prefix = format!("{base}.");
-
-    let mut out = Vec::new();
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(out),
-        Err(err) => {
-            return Err(err).with_context(|| format!("reading log dir {}", dir.display()));
-        }
-    };
-    for entry in entries {
-        let entry = entry.with_context(|| format!("reading entry in {}", dir.display()))?;
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if name == active_name {
-            continue;
-        }
-        let Some(suffix) = name.strip_prefix(&prefix) else {
-            continue;
-        };
-        let core = if ext.is_empty() {
-            suffix
-        } else {
-            let Some(core) = suffix.strip_suffix(ext) else {
-                continue;
-            };
-            core
-        };
-        if !is_archive_core(core) {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else { continue };
-        if !meta.is_file() {
-            continue;
-        }
-        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        out.push((entry.path(), mtime));
-    }
-    Ok(out)
-}
-
 /// Prune rotated archives by age then by count. Best-effort: a removal failure
 /// is logged but never fails the enclosing append, since retention is
 /// housekeeping rather than part of the durability contract.
@@ -943,16 +1230,24 @@ fn run_retention(policy: &ResolvedPolicy) {
             return;
         }
     };
-    // Newest first, so a later count cap keeps the most recent archives.
-    archives.sort_by_key(|(_, mtime)| std::cmp::Reverse(*mtime));
+    // Newest first, so a later count cap keeps the most recent archives. The
+    // ordering key comes from the archive name where available, so it stays
+    // correct even if a file's mtime was touched after it was written.
+    archives.sort_by_key(|(_, order)| std::cmp::Reverse(*order));
 
-    // Age-based cleanup.
+    // Age-based cleanup. This one genuinely needs wall-clock age, so it reads
+    // mtime from the filesystem rather than the name-derived ordering key. An
+    // archive whose mtime cannot be read is kept: deleting a file we failed to
+    // measure would be the more destructive choice.
     if max_age_days > 0
         && let Some(cutoff) =
             SystemTime::now().checked_sub(Duration::from_secs(max_age_days.saturating_mul(86_400)))
     {
-        archives.retain(|(p, mtime)| {
-            if *mtime < cutoff {
+        archives.retain(|(p, _)| {
+            let Ok(mtime) = fs::metadata(p).and_then(|m| m.modified()) else {
+                return true;
+            };
+            if mtime < cutoff {
                 remove_archive(p);
                 false
             } else {
@@ -986,6 +1281,10 @@ pub(crate) static WRITER_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex:
 mod tests {
     use super::*;
     use crate::event::{EventCategory, Severity};
+    // Archive-name predicates live in `reader`; only the tests below exercise
+    // them directly, so importing them at module scope would be unused in a
+    // non-test build.
+    use crate::reader::{is_archive_core, is_stamp};
 
     fn install_writer(dir: &Path, max_entries: usize) {
         let cfg = LogConfig {
@@ -1107,6 +1406,34 @@ mod tests {
         flush_for_test().unwrap();
     }
 
+    /// `runtime_trace_path` reports the configured path whatever the storage
+    /// mode; `active_log_path` reports only what the installed writer actually
+    /// persists to. The gateway's `/api/logs` response gates
+    /// `persistence_enabled` on this, so reading the configured path there let
+    /// a daemon with persistence disabled advertise it as enabled and serve
+    /// whatever stale file sat at the configured path.
+    #[test]
+    fn active_log_path_is_none_while_the_configured_path_survives() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = LogConfig {
+            log_persistence: "none".into(),
+            ..LogConfig::default()
+        };
+        init_from_config(&cfg, tmp.path());
+
+        assert!(
+            runtime_trace_path().is_some(),
+            "the configured path is still reported, which is exactly why it cannot gate persistence"
+        );
+        assert!(
+            active_log_path().is_none(),
+            "a writer that persists nothing must not report an active log path"
+        );
+
+        shutdown_current_writer(SHUTDOWN_WARN_AFTER);
+    }
+
     #[test]
     fn flush_with_disabled_storage_is_noop() {
         let _guard = WRITER_TEST_LOCK.lock();
@@ -1214,16 +1541,13 @@ mod tests {
 
         flush_for_test().unwrap();
         let path = runtime_trace_path().unwrap();
-        let contents = fs::read_to_string(&path).unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = contents.lines().filter(|l| !l.trim().is_empty()).collect();
-        assert!((3..=4).contains(&lines.len()));
-        let first = 10 - lines.len();
+        assert_eq!(lines.len(), 3);
+        // Last three should be 7, 8, 9 (oldest to newest order preserved).
         for (idx, &line) in lines.iter().enumerate() {
-            let v: Value = serde_json::from_str(line).unwrap();
-            assert_eq!(
-                v["message"].as_str().unwrap(),
-                format!("event-{}", idx + first)
-            );
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["message"].as_str().unwrap(), format!("event-{}", idx + 7));
         }
     }
 
@@ -1246,8 +1570,8 @@ mod tests {
             }
             last_ino = Some(ino);
             let n = count_lines(&path);
-            assert!(n <= 22, "at most max + slack lines, got {n}");
-            if i >= 22 {
+            assert!(n <= 25, "at most max + slack lines, got {n}");
+            if i >= 25 {
                 assert!(n >= 20, "at least max lines once past slack, got {n}");
             }
         }
@@ -1266,6 +1590,475 @@ mod tests {
             .collect();
         assert_eq!(*msgs.last().unwrap(), 99);
         assert!(msgs.windows(2).all(|w| w[1] == w[0] + 1));
+    }
+
+    #[test]
+    fn rolling_trim_keeps_working_with_a_damaged_line() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = LogConfig {
+            log_persistence: "rolling".into(),
+            log_persistence_max_entries: 3,
+            ..LogConfig::default()
+        };
+        let path = ResolvedPolicy::from_config(&cfg, tmp.path()).path;
+        let seeded = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+        let mut good_line = serde_json::to_vec(&seeded).unwrap();
+        good_line.extend(b"\r\n");
+        let damaged_line = b"\xff\n";
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            [
+                b"{\"old\":true}\n".as_slice(),
+                &good_line,
+                damaged_line,
+                "\u{2003}\r\n".as_bytes(),
+            ]
+            .concat(),
+        )
+        .unwrap();
+
+        init_from_config(&cfg, tmp.path());
+        emit("one");
+        let trace = fs::read(&path).unwrap();
+        let mut lines = trace.split_inclusive(|byte| *byte == b'\n');
+        assert_eq!(lines.next(), Some(good_line.as_slice()));
+        assert_eq!(lines.next(), Some(damaged_line.as_slice()));
+        let newest: LogEvent = serde_json::from_slice(lines.next().unwrap()).unwrap();
+        assert_eq!(newest.message.as_deref(), Some("one"));
+        assert_eq!(lines.next(), None);
+
+        emit("two");
+        emit("three");
+        let page = crate::reader::query_log_page(
+            &path,
+            false,
+            &crate::reader::LogFilter::default(),
+            10,
+            None,
+        )
+        .unwrap();
+        assert!(!page.incomplete);
+        let messages: Vec<_> = page
+            .events
+            .iter()
+            .map(|event| event.message.as_deref())
+            .collect();
+        assert_eq!(messages, [Some("three"), Some("two"), Some("one")]);
+    }
+
+    /// Names in `dir` that look like a leaked trim temp file
+    /// (`runtime-trace.tmp`).
+    fn trim_temp_names(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("runtime-trace.tmp"))
+            .collect()
+    }
+
+    /// Worker state over a fresh log in `dir`, for calling the trim directly
+    /// from the test thread (the failure seam is thread-local).
+    fn trim_state(dir: &Path, max_entries: usize) -> Arc<WorkerState> {
+        let mut policy = detached_enabled_policy(dir);
+        policy.max_entries = max_entries;
+        // The default log path sits in a `state/` subdirectory, which the
+        // detached policy has not necessarily created.
+        fs::create_dir_all(policy.path.parent().unwrap()).unwrap();
+        Arc::new(WorkerState {
+            policy,
+            worker_dead: Arc::new(AtomicBool::new(false)),
+            line_count: AtomicU64::new(0),
+            rolling_rows: AtomicU64::new(ROLLING_ROWS_UNKNOWN),
+            next_archive_seq: AtomicU64::new(1),
+        })
+    }
+
+    fn write_numbered_lines(path: &Path, count: usize) {
+        let body: String = (0..count).map(|i| format!("{{\"n\":{i}}}\n")).collect();
+        fs::write(path, body).unwrap();
+    }
+
+    /// Arms the failure seam for the current thread and disarms it on drop, so
+    /// a failing assertion cannot leak the armed state into a later test.
+    struct FailTrimRename;
+
+    impl FailTrimRename {
+        fn arm() -> Self {
+            FAIL_BEFORE_TRIM_RENAME.with(|flag| flag.set(true));
+            Self
+        }
+    }
+
+    impl Drop for FailTrimRename {
+        fn drop(&mut self) {
+            FAIL_BEFORE_TRIM_RENAME.with(|flag| flag.set(false));
+        }
+    }
+
+    #[test]
+    fn failed_trim_removes_its_temp_file_and_keeps_the_log() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = trim_state(tmp.path(), 2);
+        write_numbered_lines(&state.policy.path, 5);
+        let before = fs::read(&state.policy.path).unwrap();
+
+        {
+            let _armed = FailTrimRename::arm();
+            assert!(trim_to_last_entries(&state).is_err());
+        }
+
+        assert_eq!(
+            trim_temp_names(state.policy.path.parent().unwrap()),
+            Vec::<String>::new(),
+            "a trim that fails after writing its temp file must remove it"
+        );
+        assert_eq!(
+            fs::read(&state.policy.path).unwrap(),
+            before,
+            "a failed trim must leave the active log untouched"
+        );
+    }
+
+    #[test]
+    fn successful_trim_leaves_no_temp_file() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = trim_state(tmp.path(), 2);
+        write_numbered_lines(&state.policy.path, 5);
+
+        trim_to_last_entries(&state).unwrap();
+
+        assert_eq!(
+            trim_temp_names(state.policy.path.parent().unwrap()),
+            Vec::<String>::new()
+        );
+        assert_eq!(count_lines(&state.policy.path), 2);
+        let kept = fs::read_to_string(&state.policy.path).unwrap();
+        assert_eq!(kept, "{\"n\":3}\n{\"n\":4}\n");
+    }
+
+    #[test]
+    fn rolling_writer_leaves_no_temp_file_behind() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        install_writer(tmp.path(), 3);
+
+        for i in 0..10 {
+            let mut ev = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+            ev.message = Some(format!("event-{i}"));
+            record_event(ev);
+        }
+        flush_for_test().unwrap();
+
+        let dir = runtime_trace_path()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        assert_eq!(trim_temp_names(&dir), Vec::<String>::new());
+    }
+
+    /// The `message` of every row in the log at `path`, oldest first.
+    fn logged_messages(path: &Path) -> Vec<String> {
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let row: Value = serde_json::from_str(line).unwrap();
+                row["message"].as_str().unwrap().to_string()
+            })
+            .collect()
+    }
+
+    fn messages(prefix: &str, range: std::ops::RangeInclusive<usize>) -> Vec<String> {
+        range.map(|i| format!("{prefix}-{i}")).collect()
+    }
+
+    /// Appends rows to the log the way another process's writer would: straight
+    /// to the file, where the installed worker's own count cannot see them.
+    fn append_rows_from_another_writer(path: &Path, prefix: &str, count: usize) {
+        let mut file = OpenOptions::new().append(true).open(path).unwrap();
+        for i in 0..count {
+            let mut ev = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+            ev.message = Some(format!("{prefix}-{i}"));
+            serde_json::to_writer(&mut file, &ev).unwrap();
+            file.write_all(b"\n").unwrap();
+        }
+    }
+
+    /// Appends one event the way the worker does, on the calling thread, to a
+    /// state that is not the installed writer. A row that another test fires
+    /// through the capture layer goes to the installed writer, so it cannot
+    /// land in this state's file and shift a count the test asserts on.
+    fn append_event(state: &Arc<WorkerState>, msg: &str) {
+        let mut ev = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+        ev.message = Some(msg.to_string());
+        write_one(state, &serde_json::to_value(&ev).unwrap(), false).unwrap();
+    }
+
+    #[test]
+    fn rolling_trim_threshold_adds_a_quarter_of_the_cap() {
+        // Under four there is no slack: the trim runs on every append past the cap.
+        assert_eq!(rolling_trim_threshold(1), 1);
+        assert_eq!(rolling_trim_threshold(3), 3);
+        assert_eq!(rolling_trim_threshold(4), 5);
+        assert_eq!(rolling_trim_threshold(200), 250);
+        assert_eq!(rolling_trim_threshold(usize::MAX), usize::MAX as u64);
+    }
+
+    #[test]
+    fn rolling_writer_trims_only_once_the_slack_is_used_up() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        // A cap of 8 leaves room for two more rows before a trim.
+        let state = trim_state(tmp.path(), 8);
+        let path = state.policy.path.clone();
+
+        for i in 0..10 {
+            append_event(&state, &format!("event-{i}"));
+            assert_eq!(
+                count_lines(&path),
+                i + 1,
+                "no row is dropped at or under the threshold"
+            );
+        }
+
+        append_event(&state, "event-10");
+        assert_eq!(logged_messages(&path), messages("event", 3..=10));
+    }
+
+    #[test]
+    fn rolling_writer_always_holds_the_newest_max_entries() {
+        const CAP: usize = 8;
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = trim_state(tmp.path(), CAP);
+        let path = state.policy.path.clone();
+
+        for i in 0..60 {
+            append_event(&state, &format!("event-{i}"));
+            let logged = logged_messages(&path);
+            let rows = logged.len();
+            assert!(rows >= (i + 1).min(CAP), "{rows} rows after event-{i}");
+            assert!(
+                rows as u64 <= rolling_trim_threshold(CAP),
+                "{rows} rows after event-{i}"
+            );
+            // Whatever the file holds is the newest run, in order, no gaps.
+            assert_eq!(logged, messages("event", i + 1 - rows..=i));
+        }
+    }
+
+    #[test]
+    fn rolling_writer_counts_the_rows_it_starts_with() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        // Every emit below also goes to the broadcast hook, if one is set.
+        let _hook_guard = crate::broadcast::HOOK_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        // Ten rows written under a cap that leaves them all in place.
+        install_writer(tmp.path(), 100);
+        let path = runtime_trace_path().unwrap();
+        for i in 0..10 {
+            emit(&format!("seed-{i}"));
+        }
+
+        // Reloading with a cap of 8 starts a new worker over the same file,
+        // which already sits at that worker's threshold of ten.
+        install_writer(tmp.path(), 8);
+        emit("first");
+
+        // This test runs on the installed writer, to cover the count a new
+        // worker starts with, so a row another test fires through the capture
+        // layer can land in this file too. Whichever append came first after
+        // the reload had to count the rows already there and trim, and
+        // `seed-0` has more than eight rows after it.
+        let logged: Vec<String> = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|row| row["message"].as_str().map(str::to_string))
+            .collect();
+        assert!(!logged.iter().any(|m| m == "seed-0"), "{logged:?}");
+        assert!(logged.iter().any(|m| m == "first"), "{logged:?}");
+        assert!(count_lines(&path) as u64 <= rolling_trim_threshold(8));
+    }
+
+    #[test]
+    fn rolling_writer_trims_back_to_the_cap_after_another_writer_appends() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = trim_state(tmp.path(), 8);
+        let path = state.policy.path.clone();
+
+        for i in 0..5 {
+            append_event(&state, &format!("event-{i}"));
+        }
+        // Six rows this worker's count does not include: 11 on disk, already
+        // past the threshold of 10.
+        append_rows_from_another_writer(&path, "other", 6);
+
+        // The worker trims by its own count, which is at the threshold five
+        // appends later and past it on the sixth.
+        for i in 5..10 {
+            append_event(&state, &format!("event-{i}"));
+        }
+        assert_eq!(count_lines(&path), 16);
+
+        // The trim reads the file, so it finds the other writer's rows and
+        // keeps the newest eight of everything.
+        append_event(&state, "event-10");
+        let mut expected = messages("other", 4..=5);
+        expected.extend(messages("event", 5..=10));
+        assert_eq!(logged_messages(&path), expected);
+
+        // And the count it resumes from is the real one.
+        append_event(&state, "event-11");
+        append_event(&state, "event-12");
+        assert_eq!(count_lines(&path), 10);
+        append_event(&state, "event-13");
+        assert_eq!(count_lines(&path), 8);
+    }
+
+    #[test]
+    fn rolling_window_rereads_the_file_after_a_failed_trim() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        // A cap of 4 trims past 5 rows.
+        let state = trim_state(tmp.path(), 4);
+        let path = state.policy.path.clone();
+        let append = |n: usize| {
+            let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(file, "{{\"n\":{n}}}").unwrap();
+        };
+
+        write_numbered_lines(&path, 5);
+        trim_rolling_window(&state).unwrap();
+        assert_eq!(state.rolling_rows.load(Ordering::Relaxed), 5);
+
+        append(5);
+        {
+            let _armed = FailTrimRename::arm();
+            assert!(trim_rolling_window(&state).is_err());
+        }
+        assert_eq!(count_lines(&path), 6, "a failed trim drops nothing");
+        assert_eq!(
+            state.rolling_rows.load(Ordering::Relaxed),
+            ROLLING_ROWS_UNKNOWN,
+            "the count from before the failed trim must not be reused"
+        );
+
+        append(6);
+        trim_rolling_window(&state).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "{\"n\":3}\n{\"n\":4}\n{\"n\":5}\n{\"n\":6}\n"
+        );
+        assert_eq!(
+            state.rolling_rows.load(Ordering::Relaxed),
+            ROLLING_ROWS_UNKNOWN,
+            "a trim that worked is also followed by a fresh read"
+        );
+
+        append(7);
+        trim_rolling_window(&state).unwrap();
+        assert_eq!(state.rolling_rows.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn rolling_writer_rereads_the_file_after_a_failed_write() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = trim_state(tmp.path(), 8);
+        let path = state.policy.path.clone();
+        // The worker loop itself, since that is what drops the count after a
+        // failed write, on a channel of its own rather than as the installed
+        // writer.
+        let (tx, rx) = sync_channel::<WriterJob>(4);
+        let worker = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || worker_main(rx, state))
+        };
+        // Queues one event and waits for the worker to get past it. The
+        // result is the flush's, which fails when the log cannot be opened.
+        let write = |msg: &str| -> Result<()> {
+            let mut ev = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+            ev.message = Some(msg.to_string());
+            tx.send(WriterJob::Write(serde_json::to_value(&ev).unwrap()))
+                .unwrap();
+            let (ack_tx, ack_rx) = sync_channel(0);
+            tx.send(WriterJob::Flush(ack_tx)).unwrap();
+            ack_rx.recv().unwrap()
+        };
+
+        for i in 0..5 {
+            write(&format!("event-{i}")).unwrap();
+        }
+
+        // A directory where the log should be: the next write cannot open it.
+        let aside = path.with_extension("aside");
+        fs::rename(&path, &aside).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(write("lost").is_err());
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&aside, &path).unwrap();
+
+        // Meanwhile another writer has taken the file to the threshold.
+        append_rows_from_another_writer(&path, "other", 5);
+        assert_eq!(count_lines(&path), 10);
+
+        // Counting on from five would put this append at six and leave eleven
+        // rows on disk. Reading the file finds eleven and trims.
+        write("event-5").unwrap();
+        let mut expected = messages("event", 3..=4);
+        expected.extend(messages("other", 0..=4));
+        expected.push("event-5".to_string());
+        assert_eq!(logged_messages(&path), expected);
+
+        drop(tx);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn rolling_writer_drops_nothing_when_the_file_shrank_under_it() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = trim_state(tmp.path(), 8);
+        let path = state.policy.path.clone();
+
+        for i in 0..10 {
+            append_event(&state, &format!("event-{i}"));
+        }
+        // Something else cuts the file to its first three rows while the
+        // worker's count still says ten.
+        let kept: String = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .take(3)
+            .map(|line| format!("{line}\n"))
+            .collect();
+        fs::write(&path, kept).unwrap();
+
+        // The count says this append needs a trim; the trim reads four rows,
+        // under the cap, and leaves them alone.
+        append_event(&state, "event-10");
+        let mut expected = messages("event", 0..=2);
+        expected.push("event-10".to_string());
+        assert_eq!(logged_messages(&path), expected);
+
+        // From there the worker counts the rows that are really in the file:
+        // six more reach the threshold of ten, and the next one trims.
+        for i in 11..17 {
+            append_event(&state, &format!("event-{i}"));
+        }
+        assert_eq!(count_lines(&path), 10);
+        append_event(&state, "event-17");
+        let mut expected = vec!["event-10".to_string()];
+        expected.extend(messages("event", 11..=17));
+        assert_eq!(logged_messages(&path), expected);
     }
 
     #[test]
@@ -1503,10 +2296,7 @@ mod tests {
         }
         flush_for_test().unwrap();
 
-        assert!(
-            (3..=4).contains(&count_lines(&path)),
-            "trim keeps the configured tail"
-        );
+        assert_eq!(count_lines(&path), 3, "trim keeps the configured tail");
         let body = fs::read_to_string(&path).unwrap();
         assert!(
             !body.contains("stale"),
@@ -1725,6 +2515,70 @@ mod tests {
         );
     }
 
+    fn assert_first_append_keeps_unterminated_tail_separate(tail: &[u8]) {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = LogConfig {
+            log_persistence: "full".into(),
+            ..LogConfig::default()
+        };
+        let path = ResolvedPolicy::from_config(&cfg, tmp.path()).path;
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, tail).unwrap();
+
+        init_from_config(&cfg, tmp.path());
+        emit("first-event-after-restart");
+
+        let bytes = fs::read(&path).unwrap();
+        let separator = bytes
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .expect("the writer must delimit both records");
+        assert!(
+            &bytes[..separator] == tail,
+            "the original row must end before the newly appended JSON"
+        );
+        let event: LogEvent = serde_json::from_slice(&bytes[separator + 1..]).unwrap();
+        assert_eq!(event.message.as_deref(), Some("first-event-after-restart"));
+    }
+
+    #[test]
+    fn first_append_keeps_unterminated_current_row_separate() {
+        let event = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+        assert_first_append_keeps_unterminated_tail_separate(&serde_json::to_vec(&event).unwrap());
+    }
+
+    #[test]
+    fn first_append_keeps_truncated_row_separate() {
+        assert_first_append_keeps_unterminated_tail_separate(br#"{"schema_version":2,"message":"#);
+    }
+
+    #[test]
+    fn daily_rotation_precedes_first_append_to_an_unterminated_log() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = LogConfig {
+            log_persistence: "rotating".into(),
+            log_persistence_rotate_daily: true,
+            ..LogConfig::default()
+        };
+        let path = ResolvedPolicy::from_config(&cfg, tmp.path()).path;
+        let event = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+        let original = serde_json::to_vec(&event).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &original).unwrap();
+        set_mtime(&path, SystemTime::now() - Duration::from_secs(86_400));
+
+        init_from_config(&cfg, tmp.path());
+        emit("first-event-today");
+
+        let archives = list_archives(&path).unwrap();
+        assert_eq!(archives.len(), 1);
+        assert_eq!(fs::read(&archives[0].0).unwrap(), original);
+        let active: LogEvent = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(active.message.as_deref(), Some("first-event-today"));
+    }
+
     // ── Rotation (StoragePolicy::Rotating) ───────────────────────
 
     fn install_rotating(
@@ -1933,23 +2787,250 @@ mod tests {
     }
 
     #[test]
-    fn archive_path_places_stamp_before_extension_and_dedupes() {
+    fn a_rotation_under_a_policy_that_owns_no_archives_is_refused_and_leaves_the_log() {
+        // Nothing reaches `rotate_active` under these policies today. If a later
+        // change did, it would stamp a number that was never seeded from disk, so
+        // it must refuse before it claims a number or touches the log, in release
+        // builds as well as debug ones.
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        for storage in [
+            StoragePolicy::Rolling,
+            StoragePolicy::Full,
+            StoragePolicy::None,
+        ] {
+            let mut policy = detached_enabled_policy(tmp.path());
+            policy.storage = storage;
+            fs::create_dir_all(policy.path.parent().unwrap()).unwrap();
+            fs::write(&policy.path, "{\"n\":1}\n").unwrap();
+            let state = Arc::new(WorkerState {
+                policy,
+                worker_dead: Arc::new(AtomicBool::new(false)),
+                line_count: AtomicU64::new(0),
+                rolling_rows: AtomicU64::new(ROLLING_ROWS_UNKNOWN),
+                next_archive_seq: AtomicU64::new(1),
+            });
+
+            let err = rotate_active(&state, Utc::now())
+                .expect_err("a rotation under a policy without archives must be refused");
+
+            assert!(
+                err.to_string().contains("does not own archives"),
+                "{storage:?}: {err:#}"
+            );
+            assert_eq!(
+                fs::read_to_string(&state.policy.path).unwrap(),
+                "{\"n\":1}\n",
+                "{storage:?}: the log must be untouched"
+            );
+            assert_eq!(
+                state.next_archive_seq.load(Ordering::Relaxed),
+                1,
+                "{storage:?}: no number may be claimed"
+            );
+            assert!(
+                list_archives(&state.policy.path).unwrap().is_empty(),
+                "{storage:?}: no archive may be created"
+            );
+        }
+    }
+
+    #[test]
+    fn archive_path_leads_with_the_sequence_and_dedupes_on_collision() {
         use chrono::TimeZone;
         let tmp = tempfile::tempdir().unwrap();
         let active = tmp.path().join("runtime-trace.jsonl");
         let when = Utc.with_ymd_and_hms(2026, 6, 24, 3, 15, 0).unwrap();
 
-        let a1 = archive_path(&active, when).unwrap();
+        // The sequence leads the name so readers can order segments by name
+        // alone; the stamp stays for operators reading the directory.
+        let a1 = archive_path(&active, when, 1).unwrap();
         assert_eq!(
             a1.file_name().unwrap().to_str().unwrap(),
-            "runtime-trace.20260624-031500.jsonl"
+            "runtime-trace.0000000001-20260624-031500.jsonl"
         );
-        // A same-second collision is disambiguated with a numeric suffix.
+
+        // A number already taken on disk is skipped rather than reused, so two
+        // archives never share an ordering key.
         fs::write(&a1, "x").unwrap();
-        let a2 = archive_path(&active, when).unwrap();
+        let a2 = archive_path(&active, when, 1).unwrap();
         assert_eq!(
             a2.file_name().unwrap().to_str().unwrap(),
-            "runtime-trace.20260624-031500.1.jsonl"
+            "runtime-trace.0000000002-20260624-031500.jsonl"
+        );
+    }
+
+    #[test]
+    fn archive_sequence_never_reuses_a_number_after_retention_wipes_every_archive() {
+        // The cursor contract says an archive sequence is never reused, so a
+        // cursor naming a pruned segment stays unresolvable and the reader can
+        // honestly report the end of history. Deriving the next number only
+        // from the archives still on disk breaks that at one boundary: age
+        // retention can delete every numbered archive, and a restart would then
+        // begin again at 1. A client still holding `1:<off>` would have it bind
+        // to an unrelated future archive and be shown history it never asked
+        // for. A sidecar records the highest number ever issued so the series
+        // survives that wipe.
+        let tmp = tempfile::tempdir().unwrap();
+        let active = tmp.path().join("runtime-trace.jsonl");
+        fs::write(&active, "").unwrap();
+
+        // Rotations reached sequence 5, then retention removed every archive.
+        record_seq_watermark(&active, 5);
+        assert!(
+            list_archives(&active)
+                .unwrap()
+                .iter()
+                .all(|(_, order)| !matches!(order, ArchiveOrder::Seq(_))),
+            "test setup: no numbered archive may remain on disk"
+        );
+
+        assert_eq!(
+            seed_archive_seq(&active),
+            6,
+            "the series must resume past every number it has already issued, \
+             even with no archive left to read it from"
+        );
+    }
+
+    #[test]
+    fn archive_sequence_prefers_whichever_source_is_higher() {
+        // Both sources bound the series: the archives still on disk and the
+        // recorded high-water mark. Whichever is higher wins, so neither a
+        // stale sidecar nor a wiped directory can pull the series backwards.
+        let tmp = tempfile::tempdir().unwrap();
+        let active = tmp.path().join("runtime-trace.jsonl");
+        fs::write(&active, "").unwrap();
+        fs::write(
+            tmp.path()
+                .join("runtime-trace.0000000012-20260624-031500.jsonl"),
+            "x\n",
+        )
+        .unwrap();
+
+        // Sidecar behind the archives: the archive on disk decides.
+        record_seq_watermark(&active, 4);
+        assert_eq!(seed_archive_seq(&active), 13);
+
+        // Sidecar ahead of them: the watermark decides.
+        record_seq_watermark(&active, 30);
+        assert_eq!(seed_archive_seq(&active), 31);
+    }
+
+    #[test]
+    fn archive_sequence_resumes_above_existing_archives() {
+        // A restart recovers the counter from the names on disk. Reusing a
+        // number would leave two archives ordered by an ambiguous key.
+        let tmp = tempfile::tempdir().unwrap();
+        let active = tmp.path().join("runtime-trace.jsonl");
+        fs::write(&active, "").unwrap();
+        fs::write(
+            tmp.path()
+                .join("runtime-trace.0000000007-20260624-031500.jsonl"),
+            "x\n",
+        )
+        .unwrap();
+        // A legacy archive contributes no number and must not disturb seeding.
+        fs::write(
+            tmp.path().join("runtime-trace.20260101-000000.jsonl"),
+            "y\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            seed_archive_seq(&active),
+            8,
+            "the series must resume above the highest number already on disk"
+        );
+    }
+
+    #[test]
+    fn only_a_policy_that_owns_archives_reads_the_directory_for_the_sequence() {
+        // Archive 7 and a watermark of 30 are on disk. `rotating` must resume
+        // past both; every other policy never reads the number, so it must not
+        // pay for a directory listing and starts from the empty-directory value.
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut policy = detached_enabled_policy(tmp.path());
+        // The default log path sits in a `state/` subdirectory, and archives
+        // are discovered next to the active file.
+        let dir = policy.path.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&policy.path, "").unwrap();
+        fs::write(
+            dir.join("runtime-trace.0000000007-20260624-031500.jsonl"),
+            "x\n",
+        )
+        .unwrap();
+        record_seq_watermark(&policy.path, 30);
+        assert!(
+            list_archives(&policy.path)
+                .unwrap()
+                .iter()
+                .any(|(_, order)| matches!(order, ArchiveOrder::Seq(7))),
+            "test setup: archive 7 must be discoverable next to the active file"
+        );
+
+        for (storage, expected) in [
+            (StoragePolicy::Rotating, 31),
+            (StoragePolicy::Rolling, 1),
+            (StoragePolicy::Full, 1),
+            (StoragePolicy::None, 1),
+        ] {
+            policy.storage = storage;
+            assert_eq!(
+                initial_archive_seq(&policy),
+                expected,
+                "unexpected initial sequence for {storage:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn switching_from_rolling_to_rotating_resumes_past_existing_archives() {
+        // A reload from `rolling` to `rotating` builds a new worker, and that
+        // worker must seed its sequence from the disk even though the previous
+        // one did not.
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        install_writer(tmp.path(), 10);
+        let dir = runtime_trace_path()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("runtime-trace.0000000007-20260624-031500.jsonl"),
+            "x\n",
+        )
+        .unwrap();
+
+        let cfg = LogConfig {
+            log_persistence: "rotating".into(),
+            log_persistence_max_bytes: 0,
+            log_persistence_rotate_daily: false,
+            log_persistence_retention_max_files: 0,
+            log_persistence_max_entries_per_segment: 2,
+            ..LogConfig::default()
+        };
+        init_from_config(&cfg, tmp.path());
+        let path = runtime_trace_path().unwrap();
+        emit("event-1");
+        emit("event-2");
+
+        let highest = list_archives(&path)
+            .unwrap()
+            .into_iter()
+            .filter_map(|(_, order)| match order {
+                ArchiveOrder::Seq(n) => Some(n),
+                ArchiveOrder::Legacy(_) => None,
+            })
+            .max();
+        assert_eq!(
+            highest,
+            Some(8),
+            "the first rotation after the reload must take the next number"
         );
     }
 
@@ -2140,5 +3221,205 @@ mod tests {
         );
         // Real archives are still pruned to the cap.
         assert_eq!(archives.len(), 1, "real archives are still capped");
+    }
+
+    #[test]
+    fn rotating_entry_count_rotation_trigger() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = LogConfig {
+            log_persistence: "rotating".into(),
+            log_persistence_max_bytes: 0,
+            log_persistence_rotate_daily: false,
+            log_persistence_retention_max_files: 0,
+            log_persistence_max_entries_per_segment: 2,
+            ..LogConfig::default()
+        };
+        init_from_config(&cfg, tmp.path());
+        let path = runtime_trace_path().unwrap();
+
+        emit("event-1");
+        emit("event-2");
+        // The cap is 2; the active file now holds exactly cap entries, so the
+        // next write triggers rotation (count >= cap after the append).
+        let archives_before = list_archives(&path).unwrap();
+        assert_eq!(
+            archives_before.len(),
+            1,
+            "rotation must fire when segment reaches cap (>= cap trigger)"
+        );
+        emit("event-3");
+        let archives = list_archives(&path).unwrap();
+        assert_eq!(
+            archives.len(),
+            1,
+            "entry-count cap must rotate the active file after cap+1 writes"
+        );
+        assert_eq!(
+            total_events(&path),
+            3,
+            "all events preserved across active + archive"
+        );
+    }
+
+    #[test]
+    fn entry_count_seeded_at_cap_rotates_before_the_next_append() {
+        // An operator enabling entry-count rotation on an existing log (or
+        // reloading from another policy) can start with an active file that
+        // already holds exactly `cap` rows. The counter is seeded from that
+        // file, so the next append must rotate *first*: appending before
+        // rotating would archive `cap + 1` rows and break the documented
+        // "maximum N entries per segment" contract.
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        const CAP: usize = 3;
+
+        // Seed an active file with exactly CAP non-empty JSONL rows before
+        // any writer is installed.
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let seeded = state_dir.join("runtime-trace.jsonl");
+        let mut seed = String::new();
+        for i in 0..CAP {
+            let ev = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+            let mut v = serde_json::to_value(&ev).unwrap();
+            v["message"] = serde_json::Value::String(format!("seeded-{i}"));
+            seed.push_str(&serde_json::to_string(&v).unwrap());
+            seed.push('\n');
+        }
+        fs::write(&seeded, &seed).unwrap();
+        assert_eq!(count_nonempty_lines(&seeded).unwrap(), CAP);
+
+        let cfg = LogConfig {
+            log_persistence: "rotating".into(),
+            log_persistence_max_bytes: 0,
+            log_persistence_rotate_daily: false,
+            log_persistence_retention_max_files: 0,
+            log_persistence_max_entries_per_segment: CAP,
+            ..LogConfig::default()
+        };
+        init_from_config(&cfg, tmp.path());
+        let path = runtime_trace_path().unwrap();
+        assert_eq!(path, seeded, "writer must adopt the seeded active file");
+
+        emit("post-seed");
+
+        // No archive may exceed the cap.
+        for (archive, _) in list_archives(&path).unwrap() {
+            let n = count_nonempty_lines(&archive).unwrap();
+            assert!(
+                n <= CAP,
+                "archive {} holds {n} entries, exceeding the cap of {CAP}",
+                archive.display()
+            );
+        }
+        // Nothing is lost: the seeded rows plus the new one are all on disk.
+        assert_eq!(
+            total_events(&path),
+            CAP + 1,
+            "seeded rows and the new append must all survive the rotation"
+        );
+    }
+
+    #[test]
+    fn entry_count_rotation_seeds_the_cap_with_a_damaged_line() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = LogConfig {
+            log_persistence: "rotating".into(),
+            log_persistence_max_bytes: 0,
+            log_persistence_rotate_daily: false,
+            log_persistence_max_entries_per_segment: 2,
+            ..LogConfig::default()
+        };
+        let path = ResolvedPolicy::from_config(&cfg, tmp.path()).path;
+        let mut seed =
+            serde_json::to_vec(&LogEvent::new(Severity::Info, "test", EventCategory::Agent))
+                .unwrap();
+        seed.extend(b"\n\xff\n");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &seed).unwrap();
+
+        init_from_config(&cfg, tmp.path());
+        emit("first after restart");
+
+        let archives = list_archives(&path).unwrap();
+        assert_eq!(
+            archives.len(),
+            1,
+            "the seeded segment was already at its cap"
+        );
+        assert_eq!(fs::read(&archives[0].0).unwrap(), seed);
+        let active: LogEvent = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(active.message.as_deref(), Some("first after restart"));
+    }
+
+    #[test]
+    fn entry_count_seeded_over_cap_archives_the_existing_file_whole() {
+        // Transition case: enabling entry-count rotation on a log that is
+        // already larger than the cap, or reloading after the cap was lowered.
+        // Splitting that file into cap-sized pieces would mean a full rewrite,
+        // which is the O(file size) cost this trigger exists to avoid, so the
+        // existing file is archived whole, once. Every archive after it holds
+        // exactly `cap` entries.
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        const CAP: usize = 2;
+        const SEEDED: usize = 5; // deliberately over the cap
+
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let seeded = state_dir.join("runtime-trace.jsonl");
+        let mut seed = String::new();
+        for i in 0..SEEDED {
+            let ev = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+            let mut v = serde_json::to_value(&ev).unwrap();
+            v["message"] = serde_json::Value::String(format!("seeded-{i}"));
+            seed.push_str(&serde_json::to_string(&v).unwrap());
+            seed.push('\n');
+        }
+        fs::write(&seeded, &seed).unwrap();
+
+        let cfg = LogConfig {
+            log_persistence: "rotating".into(),
+            log_persistence_max_bytes: 0,
+            log_persistence_rotate_daily: false,
+            log_persistence_retention_max_files: 0,
+            log_persistence_max_entries_per_segment: CAP,
+            ..LogConfig::default()
+        };
+        init_from_config(&cfg, tmp.path());
+        let path = runtime_trace_path().unwrap();
+
+        emit("post-seed");
+
+        // The transition archive holds the whole over-cap file, not `cap` rows.
+        let archives = list_archives(&path).unwrap();
+        assert_eq!(archives.len(), 1, "the seeded file is archived once");
+        assert_eq!(
+            count_nonempty_lines(&archives[0].0).unwrap(),
+            SEEDED,
+            "the pre-existing file is archived whole rather than split"
+        );
+
+        // Steady state resumes: the next `cap` appends produce a cap-sized archive.
+        for i in 0..CAP {
+            emit(&format!("steady-{i}"));
+        }
+        let archives = list_archives(&path).unwrap();
+        assert_eq!(archives.len(), 2, "a second rotation fired at the cap");
+        let mut sizes: Vec<usize> = archives
+            .iter()
+            .map(|(p, _)| count_nonempty_lines(p).unwrap())
+            .collect();
+        sizes.sort_unstable();
+        assert_eq!(
+            sizes,
+            vec![CAP, SEEDED],
+            "after the one-time transition archive, archives are cap-sized"
+        );
+
+        // Nothing is lost across the transition.
+        assert_eq!(total_events(&path), SEEDED + 1 + CAP);
     }
 }

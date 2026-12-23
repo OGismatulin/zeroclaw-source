@@ -53,6 +53,23 @@ COPY crates/zeroclaw-gateway/Cargo.toml crates/zeroclaw-gateway/Cargo.toml
 COPY crates/zeroclaw-hardware/Cargo.toml crates/zeroclaw-hardware/Cargo.toml
 COPY crates/zeroclaw-tool-call-parser/Cargo.toml crates/zeroclaw-tool-call-parser/Cargo.toml
 COPY crates/zeroclaw-macros/Cargo.toml crates/zeroclaw-macros/Cargo.toml
+COPY crates/zeroclaw-buildinfo/Cargo.toml crates/zeroclaw-buildinfo/Cargo.toml
+COPY crates/zeroclaw-rpc-proto/Cargo.toml crates/zeroclaw-rpc-proto/Cargo.toml
+COPY crates/zeroclaw-rpc-client/Cargo.toml crates/zeroclaw-rpc-client/Cargo.toml
+COPY crates/zeroclaw-observability/Cargo.toml crates/zeroclaw-observability/Cargo.toml
+COPY crates/zeroclaw-security/Cargo.toml crates/zeroclaw-security/Cargo.toml
+COPY crates/zeroclaw-service/Cargo.toml crates/zeroclaw-service/Cargo.toml
+COPY crates/zeroclaw-tunnel/Cargo.toml crates/zeroclaw-tunnel/Cargo.toml
+COPY crates/zeroclaw-i18n/Cargo.toml crates/zeroclaw-i18n/Cargo.toml
+COPY crates/zeroclaw-dist/Cargo.toml crates/zeroclaw-dist/Cargo.toml
+COPY crates/zeroclaw-plugins/tests/fixtures/channel-egress-fixture/Cargo.toml crates/zeroclaw-plugins/tests/fixtures/channel-egress-fixture/Cargo.toml
+COPY crates/zeroclaw-plugins/tests/fixtures/channel-websocket-fixture/Cargo.toml crates/zeroclaw-plugins/tests/fixtures/channel-websocket-fixture/Cargo.toml
+COPY crates/zeroclaw-plugins/tests/fixtures/memory-fixture/Cargo.toml crates/zeroclaw-plugins/tests/fixtures/memory-fixture/Cargo.toml
+COPY crates/zeroclaw-plugins/tests/fixtures/tool-sequential-fixture/Cargo.toml crates/zeroclaw-plugins/tests/fixtures/tool-sequential-fixture/Cargo.toml
+COPY crates/zeroclaw-plugins/tests/fixtures/tool-socket-fixture/Cargo.toml crates/zeroclaw-plugins/tests/fixtures/tool-socket-fixture/Cargo.toml
+COPY crates/zeroclaw-plugins/tests/fixtures/tool-dispatch-fixture/Cargo.toml crates/zeroclaw-plugins/tests/fixtures/tool-dispatch-fixture/Cargo.toml
+COPY crates/zeroclaw-plugins/tests/fixtures/tool-websocket-fixture/Cargo.toml crates/zeroclaw-plugins/tests/fixtures/tool-websocket-fixture/Cargo.toml
+COPY tests/fixtures/runtime-composition-consumer/Cargo.toml tests/fixtures/runtime-composition-consumer/Cargo.toml
 COPY apps/tauri/Cargo.toml apps/tauri/Cargo.toml
 COPY apps/zerocode/Cargo.toml apps/zerocode/Cargo.toml
 COPY apps/zerorelay/Cargo.toml apps/zerorelay/Cargo.toml
@@ -72,9 +89,12 @@ RUN mkdir -p src/bin benches apps/tauri/src apps/zerocode/src apps/zerorelay/src
     && echo "fn main() {}" > xtask/src/bin/mdbook.rs \
     && echo "fn main() {}" > xtask/src/bin/fluent.rs \
     && echo "fn main() {}" > xtask/src/bin/web.rs \
+    && echo "fn main() {}" > xtask/src/bin/generate.rs \
     && for crate_dir in \
          zeroclaw-api zeroclaw-infra zeroclaw-config zeroclaw-tls zeroclaw-relay-proto \
          zeroclaw-log zeroclaw-spawn zeroclaw-commands \
+         zeroclaw-buildinfo zeroclaw-rpc-proto zeroclaw-rpc-client zeroclaw-observability \
+         zeroclaw-security zeroclaw-service zeroclaw-tunnel zeroclaw-i18n zeroclaw-dist \
          zeroclaw-providers zeroclaw-memory zeroclaw-channels zeroclaw-tools \
          zeroclaw-sop-graph \
          zeroclaw-runtime zeroclaw-eval zeroclaw-plugins zeroclaw-gateway \
@@ -88,14 +108,18 @@ RUN mkdir -p src/bin benches apps/tauri/src apps/zerocode/src apps/zerorelay/src
     && printf 'fn main() {}' > crates/zeroclaw-log/tests/fixtures/attribution-macro-consumer/src/main.rs \
     && mkdir -p crates/zeroclaw-macros/src \
     && echo "" > crates/zeroclaw-macros/src/lib.rs \
+    && mkdir -p tests/fixtures/runtime-composition-consumer/src crates/zeroclaw-plugins/examples \
+    && echo "" > tests/fixtures/runtime-composition-consumer/src/lib.rs \
+    && echo "fn main() {}" > crates/zeroclaw-plugins/examples/sign_manifest.rs \
     && mkdir -p crates/zeroclaw-hardware/examples \
     && echo "fn main() {}" > crates/zeroclaw-hardware/examples/esp32_sim.rs
 RUN --mount=type=cache,id=zeroclaw-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=zeroclaw-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=zeroclaw-target,target=/app/target,sharing=locked \
-    cargo build --release --locked
+    cargo build --release --locked --features tools-compat
 RUN rm -rf src benches apps crates/*/src crates/*/examples tools xtask
 
+COPY build.rs build.rs
 COPY src/ src/
 COPY benches/ benches/
 COPY crates/ crates/
@@ -145,7 +169,7 @@ RUN --mount=type=cache,id=zeroclaw-cargo-registry,target=/usr/local/cargo/regist
            /app/target/release/deps/zeroclaw-* \
            /app/target/release/deps/libzeroclaw-* && \
     touch src/main.rs src/lib.rs && \
-    cargo build --release --locked && \
+    cargo build --release --locked --features tools-compat && \
     cp target/release/zeroclaw /app/zeroclaw && \
     strip /app/zeroclaw
 

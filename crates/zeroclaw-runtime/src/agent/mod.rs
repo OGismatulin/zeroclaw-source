@@ -11,6 +11,7 @@ pub mod context_compressor;
 pub mod cost;
 pub mod dispatcher;
 pub mod eval;
+pub mod execution_tree_budget;
 pub mod history;
 pub mod history_pruner;
 pub mod history_trim;
@@ -31,16 +32,18 @@ pub(crate) mod turn;
 
 pub use turn::context::TurnMeta;
 pub use turn::{
-    is_semantic_empty_terminal_completion,
+    ContextWindowExceeded, MalformedToolProtocolExhausted, append_safeguard_fallback_notice,
+    context_window_exceeded_from_error, is_semantic_empty_terminal_completion,
+    media_degrade::{
+        degrade_media_in_message, degrade_media_in_messages, is_turn_opening_user_message,
+    },
     redact::{is_credential_key, scrub_credentials_value},
     semantic_empty_terminal_completion_message, terminal_completion_error_message,
 };
+pub use turn::{SteeringAdmission, SteeringAdmit, SteeringInput, SteeringPosture};
 
 pub(crate) fn is_runtime_approved_arg_tool(tool_name: &str) -> bool {
-    matches!(
-        tool_name,
-        "shell" | "schedule" | "cron_add" | "cron_update" | "cron_run"
-    )
+    zeroclaw_api::tool::takes_runtime_approval(tool_name)
 }
 
 pub(crate) fn set_runtime_approved_arg(
@@ -70,10 +73,17 @@ impl ::zeroclaw_api::attribution::Attributable for AgentAttribution<'_> {
     }
 }
 
+pub use agent::{Agent, AgentBuilder, TurnEvent};
+pub use loop_::{
+    process_message, process_message_with_capabilities, process_message_with_live_config, run,
+    run_with_capabilities,
+};
+
 #[cfg(test)]
 mod tests;
 
-#[allow(unused_imports)]
-pub use agent::{Agent, AgentBuilder, TurnEvent};
-#[allow(unused_imports)]
-pub use loop_::{process_message, run};
+#[cfg(test)]
+mod turn_characterization;
+
+#[cfg(any(test, feature = "test-util"))]
+pub mod turn_fixtures;

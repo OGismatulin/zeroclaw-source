@@ -2,18 +2,28 @@
 //! Plugins are WebAssembly components loaded via wasmtime that can extend
 //! ZeroClaw with custom tools and channels. Enable with a `plugins-wasm*` feature.
 
+pub mod catalog;
 #[cfg(feature = "plugins-wasmtime")]
 pub mod component;
 #[cfg(feature = "plugins-wasmtime")]
 mod component_config;
 #[cfg(feature = "plugins-wasmtime")]
+mod component_dispatch;
+#[cfg(feature = "plugins-wasmtime")]
+mod component_limits;
+#[cfg(feature = "plugins-wasmtime")]
 mod component_logging;
 #[cfg(feature = "plugins-wasmtime")]
 mod component_secrets;
+#[cfg(feature = "plugins-wasmtime")]
+mod component_state;
+#[cfg(feature = "plugins-wasmtime")]
+mod component_websocket;
 pub mod config;
 pub mod egress;
 pub mod endpoint;
 pub mod error;
+pub mod event;
 pub mod host;
 pub mod instance;
 pub mod registry;
@@ -22,6 +32,9 @@ pub mod runtime;
 #[cfg(feature = "plugins-wasmtime")]
 pub mod services;
 pub mod signature;
+#[cfg(feature = "plugins-wasmtime")]
+pub(crate) mod sockets;
+pub mod validate;
 #[cfg(feature = "plugins-wasmtime")]
 pub mod wasi_http;
 #[cfg(feature = "plugins-wasmtime")]
@@ -50,8 +63,25 @@ pub struct PluginManifest {
     /// for skill-only plugins, which carry no WASM payload.
     #[serde(default)]
     pub wasm_path: Option<String>,
+    /// Lowercase or uppercase hexadecimal SHA-256 of the exact WASM payload.
+    /// Required for executable plugins when signature policy is strict.
+    #[serde(default)]
+    pub wasm_sha256: Option<String>,
     /// Capabilities this plugin provides
     pub capabilities: Vec<PluginCapability>,
+    /// The compiled-in channel id this plugin *mirrors*, when it is a drop-in
+    /// for a built-in channel: the snake_case config id (`"telegram"`,
+    /// `"gmail_push"`).
+    ///
+    /// When set, the host admits one logical instance per configured and
+    /// enabled `[channels.<id>.<alias>]` and binds each to that alias, instead
+    /// of the single `[channels.plugin.<alias>]` declaration a novel channel
+    /// plugin uses. Canonical channel config stays the one home for those
+    /// settings: a mirror never gets a second config surface.
+    ///
+    /// `None` (the default) is a novel plugin with no built-in equivalent.
+    #[serde(default)]
+    pub provides: Option<String>,
     /// Permissions this plugin requests
     #[serde(default)]
     pub permissions: Vec<PluginPermission>,
@@ -132,6 +162,12 @@ pub enum PluginPermission {
     MemoryRead,
     /// Can write agent memory
     MemoryWrite,
+    /// Can read this exact plugin instance's encrypted durable state
+    StateRead,
+    /// Can write this exact plugin instance's encrypted durable state
+    StateWrite,
+    /// Can enqueue asynchronous wakeups for operator-granted agent aliases.
+    AgentDispatch,
 }
 
 /// Information about a loaded plugin.
@@ -145,4 +181,34 @@ pub struct PluginInfo {
     /// Resolved path to the WASM file. `None` for skill-only plugins.
     pub wasm_path: Option<PathBuf>,
     pub loaded: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_dispatch_permission_round_trips_as_snake_case() {
+        let parsed: PluginPermission =
+            serde_json::from_str("\"agent_dispatch\"").expect("agent_dispatch is a permission");
+        assert_eq!(parsed, PluginPermission::AgentDispatch);
+        assert_eq!(
+            serde_json::to_string(&PluginPermission::AgentDispatch).expect("permission serializes"),
+            "\"agent_dispatch\""
+        );
+    }
+
+    #[test]
+    fn manifest_accepts_agent_dispatch_permission() {
+        let manifest: PluginManifest = toml::from_str(
+            r#"
+            name = "waker"
+            version = "0.1.0"
+            capabilities = ["tool"]
+            permissions = ["agent_dispatch"]
+            "#,
+        )
+        .expect("manifest with agent_dispatch parses");
+        assert_eq!(manifest.permissions, vec![PluginPermission::AgentDispatch]);
+    }
 }

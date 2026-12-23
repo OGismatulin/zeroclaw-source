@@ -6,7 +6,8 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::select;
+use tokio::{select, sync::Notify};
+use tokio_util::sync::CancellationToken;
 use waproto::whatsapp::device_props::PlatformType;
 use zeroclaw_api::channel::{
     Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelConversationScope,
@@ -370,13 +371,20 @@ pub struct WhatsAppWebChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     /// When true, only respond to messages that @-mention the bot in groups
     mention_only: bool,
     /// When true, allowed unaddressed group messages become context-only
     /// history entries instead of being dropped.
     passive_group_context: bool,
+    /// Polls this channel posted, so their votes can be read. Written by
+    /// `send_poll`, read by the inbound handler.
+    poll_targets: PollTargets,
+    /// Whether outgoing PDF documents get a first-page preview. Read from
+    /// `[channels.whatsapp.<alias>].document_thumbnails` in
+    /// [`WhatsAppWebChannel::new`].
+    document_thumbnails: bool,
     /// Bot phone number (digits only), resolved from pair_phone or device identity at runtime
     bot_phone: Arc<Mutex<Option<String>>>,
     /// Bot LID number (digits only), resolved from device identity at runtime
@@ -407,10 +415,11 @@ pub struct WhatsAppWebChannel {
     tx: Arc<Mutex<Option<tokio::sync::mpsc::Sender<ChannelMessage>>>>,
     /// Voice transcription (STT) config
     transcription: Option<zeroclaw_config::schema::TranscriptionConfig>,
-    transcription_manager: Option<std::sync::Arc<super::transcription::TranscriptionManager>>,
+    transcription_manager:
+        Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     /// Text-to-speech runtime for voice replies (built from
     /// `tts_providers.<type>.<alias>`).
-    tts_manager: Option<Arc<super::tts::TtsManager>>,
+    tts_manager: Option<Arc<zeroclaw_providers::tts::TtsManager>>,
     /// Chats awaiting a voice reply — maps chat JID to the latest substantive
     /// reply text. A background task debounces and sends the voice note after
     /// the agent finishes its turn (no new send() for 3 seconds).
@@ -433,16 +442,21 @@ pub struct WhatsAppWebChannel {
     /// Empty admits no group unless `group_policy` is `all`, which admits
     /// every group. Direct messages bypass.
     allowed_groups_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
-    /// Optional pairing-persist handle to the canonical shared `Config`.
+    /// Optional pairing-persist authority for the canonical shared `Config`.
     /// `None` in tests; `Some` in the long-running daemon, wired via
-    /// `.with_persistence(config)`. Same contract as WeChat's handle: on
-    /// connect, the linked account is persisted into `peer_groups` through
-    /// `crate::identity_persist` (no channel-local allowlist cache).
-    persist: Option<Arc<parking_lot::RwLock<zeroclaw_config::schema::Config>>>,
+    /// `.with_persistence_authority(authority)`. Same contract as WeChat's
+    /// authority: on connect, the linked account is persisted into
+    /// `peer_groups` through `crate::identity_persist` (no channel-local
+    /// allowlist cache).
+    persist: Option<zeroclaw_runtime::LiveConfigAuthority>,
     /// See [`ApprovalSendHook`]. `None` outside the tests that need to act
     /// between a token's registration and the cleanup that follows it.
     #[cfg(test)]
     approval_send_hook: Option<ApprovalSendHook>,
+    /// Supervisor lifecycle notification point. Injected via
+    /// `set_cancel_token` before `listen()` starts so the internal
+    /// shutdown `select!` subscribes to the single SIGINT consumer.
+    cancel_notify: Arc<Notify>,
 }
 
 #[cfg(feature = "whatsapp-web")]
@@ -465,12 +479,13 @@ struct WhatsAppInboundContext {
     self_chat_mode: bool,
     mention_only: bool,
     passive_group_context: bool,
+    poll_targets: PollTargets,
     bot_phone: Arc<Mutex<Option<String>>>,
     bot_lid: Arc<Mutex<Option<String>>>,
     dm_mention_patterns: Arc<Vec<regex::Regex>>,
     group_mention_patterns: Arc<Vec<regex::Regex>>,
     transcription_config: Option<zeroclaw_config::schema::TranscriptionConfig>,
-    transcription_manager: Option<Arc<super::transcription::TranscriptionManager>>,
+    transcription_manager: Option<Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     voice_chats: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
@@ -489,6 +504,7 @@ impl WhatsAppWebChannel {
         let push_name = config.push_name.clone();
         let mention_only = config.mention_only;
         let passive_group_context = config.passive_group_context;
+        let document_thumbnails = config.document_thumbnails;
         let mode = config.mode.clone();
         let dm_policy = config.dm_policy.clone();
         let group_policy = config.group_policy.clone();
@@ -551,6 +567,8 @@ impl WhatsAppWebChannel {
             peer_resolver,
             mention_only,
             passive_group_context,
+            poll_targets: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            document_thumbnails,
             bot_phone: Arc::new(Mutex::new(bot_phone)),
             bot_lid: Arc::new(Mutex::new(None)),
             mode,
@@ -573,6 +591,7 @@ impl WhatsAppWebChannel {
             persist: None,
             #[cfg(test)]
             approval_send_hook: None,
+            cancel_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -582,17 +601,13 @@ impl WhatsAppWebChannel {
         &self.alias
     }
 
-    /// Wire the shared Config handle so a completed pairing can persist the
-    /// linked account into `peer_groups` and save — the same contract as
-    /// `WeChatChannel::with_persistence`. The long-running daemon sets this
-    /// from the orchestrator; tests and one-shot callers leave it unset
-    /// (pairing works at runtime, doesn't persist).
     #[cfg(feature = "whatsapp-web")]
-    pub fn with_persistence(
+    /// Wire the daemon generation's live-config authority for pairing writes.
+    pub fn with_persistence_authority(
         mut self,
-        config: Arc<parking_lot::RwLock<zeroclaw_config::schema::Config>>,
+        authority: zeroclaw_runtime::LiveConfigAuthority,
     ) -> Self {
-        self.persist = Some(config);
+        self.persist = Some(authority);
         self
     }
 
@@ -623,29 +638,32 @@ impl WhatsAppWebChannel {
         self.send(message).await
     }
 
-    /// Configure voice transcription (STT) for incoming voice notes.
+    /// Configure voice transcription from a `[transcription]` snapshot.
+    ///
+    /// Compatibility and test path. The daemon routes every channel through
+    /// `with_transcription_manager` with a manager built from live
+    /// config and the owning agent's resolved provider; this path can only see
+    /// the legacy section, so it binds a lone registered provider and
+    /// otherwise leaves the choice unbound (see
+    /// `transcription::manager_from_snapshot`).
     #[cfg(feature = "whatsapp-web")]
-    pub fn with_transcription(
+    pub fn with_transcription(self, config: zeroclaw_config::schema::TranscriptionConfig) -> Self {
+        let manager = zeroclaw_providers::transcription::manager_from_snapshot(&config);
+        self.with_transcription_manager(config, manager)
+    }
+
+    /// Store an already-built transcription manager, or nothing. The config is
+    /// recorded only alongside a manager, so a channel never advertises
+    /// transcription it cannot perform.
+    #[cfg(feature = "whatsapp-web")]
+    pub(crate) fn with_transcription_manager(
         mut self,
         config: zeroclaw_config::schema::TranscriptionConfig,
+        manager: Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     ) -> Self {
-        if !config.enabled {
-            return self;
-        }
-        match super::transcription::TranscriptionManager::new(&config) {
-            Ok(m) => {
-                self.transcription_manager = Some(std::sync::Arc::new(m));
-                self.transcription = Some(config);
-            }
-            Err(e) => {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({"e": e.to_string()})),
-                    "transcription manager init failed, voice transcription disabled"
-                );
-            }
+        if let Some(manager) = manager {
+            self.transcription_manager = Some(manager);
+            self.transcription = Some(config);
         }
         self
     }
@@ -654,7 +672,7 @@ impl WhatsAppWebChannel {
     pub fn with_tts(mut self, config: &zeroclaw_config::schema::Config) -> Self {
         if config.tts.enabled {
             let owner = config.agent_for_channel(&format!("whatsapp.{}", self.alias));
-            match super::tts::TtsManager::from_config_for_agent(config, owner) {
+            match zeroclaw_providers::tts::TtsManager::from_config_for_agent(config, owner) {
                 Ok(m) => self.tts_manager = Some(Arc::new(m)),
                 Err(e) => ::zeroclaw_log::record!(
                     WARN,
@@ -699,44 +717,33 @@ impl WhatsAppWebChannel {
 
     #[cfg(feature = "whatsapp-web")]
     fn is_number_allowed_for_list(allowed_numbers: &[String], phone: &str) -> bool {
-        // This channel historically accepted a surrounding-whitespace wildcard
-        // (`entry.trim() == "*"`), which is broader than the shared helper's
-        // exact `"*"` check, so keep that pre-check here.
-        if allowed_numbers.iter().any(|entry| entry.trim() == "*") {
-            return true;
-        }
-        crate::allowlist::is_user_allowed_by(allowed_numbers, phone, |entry, phone| {
-            match (
-                Self::normalize_phone_token(entry),
-                Self::normalize_phone_token(phone),
-            ) {
-                (Some(entry_norm), Some(phone_norm)) => entry_norm == phone_norm,
-                _ => false,
-            }
-        })
+        Self::are_numbers_allowed_for_list(allowed_numbers, &[phone])
     }
 
-    /// Normalize a phone-like token to canonical E.164 (`+<digits>`).
-    /// Accepts raw numbers, `+` numbers, and JIDs (uses the user part before `@`).
+    /// One sender reaches this channel under several numbers (its JID, the
+    /// alternate JID and the LID mapping), so they are evaluated as one
+    /// account: a deny naming any of them rejects the sender, whichever number
+    /// would otherwise have carried the grant.
+    #[cfg(feature = "whatsapp-web")]
+    fn are_numbers_allowed_for_list(allowed_numbers: &[String], phones: &[&str]) -> bool {
+        // The surrounding-whitespace wildcard this channel accepts is now what
+        // the shared helper accepts, so there is no broader local notion of the
+        // wildcard left to keep in step with the deny check.
+        crate::allowlist::is_identity_allowed_by(allowed_numbers, phones, Self::phone_matches)
+    }
+
+    /// Both WhatsApp surfaces admit the same accounts, so the raw / `+E.164` /
+    /// JID identity rule lives once in [`crate::whatsapp`] and both call it.
+    /// Keeping a second copy here let the two drift, and the Cloud webhook was
+    /// left comparing exactly while this path canonicalized.
+    #[cfg(feature = "whatsapp-web")]
+    fn phone_matches(entry: &str, phone: &str) -> bool {
+        crate::whatsapp::phone_matches(entry, phone)
+    }
+
     #[cfg(feature = "whatsapp-web")]
     fn normalize_phone_token(value: &str) -> Option<String> {
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-
-        let user_part = trimmed
-            .split_once('@')
-            .map(|(user, _)| user)
-            .unwrap_or(trimmed)
-            .trim();
-
-        let digits: String = user_part.chars().filter(|c| c.is_ascii_digit()).collect();
-        if digits.is_empty() {
-            None
-        } else {
-            Some(format!("+{digits}"))
-        }
+        crate::whatsapp::normalize_phone_token(value)
     }
 
     #[cfg(feature = "whatsapp-web")]
@@ -814,10 +821,19 @@ impl WhatsAppWebChannel {
             None
         };
         let candidates = Self::sender_phone_candidates(sender, sender_alt, mapped_phone.as_deref());
-        let allowed_phone = candidates
-            .iter()
-            .find(|candidate| Self::is_number_allowed_for_list(allowed_numbers, candidate))
-            .cloned();
+        // Authorize the sender as one account first, so a deny naming any of
+        // its numbers is not sidestepped by another number of the same sender.
+        // Only then pick the number to report downstream.
+        let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+        let allowed_phone = if Self::are_numbers_allowed_for_list(allowed_numbers, &candidate_refs)
+        {
+            candidates
+                .iter()
+                .find(|candidate| Self::is_number_allowed_for_list(allowed_numbers, candidate))
+                .cloned()
+        } else {
+            None
+        };
 
         SenderAllowlistResolution {
             mapped_phone,
@@ -891,6 +907,22 @@ impl WhatsAppWebChannel {
             &chat,
             info.source.is_from_me,
         );
+
+        // Business-mode `fromMe` events are delivery mirrors for messages sent
+        // by the linked account, not new user input. Reject them before either
+        // approval handling or `ChannelMessage` construction so their chat JID
+        // cannot grant the direct-message reply-intent bypass downstream.
+        if context.mode == zeroclaw_config::schema::WhatsAppWebMode::Business
+            && info.source.is_from_me
+        {
+            ::zeroclaw_log::record!(
+                DEBUG,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({"chat": chat, "sender": sender})),
+                "ignoring fromMe delivery mirror in business mode"
+            );
+            return;
+        }
 
         // ── Approval-reply interception ──
         //
@@ -986,7 +1018,7 @@ impl WhatsAppWebChannel {
                     is_group,
                     &context.dm_mention_patterns,
                     &context.group_mention_patterns,
-                    msg.text_content().unwrap_or(""),
+                    Self::inbound_text(msg),
                 )
             {
                 ::zeroclaw_log::record!(
@@ -1046,9 +1078,17 @@ impl WhatsAppWebChannel {
         }
 
         let normalized = normalized.unwrap_or_else(|| sender.clone());
+
+        // A vote carries no text, so it never reaches the content handling
+        // below. It is answered here, against the poll this channel posted.
+        if let Some(update) = msg.poll_update_message.as_option() {
+            Self::handle_poll_vote(update, info, client, context, &normalized, &reply_target).await;
+            return;
+        }
+
         let conversation_scope = Self::group_context_scope(context.passive_group_context, is_group);
         let mut passive_context = false;
-        let text_content = msg.text_content().unwrap_or("").trim().to_string();
+        let text_content = Self::inbound_text(msg).trim().to_string();
         let mut content = Self::media_fallback_content(text_content, msg);
 
         ::zeroclaw_log::record!(
@@ -1284,6 +1324,50 @@ impl WhatsAppWebChannel {
             .build())
     }
 
+    /// Show a pairing QR code in the terminal and emit it as a login event,
+    /// unless the listener that owns the client has stopped (`fence`
+    /// cancelled). whatsapp-rust rotates QR codes on a detached task that
+    /// neither `disconnect` nor the bot's shutdown ends, so a channel stopped
+    /// while unpaired would keep surfacing unscannable codes for minutes.
+    /// Returns whether the code was surfaced.
+    #[cfg(feature = "whatsapp-web")]
+    fn surface_pairing_qr(alias: &str, code: &str, fence: &CancellationToken) -> bool {
+        if fence.is_cancelled() {
+            return false;
+        }
+        crate::login_events::LoginEvent::Qr {
+            payload: code,
+            image_url: None,
+            attempt: None,
+            max_attempts: None,
+        }
+        .emit(
+            "whatsapp",
+            alias,
+            "WhatsApp Web QR code received (scan with WhatsApp > Linked Devices)",
+        );
+        match Self::render_pairing_qr(code) {
+            Ok(rendered) => {
+                eprintln!();
+                eprintln!("WhatsApp Web QR code (scan in WhatsApp > Linked Devices):");
+                eprintln!("{rendered}");
+                eprintln!();
+            }
+            Err(err) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+                    &format!("failed to render pairing QR in terminal: {}", err)
+                );
+                eprintln!();
+                eprintln!("WhatsApp Web QR payload: {code}");
+                eprintln!();
+            }
+        }
+        true
+    }
+
     #[cfg(feature = "whatsapp-web")]
     fn recipient_to_jid(&self, recipient: &str) -> Result<wacore_binary::jid::Jid> {
         let trimmed = recipient.trim();
@@ -1414,7 +1498,7 @@ impl WhatsAppWebChannel {
         client: &whatsapp_rust::Client,
         audio: &waproto::whatsapp::message::AudioMessage,
         transcription_config: Option<&zeroclaw_config::schema::TranscriptionConfig>,
-        transcription_manager: Option<&super::transcription::TranscriptionManager>,
+        transcription_manager: Option<&zeroclaw_providers::transcription::TranscriptionManager>,
     ) -> Option<String> {
         let config = transcription_config?;
         let manager = transcription_manager?;
@@ -1695,6 +1779,20 @@ impl WhatsAppWebChannel {
         }
     }
 
+    /// The text the sender typed: the message body, or the caption of an
+    /// image, video or document when there is no body. wacore's
+    /// `text_content()` reads only `conversation` and `extended_text_message`,
+    /// so without the caption fallback a captioned photo would reach the
+    /// agent, and the mention gate, as a bare `[Image]`.
+    #[cfg(feature = "whatsapp-web")]
+    fn inbound_text(msg: &waproto::whatsapp::Message) -> &str {
+        use wacore::proto_helpers::MessageExt;
+        msg.text_content()
+            .filter(|text| !text.trim().is_empty())
+            .or_else(|| msg.get_caption())
+            .unwrap_or("")
+    }
+
     #[cfg(feature = "whatsapp-web")]
     fn media_fallback_content(content: String, msg: &waproto::whatsapp::Message) -> String {
         if !content.is_empty() {
@@ -1736,6 +1834,145 @@ impl WhatsAppWebChannel {
         String::new()
     }
 
+    /// Turn a vote on one of this channel's polls into `[choice]<option>`
+    /// messages, one per selected option, the way Signal reports poll votes.
+    /// A vote for a poll this channel did not post, or whose entry has
+    /// expired, is ignored: without the poll's secret it cannot be read, and
+    /// the chat already shows the result on the card.
+    #[cfg(feature = "whatsapp-web")]
+    async fn handle_poll_vote(
+        update: &waproto::whatsapp::message::PollUpdateMessage,
+        info: &wacore::types::message::MessageInfo,
+        client: &whatsapp_rust::Client,
+        context: &WhatsAppInboundContext,
+        sender: &str,
+        reply_target: &str,
+    ) {
+        let Some(poll_id) = update
+            .poll_creation_message_key
+            .as_option()
+            .and_then(|key| key.id.as_deref())
+        else {
+            return;
+        };
+        let Some(target) = lookup_poll_target(&context.poll_targets, poll_id) else {
+            return;
+        };
+        let Some(vote) = update.vote.as_option() else {
+            return;
+        };
+        let (Some(enc_payload), Some(enc_iv)) =
+            (vote.enc_payload.as_deref(), vote.enc_iv.as_deref())
+        else {
+            return;
+        };
+        // This channel posted the poll, so it is the creator half of the
+        // addressing the vote was encrypted under. That addressing has to be
+        // homogeneous: a vote authored under LID only opens when the creator
+        // is named by LID too, and the library's own retry swaps *both* sides,
+        // so handing it a mixed pair never resolves. Groups address
+        // participants by LID, DMs by phone number, so follow the voter.
+        let voter = &info.source.sender;
+        let Some(creator) = vote_creator_identity(voter, client.pn(), client.lid()) else {
+            return;
+        };
+
+        let selected = match client
+            .polls()
+            .decrypt_vote(
+                wacore::poll::PollVoteCiphertext {
+                    enc_payload,
+                    enc_iv,
+                },
+                &target.secret,
+                poll_id,
+                &creator,
+                voter,
+            )
+            .await
+        {
+            Ok(selected) => selected,
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({ "reason": e.to_string() })),
+                    "whatsapp-web: could not read a poll vote"
+                );
+                return;
+            }
+        };
+
+        for option in poll_option_names(&target.options, &selected) {
+            if let Err(e) = context
+                .tx
+                .send(vote_message(
+                    &context.alias,
+                    sender,
+                    voter,
+                    reply_target,
+                    &option,
+                    target.vote_reply,
+                    context.passive_group_context,
+                    info.source.is_group,
+                ))
+                .await
+            {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({ "reason": e.to_string() })),
+                    "whatsapp-web: could not forward a poll vote"
+                );
+                return;
+            }
+        }
+    }
+
+    /// Hold `content` as this chat's pending voice reply, unless something says
+    /// it must not be spoken. Returns the reason it was not queued.
+    ///
+    /// The refusal happens before the queue is touched, which is the whole
+    /// point: a suppressed notice must not overwrite the conversational reply
+    /// already waiting to be spoken, nor push its timer out by arriving.
+    #[cfg(feature = "whatsapp-web")]
+    fn queue_pending_voice(
+        &self,
+        recipient: &str,
+        content: &str,
+        suppress_voice: bool,
+    ) -> Option<&'static str> {
+        let skip = Self::voice_queue_skip_reason(suppress_voice, content);
+        if skip.is_none()
+            && let Ok(mut pv) = self.pending_voice.lock()
+        {
+            pv.insert(
+                recipient.to_string(),
+                (content.to_string(), std::time::Instant::now()),
+            );
+        }
+        skip
+    }
+
+    /// Why an outbound message must not join the automatic voice queue, or
+    /// `None` when it may.
+    ///
+    /// `suppress_voice` is asked first and on its own terms: the sender of a
+    /// system notice or of an explicitly text-only reply has already decided,
+    /// and that decision does not depend on what the text looks like. It is
+    /// answered before the queue is touched, so a suppressed message cannot
+    /// replace the conversational reply already waiting there, nor push its
+    /// timer out by arriving.
+    #[cfg(feature = "whatsapp-web")]
+    fn voice_queue_skip_reason(suppress_voice: bool, content: &str) -> Option<&'static str> {
+        if suppress_voice {
+            return Some("suppress_voice");
+        }
+        crate::util::voice_reply_skip_reason(content)
+    }
+
     #[cfg(feature = "whatsapp-web")]
     fn group_context_scope(
         passive_group_context: bool,
@@ -1774,6 +2011,7 @@ impl WhatsAppWebChannel {
                 channel: "whatsapp".to_string(),
                 channel_alias: Some(alias.to_string()),
                 sender: sender.to_string(),
+                platform_sender_id: None,
                 // Reply to the originating chat JID (DM or group), passed
                 // through unchanged (library handles LID addressing internally).
                 reply_target,
@@ -1788,6 +2026,7 @@ impl WhatsAppWebChannel {
                 explicitly_addressed: false,
                 conversation_scope,
                 references: Vec::new(),
+                voice_origin: false,
             })
             .await
         {
@@ -1807,7 +2046,7 @@ impl WhatsAppWebChannel {
         client: &whatsapp_rust::Client,
         to: &wacore_binary::jid::Jid,
         text: &str,
-        tts_manager: &super::tts::TtsManager,
+        tts_manager: &zeroclaw_providers::tts::TtsManager,
     ) -> Result<()> {
         let audio_bytes = tts_manager.synthesize_opus(text).await?;
         let audio_len = audio_bytes.len();
@@ -1848,7 +2087,6 @@ impl WhatsAppWebChannel {
         );
 
         // Estimate duration from file size: Opus at ~32 kbps → bytes / 4000 ≈ seconds
-        #[allow(clippy::cast_possible_truncation)]
         let estimated_seconds = std::cmp::max(1, (upload.file_length / 4000) as u32);
 
         // UploadResponse cryptographic fields are `[u8; 32]`, and the
@@ -1903,6 +2141,7 @@ impl WhatsAppWebChannel {
         to: &wacore_binary::jid::Jid,
         marker: &WhatsAppMediaMarker,
         path: &Path,
+        document_thumbnails: bool,
     ) -> Result<()> {
         let bytes = tokio::fs::read(path)
             .await
@@ -1913,19 +2152,41 @@ impl WhatsAppWebChannel {
 
         let media_type = marker.kind.media_type();
         let mime = marker.kind.mime_for_path(path);
+        let image_preview = if matches!(marker.kind, WhatsAppMediaKind::Image) {
+            image_preview(bytes.clone()).await
+        } else {
+            None
+        };
 
         use whatsapp_rust::upload::UploadOptions;
-        let upload = client
-            .upload(bytes, media_type, UploadOptions::default())
-            .await
-            .map_err(|e| anyhow::Error::msg(format!("WhatsApp media upload failed: {e}")))?;
+        // The preview is rendered and uploaded while the file uploads, so it
+        // adds latency only when it outlasts the upload, bounded by the
+        // preview timeouts. Its upload is encrypted under the document's
+        // media key, so the key is chosen here rather than by the library.
+        let wants_preview = wants_document_preview(document_thumbnails, marker.kind, &mime);
+        let media_key: [u8; 32] = rand::random();
+        let options = if wants_preview {
+            UploadOptions::default().with_media_key(media_key)
+        } else {
+            UploadOptions::default()
+        };
+        let (upload, preview) =
+            tokio::join!(Box::pin(client.upload(bytes, media_type, options)), async {
+                if wants_preview {
+                    document_preview(client, path, &media_key).await
+                } else {
+                    DocumentPreview::default()
+                }
+            });
+        let upload =
+            upload.map_err(|e| anyhow::Error::msg(format!("WhatsApp media upload failed: {e}")))?;
 
         let media_key = upload.media_key.to_vec();
         let file_enc_sha256 = upload.file_enc_sha256.to_vec();
         let file_sha256 = upload.file_sha256.to_vec();
         let outgoing = match marker.kind {
-            WhatsAppMediaKind::Image => waproto::whatsapp::Message {
-                image_message: waproto::whatsapp::message::ImageMessage {
+            WhatsAppMediaKind::Image => {
+                let mut image = waproto::whatsapp::message::ImageMessage {
                     url: Some(upload.url),
                     direct_path: Some(upload.direct_path),
                     media_key: Some(media_key),
@@ -1934,10 +2195,15 @@ impl WhatsAppWebChannel {
                     file_length: Some(upload.file_length),
                     mimetype: Some(mime),
                     ..Default::default()
+                };
+                if let Some(preview) = image_preview {
+                    preview.apply_to(&mut image);
                 }
-                .into(),
-                ..Default::default()
-            },
+                waproto::whatsapp::Message {
+                    image_message: image.into(),
+                    ..Default::default()
+                }
+            }
             WhatsAppMediaKind::Video => waproto::whatsapp::Message {
                 video_message: waproto::whatsapp::message::VideoMessage {
                     url: Some(upload.url),
@@ -1953,7 +2219,6 @@ impl WhatsAppWebChannel {
                 ..Default::default()
             },
             WhatsAppMediaKind::Audio | WhatsAppMediaKind::Voice => {
-                #[allow(clippy::cast_possible_truncation)]
                 let estimated_seconds = std::cmp::max(1, (upload.file_length / 4000) as u32);
                 waproto::whatsapp::Message {
                     audio_message: waproto::whatsapp::message::AudioMessage {
@@ -1978,20 +2243,21 @@ impl WhatsAppWebChannel {
                     .and_then(|name| name.to_str())
                     .unwrap_or("attachment")
                     .to_string();
+                let mut document = waproto::whatsapp::message::DocumentMessage {
+                    url: Some(upload.url),
+                    direct_path: Some(upload.direct_path),
+                    media_key: Some(media_key),
+                    file_enc_sha256: Some(file_enc_sha256),
+                    file_sha256: Some(file_sha256),
+                    file_length: Some(upload.file_length),
+                    mimetype: Some(mime),
+                    file_name: Some(file_name.clone()),
+                    title: Some(file_name),
+                    ..Default::default()
+                };
+                preview.apply_to(&mut document);
                 waproto::whatsapp::Message {
-                    document_message: waproto::whatsapp::message::DocumentMessage {
-                        url: Some(upload.url),
-                        direct_path: Some(upload.direct_path),
-                        media_key: Some(media_key),
-                        file_enc_sha256: Some(file_enc_sha256),
-                        file_sha256: Some(file_sha256),
-                        file_length: Some(upload.file_length),
-                        mimetype: Some(mime),
-                        file_name: Some(file_name.clone()),
-                        title: Some(file_name),
-                        ..Default::default()
-                    }
-                    .into(),
+                    document_message: document.into(),
                     ..Default::default()
                 }
             }
@@ -2170,6 +2436,27 @@ fn fromme_outside_self_chat_is_operator_trigger(
     super::whatsapp::WhatsAppChannel::text_matches_patterns(applicable, text)
 }
 
+/// WhatsApp JID domains that identify a one-to-one chat.
+///
+/// This is an allow-list rather than "anything that is not `@g.us`". Broadcast
+/// lists, newsletters and call JIDs are not group chats either, yet they are
+/// not direct messages, and treating an unrecognised future domain as a DM
+/// would silently widen every `is_direct_message()` bypass downstream.
+#[cfg(feature = "whatsapp-web")]
+const DIRECT_MESSAGE_JID_DOMAINS: [&str; 2] = ["s.whatsapp.net", "lid"];
+
+/// Whether an originating chat JID denotes a one-to-one conversation.
+///
+/// `reply_target` carries the originating chat JID unchanged, so the domain is
+/// the authoritative signal: `@g.us` is a group, `@s.whatsapp.net` and `@lid`
+/// are individual chats (the latter is WhatsApp's hidden-identity addressing).
+#[cfg(feature = "whatsapp-web")]
+fn is_direct_message_jid(chat_jid: &str) -> bool {
+    chat_jid.rsplit_once('@').is_some_and(|(user, domain)| {
+        !user.is_empty() && DIRECT_MESSAGE_JID_DOMAINS.contains(&domain)
+    })
+}
+
 #[cfg(feature = "whatsapp-web")]
 /// Whether a group chat may be processed.
 ///
@@ -2325,6 +2612,489 @@ enum WhatsAppMediaKind {
     Video,
     Audio,
     Voice,
+}
+
+/// Upper bound for each preview step (a tool run, or the whole preview
+/// upload). The preview is best-effort, so a slow or stuck step must not hold
+/// up the document it decorates.
+///
+/// For the upload this is a budget for the host loop, not the deadline that
+/// stops a request: dropping a future cannot cancel work already handed to a
+/// blocking client. The deadline that does the stopping is
+/// [`DOCUMENT_THUMBNAIL_TIMEOUT_SECS`], enforced by the transport itself.
+#[cfg(feature = "whatsapp-web")]
+const DOCUMENT_PREVIEW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Transport deadlines for one thumbnail upload request.
+///
+/// The thumbnail is decoration: a CDN host that accepts the connection and
+/// then says nothing must cost the document a few seconds, not the send. These
+/// are deliberately shorter than anything the document's own upload uses, and
+/// they are enforced by the HTTP client, so the request ends rather than being
+/// abandoned while it runs on.
+#[cfg(feature = "whatsapp-web")]
+const DOCUMENT_THUMBNAIL_TIMEOUT_SECS: u64 = 4;
+
+#[cfg(feature = "whatsapp-web")]
+const DOCUMENT_THUMBNAIL_CONNECT_TIMEOUT_SECS: u64 = 2;
+
+/// Longest side of the JPEG carried inline in the message. Phones drop a
+/// larger inline preview (a 600 px one never showed), so this stays at the
+/// size the official apps send.
+#[cfg(feature = "whatsapp-web")]
+const DOCUMENT_PREVIEW_INLINE_SIDE: u32 = 96;
+
+/// Longest side of the preview uploaded next to the document. Phones download
+/// it to draw the card sharply; the inline one alone looks blurred there.
+#[cfg(feature = "whatsapp-web")]
+const DOCUMENT_PREVIEW_UPLOAD_SIDE: u32 = 480;
+
+/// The inline JPEG travels in the message itself.
+#[cfg(feature = "whatsapp-web")]
+const DOCUMENT_PREVIEW_INLINE_MAX_BYTES: usize = 16 * 1024;
+
+#[cfg(feature = "whatsapp-web")]
+const DOCUMENT_PREVIEW_UPLOAD_MAX_BYTES: usize = 96 * 1024;
+
+/// HKDF info for a document's uploaded preview. It is encrypted with the
+/// document's own media key; `wacore::download::MediaType` has no variant for
+/// it, so the upload is done here.
+#[cfg(feature = "whatsapp-web")]
+const DOCUMENT_THUMBNAIL_KEY_INFO: &[u8] = b"WhatsApp Document Thumbnail Keys";
+
+#[cfg(feature = "whatsapp-web")]
+const DOCUMENT_THUMBNAIL_UPLOAD_PATH: &str = "/mms/thumbnail-document";
+
+/// First-page preview metadata for an outgoing document card. Every part may
+/// be missing; whatever is present is attached.
+#[cfg(feature = "whatsapp-web")]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DocumentPreview {
+    inline: Option<DocumentThumbnail>,
+    uploaded: Option<UploadedThumbnail>,
+    page_count: Option<u32>,
+}
+
+#[cfg(feature = "whatsapp-web")]
+#[derive(Debug, PartialEq, Eq)]
+struct DocumentThumbnail {
+    jpeg: Vec<u8>,
+    width: u32,
+    height: u32,
+}
+
+/// Where the uploaded preview lives and how the recipient checks it.
+#[cfg(feature = "whatsapp-web")]
+#[derive(Debug, PartialEq, Eq)]
+struct UploadedThumbnail {
+    direct_path: String,
+    sha256: [u8; 32],
+    enc_sha256: [u8; 32],
+    width: u32,
+    height: u32,
+}
+
+/// Page 1 rendered at both sizes, before anything is uploaded.
+#[cfg(feature = "whatsapp-web")]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RenderedPreview {
+    inline: Option<DocumentThumbnail>,
+    upload: Option<DocumentThumbnail>,
+    page_count: Option<u32>,
+}
+
+/// Media ciphertext as WhatsApp stores it: AES-256-CBC, then a 10-byte
+/// truncated HMAC-SHA256, with the hashes the message carries.
+#[cfg(feature = "whatsapp-web")]
+#[derive(Debug)]
+struct EncryptedBlob {
+    data: Vec<u8>,
+    sha256: [u8; 32],
+    enc_sha256: [u8; 32],
+}
+
+#[cfg(feature = "whatsapp-web")]
+impl DocumentPreview {
+    fn apply_to(self, document: &mut waproto::whatsapp::message::DocumentMessage) {
+        if let Some(inline) = self.inline {
+            document.thumbnail_width = Some(inline.width);
+            document.thumbnail_height = Some(inline.height);
+            document.jpeg_thumbnail = Some(inline.jpeg);
+        }
+        // The declared size is that of the best preview on offer.
+        if let Some(uploaded) = self.uploaded {
+            document.thumbnail_width = Some(uploaded.width);
+            document.thumbnail_height = Some(uploaded.height);
+            document.thumbnail_direct_path = Some(uploaded.direct_path);
+            document.thumbnail_sha256 = Some(uploaded.sha256.to_vec());
+            document.thumbnail_enc_sha256 = Some(uploaded.enc_sha256.to_vec());
+        }
+        if let Some(page_count) = self.page_count {
+            document.page_count = Some(page_count);
+        }
+    }
+}
+
+#[cfg(feature = "whatsapp-web")]
+impl DocumentThumbnail {
+    fn from_jpeg(jpeg: Vec<u8>, max_bytes: usize) -> Option<Self> {
+        if jpeg.is_empty() || jpeg.len() > max_bytes {
+            return None;
+        }
+        let (width, height) = jpeg_dimensions(&jpeg)?;
+        Some(Self {
+            jpeg,
+            width,
+            height,
+        })
+    }
+}
+
+/// Only PDF documents get a preview, and only when the operator enabled it.
+#[cfg(feature = "whatsapp-web")]
+fn wants_document_preview(enabled: bool, kind: WhatsAppMediaKind, mime: &str) -> bool {
+    enabled && matches!(kind, WhatsAppMediaKind::Document) && mime == "application/pdf"
+}
+
+/// Render the preview of the PDF at `path` and upload its larger copy under
+/// `media_key`, the key the document itself is uploaded with. Never fails:
+/// each part that cannot be produced is left empty.
+#[cfg(feature = "whatsapp-web")]
+async fn document_preview(
+    client: &whatsapp_rust::Client,
+    path: &Path,
+    media_key: &[u8; 32],
+) -> DocumentPreview {
+    let rendered = render_pdf_preview(path).await;
+    let uploaded = match rendered.upload {
+        Some(thumbnail) => {
+            match tokio::time::timeout(
+                DOCUMENT_PREVIEW_TIMEOUT,
+                upload_document_thumbnail(client, media_key, thumbnail),
+            )
+            .await
+            {
+                Ok(Ok(uploaded)) => Some(uploaded),
+                Ok(Err(reason)) => {
+                    note_preview_skipped("thumbnail-upload", &reason);
+                    None
+                }
+                Err(_) => {
+                    note_preview_skipped(
+                        "thumbnail-upload",
+                        &format!("timed out after {DOCUMENT_PREVIEW_TIMEOUT:?}"),
+                    );
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    DocumentPreview {
+        inline: rendered.inline,
+        uploaded,
+        page_count: rendered.page_count,
+    }
+}
+
+/// Render page 1 of the PDF at `path` at the inline and upload sizes, and read
+/// its page count, using `pdftoppm` and `pdfinfo` from poppler-utils. A
+/// missing tool, a non-zero exit, a timeout, or unusable output leaves that
+/// part empty.
+#[cfg(feature = "whatsapp-web")]
+async fn render_pdf_preview(path: &Path) -> RenderedPreview {
+    // The official apps send a progressive inline JPEG; the uploaded copy is
+    // a plain baseline one.
+    let inline_args = pdftoppm_args(path, DOCUMENT_PREVIEW_INLINE_SIDE, true);
+    let upload_args = pdftoppm_args(path, DOCUMENT_PREVIEW_UPLOAD_SIDE, false);
+    let info_args = [path.as_os_str().to_os_string()];
+    let (inline, upload, info) = tokio::join!(
+        run_preview_tool("pdftoppm", &inline_args, DOCUMENT_PREVIEW_TIMEOUT),
+        run_preview_tool("pdftoppm", &upload_args, DOCUMENT_PREVIEW_TIMEOUT),
+        run_preview_tool("pdfinfo", &info_args, DOCUMENT_PREVIEW_TIMEOUT),
+    );
+
+    let page_count = match info {
+        Ok(stdout) => pdfinfo_page_count(&String::from_utf8_lossy(&stdout)),
+        Err(reason) => {
+            note_preview_skipped("pdfinfo", &reason);
+            None
+        }
+    };
+    RenderedPreview {
+        inline: rendered_thumbnail(inline, DOCUMENT_PREVIEW_INLINE_MAX_BYTES),
+        upload: rendered_thumbnail(upload, DOCUMENT_PREVIEW_UPLOAD_MAX_BYTES),
+        page_count,
+    }
+}
+
+#[cfg(feature = "whatsapp-web")]
+fn pdftoppm_args(path: &Path, max_side: u32, progressive: bool) -> Vec<std::ffi::OsString> {
+    let jpeg_options = if progressive {
+        "quality=70,progressive=y"
+    } else {
+        "quality=75"
+    };
+    let mut args: Vec<std::ffi::OsString> = [
+        "-f",
+        "1",
+        "-l",
+        "1",
+        "-singlefile",
+        "-jpeg",
+        "-jpegopt",
+        jpeg_options,
+        "-scale-to",
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
+    args.push(max_side.to_string().into());
+    args.push(path.as_os_str().to_os_string());
+    args
+}
+
+#[cfg(feature = "whatsapp-web")]
+fn rendered_thumbnail(
+    render: std::result::Result<Vec<u8>, String>,
+    max_bytes: usize,
+) -> Option<DocumentThumbnail> {
+    match render {
+        Ok(jpeg) => {
+            let thumbnail = DocumentThumbnail::from_jpeg(jpeg, max_bytes);
+            if thumbnail.is_none() {
+                note_preview_skipped(
+                    "pdftoppm",
+                    "output was not a usable JPEG within the size cap",
+                );
+            }
+            thumbnail
+        }
+        Err(reason) => {
+            note_preview_skipped("pdftoppm", &reason);
+            None
+        }
+    }
+}
+
+/// Encrypt `plaintext` the way WhatsApp media is encrypted, with keys expanded
+/// from `media_key` under `info`.
+#[cfg(feature = "whatsapp-web")]
+fn encrypt_media_blob(
+    media_key: &[u8; 32],
+    info: &[u8],
+    plaintext: &[u8],
+) -> std::result::Result<EncryptedBlob, String> {
+    use sha2::Digest as _;
+
+    let mut expanded = [0u8; 112];
+    wacore::crypto::hkdf_sha256_into(media_key, None, info, &mut expanded)
+        .map_err(|e| format!("key expansion failed: {e}"))?;
+    let (iv, rest) = expanded.split_at(16);
+    let (cipher_key, rest) = rest.split_at(32);
+    let mac_key = &rest[..32];
+
+    let mut data = Vec::with_capacity(plaintext.len() + 32);
+    wacore::libsignal::crypto::aes_256_cbc_encrypt_into(plaintext, cipher_key, iv, &mut data)
+        .map_err(|e| format!("encryption failed: {e}"))?;
+    let mac = wacore::libsignal::crypto::hmac_sha256_two_part(mac_key, iv, &data);
+    data.extend_from_slice(&mac[..10]);
+    Ok(EncryptedBlob {
+        sha256: sha2::Sha256::digest(plaintext).into(),
+        enc_sha256: sha2::Sha256::digest(&data).into(),
+        data,
+    })
+}
+
+/// Encrypt the preview under the document's key and upload it to the media
+/// hosts, trying each once. The error never includes the upload URL, which
+/// carries the media auth token.
+#[cfg(feature = "whatsapp-web")]
+async fn upload_document_thumbnail(
+    client: &whatsapp_rust::Client,
+    media_key: &[u8; 32],
+    thumbnail: DocumentThumbnail,
+) -> std::result::Result<UploadedThumbnail, String> {
+    use base64::Engine as _;
+
+    let blob = encrypt_media_blob(media_key, DOCUMENT_THUMBNAIL_KEY_INFO, &thumbnail.jpeg)?;
+    let conn = client
+        .refresh_media_conn(false)
+        .await
+        .map_err(|_| "could not get media hosts".to_string())?;
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(blob.enc_sha256);
+    let body = bytes::Bytes::from(blob.data);
+    let requests: Vec<wacore::net::HttpRequest> = conn
+        .hosts
+        .iter()
+        .map(|host| document_thumbnail_upload_request(&host.hostname, &conn.auth, &token))
+        .collect();
+    // Not the client the library uses for media: that one runs a blocking
+    // request under `spawn_blocking` with no deadline of its own, so a host
+    // that stops responding leaves the request running after this future is
+    // dropped. This one carries its own deadlines, and dropping it ends the
+    // request.
+    let http = zeroclaw_config::schema::build_channel_proxy_client_with_timeouts(
+        "channel.whatsapp.document_thumbnail",
+        None,
+        DOCUMENT_THUMBNAIL_TIMEOUT_SECS,
+        DOCUMENT_THUMBNAIL_CONNECT_TIMEOUT_SECS,
+    );
+    let direct_path = post_document_thumbnail(&http, &requests, body).await?;
+    Ok(UploadedThumbnail {
+        direct_path,
+        sha256: blob.sha256,
+        enc_sha256: blob.enc_sha256,
+        width: thumbnail.width,
+        height: thumbnail.height,
+    })
+}
+
+/// POST the encrypted thumbnail to each media host in turn, returning the
+/// `direct_path` the first one that accepts it reports.
+///
+/// Takes the composed requests rather than hostnames: the caller owns where
+/// the thumbnail goes, and this owns what happens on the wire, which is what
+/// lets the transport behaviour be exercised against a real socket. Everything
+/// above it needs a paired client, and none of it decides what a host that
+/// goes quiet costs the document.
+#[cfg(feature = "whatsapp-web")]
+async fn post_document_thumbnail(
+    http: &reqwest::Client,
+    requests: &[wacore::net::HttpRequest],
+    body: bytes::Bytes,
+) -> std::result::Result<String, String> {
+    let mut last_error = "no media hosts".to_string();
+    for request in requests {
+        let mut post = http.post(&request.url).body(body.clone());
+        for (key, value) in &request.headers {
+            post = post.header(key, value);
+        }
+        match post.send().await {
+            Ok(response) if response.status() == reqwest::StatusCode::OK => {
+                match response.bytes().await {
+                    Ok(payload) => match upload_response_direct_path(&payload) {
+                        Some(direct_path) => return Ok(direct_path),
+                        None => last_error = "upload response had no direct_path".to_string(),
+                    },
+                    Err(_) => last_error = "upload response body could not be read".to_string(),
+                }
+            }
+            Ok(response) => last_error = format!("upload returned {}", response.status().as_u16()),
+            // The deadline lands here, as an ordinary request failure: the
+            // request is over, and the next host gets its own budget.
+            Err(e) if e.is_timeout() => {
+                last_error = format!("upload timed out after {DOCUMENT_THUMBNAIL_TIMEOUT_SECS}s");
+            }
+            Err(_) => last_error = "upload request failed".to_string(),
+        }
+    }
+    Err(last_error)
+}
+
+#[cfg(feature = "whatsapp-web")]
+fn document_thumbnail_upload_request(
+    hostname: &str,
+    auth: &str,
+    token: &str,
+) -> wacore::net::HttpRequest {
+    wacore::net::HttpRequest::post(format!(
+        "https://{hostname}{DOCUMENT_THUMBNAIL_UPLOAD_PATH}/{token}?auth={auth}&token={token}"
+    ))
+    .with_header("Content-Type", "application/octet-stream")
+    .with_header("Origin", wacore::net::WHATSAPP_WEB_ORIGIN)
+}
+
+#[cfg(feature = "whatsapp-web")]
+fn upload_response_direct_path(body: &[u8]) -> Option<String> {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()?
+        .get("direct_path")?
+        .as_str()
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+}
+
+/// Run one preview tool and return its stdout, or why it could not be used.
+/// The reason never includes the document path.
+#[cfg(feature = "whatsapp-web")]
+async fn run_preview_tool(
+    program: &str,
+    args: &[std::ffi::OsString],
+    timeout: std::time::Duration,
+) -> std::result::Result<Vec<u8>, String> {
+    use std::process::Stdio;
+
+    let child = tokio::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("could not start: {}", e.kind()))?;
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .map_err(|_| format!("timed out after {timeout:?}"))?
+        .map_err(|e| format!("failed while running: {}", e.kind()))?;
+    if !output.status.success() {
+        return Err(format!("exited with {}", output.status));
+    }
+    Ok(output.stdout)
+}
+
+#[cfg(feature = "whatsapp-web")]
+fn note_preview_skipped(step: &str, reason: &str) {
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
+            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+            .with_attrs(::serde_json::json!({ "step": step, "reason": reason })),
+        "whatsapp-web: document preview part skipped"
+    );
+}
+
+/// The `Pages:` line of `pdfinfo` output.
+#[cfg(feature = "whatsapp-web")]
+fn pdfinfo_page_count(stdout: &str) -> Option<u32> {
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("Pages:"))
+        .and_then(|value| value.trim().parse().ok())
+        .filter(|pages| *pages > 0)
+}
+
+/// Width and height from the first start-of-frame segment of a JPEG.
+#[cfg(feature = "whatsapp-web")]
+fn jpeg_dimensions(jpeg: &[u8]) -> Option<(u32, u32)> {
+    if !jpeg.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    let mut pos = 2;
+    while pos + 4 <= jpeg.len() {
+        if jpeg[pos] != 0xFF {
+            return None;
+        }
+        let marker = jpeg[pos + 1];
+        // Fill bytes before a marker.
+        if marker == 0xFF {
+            pos += 1;
+            continue;
+        }
+        let length = usize::from(u16::from_be_bytes([jpeg[pos + 2], jpeg[pos + 3]]));
+        // SOF0..SOF15, except DHT (C4), JPG (C8) and DAC (CC).
+        if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            let frame = jpeg.get(pos + 4..pos + 9)?;
+            let height = u32::from(u16::from_be_bytes([frame[1], frame[2]]));
+            let width = u32::from(u16::from_be_bytes([frame[3], frame[4]]));
+            return (width > 0 && height > 0).then_some((width, height));
+        }
+        if length < 2 {
+            return None;
+        }
+        pos += 2 + length;
+    }
+    None
 }
 
 #[cfg(feature = "whatsapp-web")]
@@ -2583,6 +3353,444 @@ fn whatsapp_delivery_failure_note(failure_count: usize) -> Option<String> {
     ))
 }
 
+/// Markdown spans whose doubled marker collapses to WhatsApp's single one.
+#[cfg(feature = "whatsapp-web")]
+const WHATSAPP_INLINE_SPANS: [(&str, char); 3] = [("**", '*'), ("__", '_'), ("~~", '~')];
+
+/// Convert Markdown to WhatsApp's formatting dialect.
+///
+/// WhatsApp renders `*bold*`, `_italic_`, `~strikethrough~`, `` `code` ``,
+/// ``` ```monospace``` ```, bullet and numbered lists and `>` quotes natively,
+/// and auto-links bare URLs, so only the markers Markdown spells differently
+/// are rewritten. Text already written in WhatsApp style passes through
+/// unchanged.
+#[cfg(feature = "whatsapp-web")]
+fn markdown_to_whatsapp(text: &str) -> String {
+    let mut result_lines: Vec<String> = Vec::new();
+    // Length of the backtick run that opened the current fenced block.
+    let mut open_fence: Option<usize> = None;
+    // The source lines of the paragraph currently open, which is the only
+    // thing a setext underline can underline. A whole run, not the last line:
+    // an underline turns every line above it into one heading.
+    let mut paragraph: Vec<&str> = Vec::new();
+    // Whether a block that is not a paragraph is open. Its continuation lines
+    // are part of it, not a paragraph of their own, so an underline below them
+    // underlines nothing: `- item` / `first` / `---` is a list and a break.
+    let mut in_block = false;
+    // A thematic break was dropped and still owes the blank line it stood for.
+    // Owed rather than emitted, so a break at either end of the text adds no
+    // stray blank line and running the conversion twice changes nothing.
+    let mut owed_separation = false;
+
+    for line in text.split('\n') {
+        let trimmed = line.trim_start();
+        let run = backtick_run(trimmed, 0);
+
+        if let Some(fence) = open_fence {
+            // Only a run at least as long as the opener with nothing but
+            // whitespace after it closes the block (CommonMark fenced code
+            // blocks); a shorter run or one carrying an info string is content.
+            if run >= fence && trimmed[run..].trim().is_empty() {
+                open_fence = None;
+            }
+            result_lines.push(line.to_string());
+            continue;
+        }
+
+        // A setext underline turns the paragraph line above it into a
+        // heading. Checked before the thematic break below, because `---`
+        // under a paragraph is a heading in CommonMark and a separator only
+        // everywhere else.
+        if !paragraph.is_empty() && is_setext_underline(line) {
+            result_lines.truncate(result_lines.len() - paragraph.len());
+            // The soft line breaks inside the heading become spaces, which is
+            // how CommonMark renders them and the only shape WhatsApp has for
+            // a heading: one bold line.
+            let title = paragraph
+                .iter()
+                .map(|line| line.trim())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let title = markdown_inline_to_whatsapp_in(&title, true);
+            result_lines.push(format!("*{title}*"));
+            paragraph.clear();
+            continue;
+        }
+
+        // A thematic break has no counterpart in WhatsApp, and every visible
+        // stand-in reads as the literal punctuation this is here to remove.
+        // So the marker goes and only what it meant is kept: one blank line
+        // between the paragraphs it separated.
+        if is_thematic_break(line) {
+            owed_separation = true;
+            paragraph.clear();
+            in_block = false;
+            continue;
+        }
+
+        if owed_separation {
+            // The source's own blank lines around the break are absorbed: the
+            // separation is one blank line however it was written.
+            if line.trim().is_empty() {
+                continue;
+            }
+            if result_lines
+                .last()
+                .is_some_and(|last| !last.trim().is_empty())
+            {
+                result_lines.push(String::new());
+            }
+            owed_separation = false;
+        }
+
+        // An opening fence is three or more backticks whose info string holds
+        // no backtick — ```mono``` on one line is a WhatsApp monospace span.
+        if run >= 3 && !trimmed[run..].contains('`') {
+            // WhatsApp shares the backtick fence but has no notion of an info
+            // string, so it would render `rust` as the first code line.
+            let indent = &line[..line.len() - trimmed.len()];
+            result_lines.push(format!("{indent}{}", &trimmed[..run]));
+            open_fence = Some(run);
+            paragraph.clear();
+            in_block = true;
+            continue;
+        }
+
+        // Headings: `## Title` → `*Title*`. WhatsApp has no heading of its own.
+        let after_hashes = line.trim_start_matches('#');
+        let level = line.len() - after_hashes.len();
+        if (1..=6).contains(&level) && after_hashes.starts_with(' ') {
+            // The whole line is bold, so `# **Title**` sheds its own bold
+            // markers instead of gaining a second wrapper around them.
+            let title = markdown_inline_to_whatsapp_in(after_hashes.trim(), true);
+            result_lines.push(format!("*{title}*"));
+            paragraph.clear();
+            continue;
+        }
+
+        // Only an ordinary paragraph line can be underlined into a heading. A
+        // list item or a block quote is not one, which is why `- item` over
+        // `---` stays a list followed by a separator. Indented code is not one
+        // either, but it cannot interrupt a paragraph already open: inside a
+        // run the same indentation is a lazy continuation line.
+        if trimmed.is_empty() {
+            paragraph.clear();
+            in_block = false;
+        } else if starts_a_block(trimmed) || (paragraph.is_empty() && is_indented_code(line)) {
+            paragraph.clear();
+            in_block = true;
+        } else if !in_block {
+            paragraph.push(line);
+        }
+        result_lines.push(markdown_inline_to_whatsapp(line));
+    }
+
+    result_lines.join("\n")
+}
+
+/// Whether `line` is a setext underline: `=` or `-` repeated, indented no more
+/// than three spaces. Four spaces would be indented code, which this converter
+/// leaves alone.
+#[cfg(feature = "whatsapp-web")]
+fn is_setext_underline(line: &str) -> bool {
+    let trimmed = line.trim_end();
+    let body = trimmed.trim_start_matches(' ');
+    if trimmed.len() - body.len() > 3 || body.is_empty() {
+        return false;
+    }
+    body.chars().all(|c| c == '=') || body.chars().all(|c| c == '-')
+}
+
+/// Whether `line` opens an indented code block: four spaces or a tab. Only
+/// meaningful where no paragraph is open, because indented code cannot
+/// interrupt one.
+#[cfg(feature = "whatsapp-web")]
+fn is_indented_code(line: &str) -> bool {
+    line.starts_with("    ") || line.starts_with('\t')
+}
+
+/// Whether `line` is a CommonMark thematic break: three or more `*`, `-` or
+/// `_`, all the same, with nothing but spaces between them.
+#[cfg(feature = "whatsapp-web")]
+fn is_thematic_break(line: &str) -> bool {
+    let body = line.trim_start_matches(' ');
+    if line.len() - body.len() > 3 {
+        return false;
+    }
+    let Some(marker) = body.chars().next().filter(|c| "*-_".contains(*c)) else {
+        return false;
+    };
+    let mut markers = 0;
+    for c in body.chars() {
+        if c == marker {
+            markers += 1;
+        } else if c != ' ' && c != '\t' {
+            return false;
+        }
+    }
+    markers >= 3
+}
+
+/// Whether `line` opens a block of its own rather than continuing a
+/// paragraph. Line-based on purpose: this only has to be right about what a
+/// setext underline may attach to.
+#[cfg(feature = "whatsapp-web")]
+fn starts_a_block(line: &str) -> bool {
+    line.starts_with('>')
+        || line.starts_with("- ")
+        || line.starts_with("* ")
+        || line.starts_with("+ ")
+        || line.split_once(['.', ')']).is_some_and(|(number, rest)| {
+            !number.is_empty()
+                && number.chars().all(|c| c.is_ascii_digit())
+                && rest.starts_with(' ')
+        })
+}
+
+/// Rewrite the inline Markdown markers of a single non-fenced line.
+#[cfg(feature = "whatsapp-web")]
+fn markdown_inline_to_whatsapp(line: &str) -> String {
+    markdown_inline_to_whatsapp_in(line, false)
+}
+
+/// [`markdown_inline_to_whatsapp`] for text that is already inside a bold
+/// span, where a nested `**bold**` contributes only its text.
+#[cfg(feature = "whatsapp-web")]
+fn markdown_inline_to_whatsapp_in(line: &str, inside_bold: bool) -> String {
+    let mut out = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        // Inline code is copied verbatim so markers inside it stay literal. A
+        // span closes at the next backtick run of exactly the opening length
+        // (CommonMark code spans); an unmatched run is literal text.
+        if bytes[i] == b'`' {
+            let run = backtick_run(line, i);
+            let end = match find_backtick_run(line, i + run, run) {
+                Some(close) => close + run,
+                None => i + run,
+            };
+            out.push_str(&line[i..end]);
+            i = end;
+            continue;
+        }
+
+        // A bare URL is copied through whole so the `_`, `*` and `~` in its
+        // path stay literal; WhatsApp auto-links it as written.
+        if let Some(end) = bare_url_end(line, i) {
+            out.push_str(&line[i..end]);
+            i = end;
+            continue;
+        }
+
+        // `**bold**` → `*bold*`, `__x__` → `_x_`, `~~strike~~` → `~strike~`.
+        // A single marker is already WhatsApp syntax, so a leading `* ` list
+        // bullet and a lone `*bold*` both fall through untouched.
+        if let Some(&(marker, replacement)) = WHATSAPP_INLINE_SPANS
+            .iter()
+            .find(|(marker, _)| line[i..].starts_with(marker))
+            && let Some(end) = line[i + 2..].find(marker)
+        {
+            let inner = &line[i + 2..i + 2 + end];
+            if inside_bold && replacement == '*' {
+                out.push_str(inner);
+            } else {
+                out.push(replacement);
+                out.push_str(inner);
+                out.push(replacement);
+            }
+            i += 4 + end;
+            continue;
+        }
+
+        // `[text](url)` → `text: url`; WhatsApp auto-links the bare URL. The
+        // destination is read with CommonMark's boundaries (angle-bracket
+        // form, balanced or escaped parentheses, optional title), so its
+        // bytes reach the recipient unchanged; anything else stays literal.
+        if bytes[i] == b'['
+            && let Some(bracket_end) = line[i + 1..].find(']')
+        {
+            let after_bracket = i + 1 + bracket_end + 1;
+            if after_bracket < len
+                && bytes[after_bracket] == b'('
+                && let Some((url, end)) = parse_link_destination(line, after_bracket)
+            {
+                let text = &line[i + 1..i + 1 + bracket_end];
+                out.push_str(text);
+                out.push_str(": ");
+                out.push_str(&url);
+                i = end;
+                continue;
+            }
+        }
+
+        let ch = line[i..].chars().next().unwrap_or_default();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Length of the backtick run starting at byte `at`.
+#[cfg(feature = "whatsapp-web")]
+fn backtick_run(text: &str, at: usize) -> usize {
+    text.as_bytes()[at..]
+        .iter()
+        .take_while(|&&b| b == b'`')
+        .count()
+}
+
+/// Byte index of the first backtick run of exactly `len` at or after `from`.
+#[cfg(feature = "whatsapp-web")]
+fn find_backtick_run(text: &str, from: usize, len: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] != b'`' {
+            i += 1;
+            continue;
+        }
+        let run = backtick_run(text, i);
+        if run == len {
+            return Some(i);
+        }
+        i += run;
+    }
+    None
+}
+
+/// End of the bare URL starting at byte `at`, if one starts there. The URL
+/// runs to whitespace or `<`, less trailing punctuation and an unbalanced `)`
+/// (GFM autolink extension), so `(see https://x/y).` links `https://x/y`.
+#[cfg(feature = "whatsapp-web")]
+fn bare_url_end(text: &str, at: usize) -> Option<usize> {
+    let rest = &text[at..];
+    if !(rest.starts_with("http://") || rest.starts_with("https://")) {
+        return None;
+    }
+    let mut end = at
+        + rest
+            .find(|c: char| c.is_whitespace() || c == '<')
+            .unwrap_or(rest.len());
+    while let Some(last) = text[at..end].chars().next_back() {
+        let url = &text[at..end];
+        let unbalanced_paren = last == ')' && url.matches(')').count() > url.matches('(').count();
+        if !unbalanced_paren && !"?!.,:*_~'\"".contains(last) {
+            break;
+        }
+        end -= last.len_utf8();
+    }
+    Some(end)
+}
+
+/// Reads the `(destination "title")` tail of an inline link whose `(` sits at
+/// byte `open`. Returns the destination with backslash escapes resolved and
+/// the byte index just past the closing `)`, or `None` when the bytes are not
+/// a CommonMark link destination (the caller then keeps them literal).
+///
+/// CommonMark allows two destination forms: `<...>` (any characters except an
+/// unescaped `<` or `>`, so spaces are allowed) and a bare run without spaces
+/// or control characters in which parentheses must be balanced or escaped.
+/// An optional title (`"..."`, `'...'` or `(...)`) may follow after spaces.
+#[cfg(feature = "whatsapp-web")]
+fn parse_link_destination(text: &str, open: usize) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    let escaped =
+        |at: usize| bytes[at] == b'\\' && bytes.get(at + 1).is_some_and(u8::is_ascii_punctuation);
+    let skip_spaces = |mut at: usize| {
+        while at < bytes.len() && (bytes[at] == b' ' || bytes[at] == b'\t') {
+            at += 1;
+        }
+        at
+    };
+
+    let mut i = skip_spaces(open + 1);
+    let mut url = String::new();
+    if bytes.get(i) == Some(&b'<') {
+        i += 1;
+        loop {
+            match *bytes.get(i)? {
+                b'>' => {
+                    i += 1;
+                    break;
+                }
+                b'<' => return None,
+                _ if escaped(i) => {
+                    url.push(bytes[i + 1] as char);
+                    i += 2;
+                }
+                _ => {
+                    let ch = text[i..].chars().next()?;
+                    url.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        }
+    } else {
+        let mut depth = 0usize;
+        loop {
+            match *bytes.get(i)? {
+                b')' if depth == 0 => break,
+                b' ' | b'\t' => break,
+                _ if escaped(i) => {
+                    url.push(bytes[i + 1] as char);
+                    i += 2;
+                }
+                b'(' => {
+                    depth += 1;
+                    url.push('(');
+                    i += 1;
+                }
+                b')' => {
+                    depth -= 1;
+                    url.push(')');
+                    i += 1;
+                }
+                b if b.is_ascii_control() => return None,
+                _ => {
+                    let ch = text[i..].chars().next()?;
+                    url.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        }
+    }
+
+    // A title has no WhatsApp form; it is parsed only to find the closing `)`.
+    let after_destination = i;
+    i = skip_spaces(i);
+    if i > after_destination
+        && let Some(close) = match bytes.get(i) {
+            Some(b'"') => Some(b'"'),
+            Some(b'\'') => Some(b'\''),
+            Some(b'(') => Some(b')'),
+            _ => None,
+        }
+    {
+        let opener = bytes[i];
+        i += 1;
+        loop {
+            let b = *bytes.get(i)?;
+            if escaped(i) {
+                i += 2;
+            } else if b == close {
+                i += 1;
+                break;
+            } else if b == opener && opener == b'(' {
+                return None;
+            } else {
+                i += 1;
+            }
+        }
+        i = skip_spaces(i);
+    }
+
+    (bytes.get(i) == Some(&b')')).then(|| (url, i + 1))
+}
+
 #[cfg(feature = "whatsapp-web")]
 impl ::zeroclaw_api::attribution::Attributable for WhatsAppWebChannel {
     fn role(&self) -> ::zeroclaw_api::attribution::Role {
@@ -2600,6 +3808,26 @@ impl ::zeroclaw_api::attribution::Attributable for WhatsAppWebChannel {
 impl Channel for WhatsAppWebChannel {
     fn name(&self) -> &str {
         "whatsapp"
+    }
+
+    fn set_cancel_token(&self, token: CancellationToken) {
+        let notify = self.cancel_notify.clone();
+        ::zeroclaw_spawn::spawn!(async move {
+            token.cancelled().await;
+            notify.notify_one();
+        });
+    }
+
+    fn uses_cancel_token(&self) -> bool {
+        true
+    }
+
+    /// Without this the trait default (`false`) applies, so every WhatsApp DM
+    /// is treated as a non-direct message. Callers that exist to spare direct
+    /// messages extra handling — notably the reply-intent precheck bypass in
+    /// the channel orchestrator — then never fire for WhatsApp at all.
+    fn is_direct_message(&self, msg: &ChannelMessage) -> bool {
+        is_direct_message_jid(&msg.reply_target)
     }
 
     async fn send(&self, message: &SendMessage) -> Result<()> {
@@ -2667,23 +3895,24 @@ impl Channel for WhatsAppWebChannel {
             let content = &text_content;
             // Only queue substantive natural-language replies for voice.
             // Skip tool outputs: URLs, JSON, code blocks, errors, short status.
-            let is_substantive = content.len() > 40
-                && !content.starts_with("http")
-                && !content.starts_with('{')
-                && !content.starts_with('[')
-                && !content.starts_with("Error")
-                && !content.contains("```")
-                && !content.contains("tool_call")
-                && !content.contains("wttr.in");
+            let skip_reason =
+                self.queue_pending_voice(&message.recipient, content, message.suppress_voice);
+            if let Some(reason) = skip_reason {
+                // Stable literal per the logging contract: the classification
+                // and per-event measurements ride solely in `attributes` above.
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
+                        .with_attrs(::serde_json::json!({
+                            "recipient": message.recipient,
+                            "reason": reason,
+                            "content_len": content.len(),
+                        })),
+                    "voice reply skipped"
+                );
+            }
 
-            if is_substantive {
-                if let Ok(mut pv) = self.pending_voice.lock() {
-                    pv.insert(
-                        message.recipient.clone(),
-                        (content.clone(), std::time::Instant::now()),
-                    );
-                }
-
+            if skip_reason.is_none() {
                 let pending = self.pending_voice.clone();
                 let voice_chats = self.voice_chats.clone();
                 let client_clone = client.clone();
@@ -2805,7 +4034,8 @@ impl Channel for WhatsAppWebChannel {
                             continue;
                         }
                     };
-                    Self::send_media_marker(&client, &to, media, &target).await
+                    Self::send_media_marker(&client, &to, media, &target, self.document_thumbnails)
+                        .await
                 }
             };
             match result {
@@ -2841,7 +4071,7 @@ impl Channel for WhatsAppWebChannel {
 
         // Send text message
         let outgoing = waproto::whatsapp::Message {
-            conversation: Some(text_content),
+            conversation: Some(markdown_to_whatsapp(&text_content)),
             ..Default::default()
         };
 
@@ -2969,6 +4199,7 @@ impl Channel for WhatsAppWebChannel {
                 self_chat_mode: self.self_chat_mode,
                 mention_only: self.mention_only,
                 passive_group_context: self.passive_group_context,
+                poll_targets: Arc::clone(&self.poll_targets),
                 bot_phone: self.bot_phone.clone(),
                 bot_lid: self.bot_lid.clone(),
                 dm_mention_patterns: self.dm_mention_patterns.clone(),
@@ -2978,6 +4209,11 @@ impl Channel for WhatsAppWebChannel {
                 voice_chats: self.voice_chats.clone(),
             };
             let configured_push_name = self.push_name.clone();
+            // The SDK detaches event callbacks. Fence their config writes and
+            // pairing output even when listener cancellation skips the
+            // shutdown code below.
+            let persistence_cancel = tokio_util::sync::CancellationToken::new();
+            let persistence_guard = persistence_cancel.clone().drop_guard();
 
             let mut builder = Bot::builder()
                 .with_backend_arc(backend)
@@ -3000,6 +4236,7 @@ impl Channel for WhatsAppWebChannel {
                     let bot_phone_inner = bot_phone_clone.clone();
                     let bot_lid_inner = bot_lid_clone.clone();
                     let persist_inner = persist_clone.clone();
+                    let persistence_cancel = persistence_cancel.clone();
                     let inbound_context = inbound_context.clone();
                     let configured_push_name = configured_push_name.clone();
                     async move {
@@ -3066,11 +4303,13 @@ impl Channel for WhatsAppWebChannel {
                                     let digits = Self::jid_digits(pn.user());
                                     if !digits.is_empty()
                                         && let Err(e) =
-                                            crate::identity_persist::persist_external_peer(
+                                            crate::identity_persist::persist_external_peer_with_cancellation(
                                                 persist_inner.as_ref(),
                                                 "whatsapp",
                                                 alias.as_ref(),
                                                 &format!("+{digits}"),
+                                                Self::phone_matches,
+                                                Some(&persistence_cancel),
                                             )
                                             .await
                                     {
@@ -3079,6 +4318,7 @@ impl Channel for WhatsAppWebChannel {
                                 }
                             }
                             Event::LoggedOut(_) => {
+                                persistence_cancel.cancel();
                                 session_revoked.store(true, std::sync::atomic::Ordering::Relaxed);
                                 crate::login_events::LoginEvent::LoggedOut.emit(
                                     "whatsapp",
@@ -3103,34 +4343,11 @@ impl Channel for WhatsAppWebChannel {
                                 eprintln!();
                             }
                             Event::PairingQrCode(qr) => {
-                                let code = &qr.code;
-                                crate::login_events::LoginEvent::Qr {
-                                    payload: code.as_str(),
-                                    image_url: None,
-                                    attempt: None,
-                                    max_attempts: None,
-                                }
-                                .emit(
-                                    "whatsapp",
+                                Self::surface_pairing_qr(
                                     alias.as_ref(),
-                                    "WhatsApp Web QR code received (scan with WhatsApp > Linked Devices)",
+                                    &qr.code,
+                                    &persistence_cancel,
                                 );
-                                match Self::render_pairing_qr(code) {
-                                    Ok(rendered) => {
-                                        eprintln!();
-                                        eprintln!(
-                                            "WhatsApp Web QR code (scan in WhatsApp > Linked Devices):"
-                                        );
-                                        eprintln!("{rendered}");
-                                        eprintln!();
-                                    }
-                                    Err(err) => {
-                                        ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown), &format!("failed to render pairing QR in terminal: {}", err));
-                                        eprintln!();
-                                        eprintln!("WhatsApp Web QR payload: {code}");
-                                        eprintln!();
-                                    }
-                                }
                             }
                             _ => {}
                         }
@@ -3200,18 +4417,24 @@ impl Channel for WhatsAppWebChannel {
             drop(logout_tx);
 
             // Wait for a logout signal or process shutdown.
+            // Shutdown arrives through the supervisor lifecycle token
+            // injected via set_cancel_token — a bridge task notifies
+            // so the single SIGINT consumer in main.rs deterministically
+            // reaches this listener.
             let should_reconnect = select! {
                 res = logout_rx.recv() => {
                     // Both Ok(()) and Err (sender dropped) mean the session ended.
                     let _ = res;
                     true
                 }
-                _ = tokio::signal::ctrl_c() => {
-                    ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), "channel received Ctrl+C");
+                () = self.cancel_notify.notified() => {
+                    ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), "channel received shutdown signal");
                     false
                 }
             };
 
+            // Stop admitting pairing writes before shutdown or reconnect awaits.
+            drop(persistence_guard);
             *self.client.lock() = None;
             let handle = self.bot_handle.lock().take();
             if let Some(handle) = handle {
@@ -3301,6 +4524,56 @@ impl Channel for WhatsAppWebChannel {
     async fn health_check(&self) -> bool {
         let bot_handle_guard = self.bot_handle.lock();
         bot_handle_guard.is_some()
+    }
+
+    fn supports_native_polls(&self) -> bool {
+        true
+    }
+
+    /// Post a native WhatsApp poll. Unlike `send`, a recipient outside the
+    /// allowlist is an error rather than a silent no-op: this is a tool call,
+    /// and the caller has to learn that nothing was posted.
+    async fn send_poll(&self, poll: &zeroclaw_api::channel::PollRequest) -> Result<()> {
+        // Validated before the client is touched, so a caller that got the
+        // recipient wrong hears that instead of a connection error.
+        if !Self::is_jid(&poll.recipient) {
+            let normalized = self.normalize_phone(&poll.recipient);
+            anyhow::ensure!(
+                self.is_number_allowed(&normalized),
+                "recipient `{}` is not in this channel's allowlist",
+                poll.recipient
+            );
+        }
+        let deliverable_recipient = Self::resolve_outbound_recipient(&poll.recipient);
+        let to = self.recipient_to_jid(&deliverable_recipient)?;
+
+        let client = self.client.lock().clone();
+        let Some(client) = client else {
+            anyhow::bail!("WhatsApp Web client not connected. Initialize the bot first.");
+        };
+
+        let (sent, secret) = Box::pin(client.polls().create(
+            to,
+            &poll.question,
+            &poll.options,
+            poll.selectable_count,
+        ))
+        .await
+        .map_err(|e| anyhow::Error::msg(format!("WhatsApp poll creation failed: {e}")))?;
+
+        // The secret is the only way to read this poll's votes later; WhatsApp
+        // never sends it again.
+        record_poll_target(
+            &self.poll_targets,
+            sent.message_id,
+            PollTarget {
+                secret,
+                options: poll.options.clone(),
+                vote_reply: poll.vote_reply,
+                recorded_at: std::time::Instant::now(),
+            },
+        );
+        Ok(())
     }
 
     async fn start_typing(&self, recipient: &str) -> Result<()> {
@@ -3426,6 +4699,7 @@ impl Channel for WhatsAppWebChannel {
             &token,
             &request.tool_name,
             &request.arguments_summary,
+            request.position_counter(),
         );
         if binding.is_group {
             // Say so in the prompt. The token is now readable by everyone in
@@ -3524,6 +4798,14 @@ impl WhatsAppWebChannel {
         self
     }
 
+    pub(crate) fn with_transcription_manager(
+        self,
+        _config: zeroclaw_config::schema::TranscriptionConfig,
+        _manager: Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
+    ) -> Self {
+        self
+    }
+
     pub fn with_tts(self, _config: zeroclaw_config::schema::TtsConfig) -> Self {
         self
     }
@@ -3577,11 +4859,859 @@ impl Channel for WhatsAppWebChannel {
     }
 }
 
+/// Longest side of the inline JPEG on an outgoing image. Phones draw the
+/// image card from it until the full image is downloaded, and they do not
+/// download automatically from senders outside the contact list, so without
+/// it the card stays empty. The official apps send about this size.
+#[cfg(feature = "whatsapp-web")]
+const IMAGE_PREVIEW_SIDE: u32 = 100;
+
+#[cfg(feature = "whatsapp-web")]
+const IMAGE_PREVIEW_JPEG_QUALITY: u8 = 60;
+
+/// The inline JPEG travels in the message itself.
+#[cfg(feature = "whatsapp-web")]
+const IMAGE_PREVIEW_MAX_BYTES: usize = 16 * 1024;
+
+/// Decoding limits for the image being previewed, which may be a file the
+/// agent downloaded. Anything larger is sent without a preview.
+#[cfg(feature = "whatsapp-web")]
+const IMAGE_PREVIEW_MAX_SOURCE_SIDE: u32 = 12_000;
+
+#[cfg(feature = "whatsapp-web")]
+const IMAGE_PREVIEW_MAX_ALLOC: u64 = 256 * 1024 * 1024;
+
+/// Size and inline preview for an outgoing image card.
+#[cfg(feature = "whatsapp-web")]
+#[derive(Debug, PartialEq, Eq)]
+struct ImagePreview {
+    width: u32,
+    height: u32,
+    jpeg: Option<Vec<u8>>,
+}
+
+#[cfg(feature = "whatsapp-web")]
+impl ImagePreview {
+    fn apply_to(self, image: &mut waproto::whatsapp::message::ImageMessage) {
+        image.width = Some(self.width);
+        image.height = Some(self.height);
+        if let Some(jpeg) = self.jpeg {
+            image.jpeg_thumbnail = Some(jpeg);
+        }
+    }
+}
+
+/// Best-effort preview for the image in `bytes`: `None`, with a warning,
+/// when it cannot be decoded within the limits.
+#[cfg(feature = "whatsapp-web")]
+async fn image_preview(bytes: Vec<u8>) -> Option<ImagePreview> {
+    let rendered = tokio::task::spawn_blocking(move || {
+        render_image_preview(
+            &bytes,
+            IMAGE_PREVIEW_MAX_SOURCE_SIDE,
+            IMAGE_PREVIEW_MAX_ALLOC,
+        )
+    })
+    .await
+    .unwrap_or_else(|_| Err("preview task did not finish".to_string()));
+    match rendered {
+        Ok(preview) => {
+            if preview.jpeg.is_none() {
+                note_image_preview_skipped("rendered preview exceeds the inline size cap");
+            }
+            Some(preview)
+        }
+        Err(reason) => {
+            note_image_preview_skipped(&reason);
+            None
+        }
+    }
+}
+
+/// Decode `bytes`, apply the EXIF orientation so the preview matches what
+/// the recipient sees, and scale it into an inline JPEG. The reported size is
+/// that of the oriented full image.
+#[cfg(feature = "whatsapp-web")]
+fn render_image_preview(
+    bytes: &[u8],
+    max_source_side: u32,
+    max_alloc: u64,
+) -> std::result::Result<ImagePreview, String> {
+    use image::ImageDecoder as _;
+
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("could not read image: {e}"))?;
+    // `WebPDecoder` neither enforces `Limits::max_alloc` nor reports its working
+    // planes through `total_bytes`, so the checks below cannot see what a WebP
+    // really asks for. Apply the header gate the inbound path uses: it projects
+    // the decode peak, scratch included, and refuses before anything is decoded.
+    // The gate compares against the providers crate's fixed per-image cap, not
+    // against `max_alloc`. Today that cap is below `IMAGE_PREVIEW_MAX_ALLOC`, so
+    // it is the binding limit for WebP; if the preview budget is ever set below
+    // it, compare the projection with `max_alloc` here as well.
+    // Other formats keep `Limits` and the `total_bytes` check below, which
+    // `max_alloc` still bounds: the same fixed cap would drop previews they
+    // keep today.
+    if reader.format() == Some(image::ImageFormat::WebP) {
+        zeroclaw_providers::multimodal::ensure_decode_within_per_image_cap(
+            "outgoing image preview",
+            "image/webp",
+            bytes,
+        )
+        .map_err(|e| format!("WebP refused before decoding: {e:#}"))?;
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(max_source_side);
+    limits.max_image_height = Some(max_source_side);
+    limits.max_alloc = Some(max_alloc);
+    reader.limits(limits);
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("could not decode image: {e}"))?;
+    // `into_decoder` + `from_decoder` skips the reservation `ImageReader::decode`
+    // makes, and the JPEG decoder enforces dimensions but not `max_alloc`, so a
+    // small file within the side limits could still ask for a buffer past the
+    // budget. Check it before anything is allocated.
+    let needed = decoder.total_bytes();
+    if needed > max_alloc {
+        return Err(format!(
+            "decoded image needs {needed} bytes, over the {max_alloc} byte budget"
+        ));
+    }
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut full = image::DynamicImage::from_decoder(decoder)
+        .map_err(|e| format!("could not decode image: {e}"))?;
+    full.apply_orientation(orientation);
+
+    let thumbnail = full
+        .thumbnail(IMAGE_PREVIEW_SIDE, IMAGE_PREVIEW_SIDE)
+        .to_rgb8();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, IMAGE_PREVIEW_JPEG_QUALITY)
+        .encode_image(&thumbnail)
+        .map_err(|e| format!("could not encode preview: {e}"))?;
+    Ok(ImagePreview {
+        width: full.width(),
+        height: full.height(),
+        jpeg: (jpeg.len() <= IMAGE_PREVIEW_MAX_BYTES).then_some(jpeg),
+    })
+}
+
+#[cfg(feature = "whatsapp-web")]
+fn note_image_preview_skipped(reason: &str) {
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
+            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+            .with_attrs(::serde_json::json!({ "reason": reason })),
+        "whatsapp-web: image preview skipped"
+    );
+}
+
+/// How long a posted poll stays able to resolve incoming votes. Long enough
+/// for a chat to answer at its own pace, short enough that the secrets of
+/// polls nobody is voting on do not sit in memory forever.
+#[cfg(feature = "whatsapp-web")]
+const POLL_TARGET_TTL: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Upper bound on remembered polls. A channel that posts more than this drops
+/// the oldest, so a long-running daemon cannot grow without limit.
+#[cfg(feature = "whatsapp-web")]
+const POLL_TARGET_CAPACITY: usize = 256;
+
+/// What a later vote needs to be read: the secret WhatsApp returns when the
+/// poll is created, and the option names the vote's hashes map back to.
+#[cfg(feature = "whatsapp-web")]
+#[derive(Debug, Clone)]
+struct PollTarget {
+    secret: Vec<u8>,
+    options: Vec<String>,
+    /// What this poll's votes should do when they arrive.
+    vote_reply: zeroclaw_api::channel::PollVoteReply,
+    recorded_at: std::time::Instant,
+}
+
+#[cfg(feature = "whatsapp-web")]
+type PollTargets = Arc<Mutex<std::collections::HashMap<String, PollTarget>>>;
+
+/// Remember a poll this channel just posted. Expired entries go first, and
+/// only then, if the registry is still full, the oldest live one.
+#[cfg(feature = "whatsapp-web")]
+fn record_poll_target(targets: &PollTargets, message_id: String, target: PollTarget) {
+    if message_id.is_empty() {
+        return;
+    }
+    let mut targets = targets.lock();
+    targets.retain(|_, existing| existing.recorded_at.elapsed() < POLL_TARGET_TTL);
+    if !targets.contains_key(&message_id)
+        && targets.len() >= POLL_TARGET_CAPACITY
+        && let Some(oldest) = targets
+            .iter()
+            .min_by_key(|(_, existing)| existing.recorded_at)
+            .map(|(key, _)| key.clone())
+    {
+        targets.remove(&oldest);
+    }
+    targets.insert(message_id, target);
+}
+
+/// The poll a vote refers to, or `None` when this channel did not post it or
+/// the entry has expired. Expired entries are dropped on the way out.
+#[cfg(feature = "whatsapp-web")]
+fn lookup_poll_target(targets: &PollTargets, message_id: &str) -> Option<PollTarget> {
+    let mut targets = targets.lock();
+    let target = targets.get(message_id)?.clone();
+    if target.recorded_at.elapsed() >= POLL_TARGET_TTL {
+        targets.remove(message_id);
+        return None;
+    }
+    Some(target)
+}
+
+/// The inbound message one selected option becomes.
+///
+/// The poll decided when it was posted what its votes do: stay out of the way,
+/// open a turn in the chat it was posted in, or take the voter aside. One chat
+/// can carry both kinds - a list of wines on offer that answers each buyer, and
+/// a poll that only gathers opinions - which is why this travels per poll.
+///
+/// Taking the voter aside answers their own chat, addressed by the JID the
+/// vote was authored under. That is the address an ordinary direct message
+/// from them carries too, so the private answer and their next message share
+/// one conversation, and a voter WhatsApp addresses by LID keeps their LID.
+#[cfg(feature = "whatsapp-web")]
+fn vote_message(
+    alias: &str,
+    sender: &str,
+    voter: &wacore_binary::jid::Jid,
+    poll_chat: &str,
+    option: &str,
+    vote_reply: zeroclaw_api::channel::PollVoteReply,
+    passive_group_context: bool,
+    is_group: bool,
+) -> ChannelMessage {
+    use zeroclaw_api::channel::PollVoteReply;
+    let (addressed, reply_target) = match vote_reply {
+        PollVoteReply::Ignore => (false, poll_chat.to_string()),
+        PollVoteReply::InChat => (true, poll_chat.to_string()),
+        PollVoteReply::Direct => (true, voter.to_non_ad_string()),
+    };
+    ChannelMessage {
+        id: uuid::Uuid::new_v4().to_string(),
+        channel: "whatsapp".to_string(),
+        channel_alias: Some(alias.to_string()),
+        sender: sender.to_string(),
+        platform_sender_id: None,
+        reply_target,
+        content: format!("[choice]{option}"),
+        timestamp: chrono::Utc::now().timestamp() as u64,
+        thread_ts: None,
+        interruption_scope_id: None,
+        attachments: Vec::new(),
+        subject: None,
+        internal_sop_event: None,
+        // Only the poll's own setting decides this. An `ignore` poll asked a
+        // question and wants no answer, in a group whose messages are already
+        // context and in a direct chat alike, so the vote is recorded either
+        // way and starts no turn.
+        passive_context: !addressed,
+        explicitly_addressed: addressed,
+        conversation_scope: if addressed {
+            ChannelConversationScope::Sender
+        } else {
+            WhatsAppWebChannel::group_context_scope(passive_group_context, is_group)
+        },
+        references: Vec::new(),
+        // A vote is not spoken input.
+        voice_origin: false,
+    }
+}
+
+/// This device's own JID in the namespace a vote was authored under.
+///
+/// Poll-vote keys derive from the creator and voter identities, and the pair
+/// has to be homogeneous: a vote cast under LID only opens when the creator is
+/// named by LID too. The library's retry swaps both sides at once, so a mixed
+/// pair never resolves, whichever way round it starts. Groups address
+/// participants by LID and direct chats by phone number, so follow the voter.
+#[cfg(feature = "whatsapp-web")]
+fn vote_creator_identity(
+    voter: &wacore_binary::jid::Jid,
+    own_pn: Option<wacore_binary::jid::Jid>,
+    own_lid: Option<wacore_binary::jid::Jid>,
+) -> Option<wacore_binary::jid::Jid> {
+    if voter.is_lid() { own_lid } else { own_pn }
+}
+
+/// Option names for the hashes a decrypted vote carries. WhatsApp sends the
+/// SHA-256 of each selected option rather than its text, so the poll's own
+/// option list is the only way back to a name. Unknown hashes are skipped:
+/// they mean the vote does not belong to the options we recorded.
+#[cfg(feature = "whatsapp-web")]
+fn poll_option_names(options: &[String], selected: &[Vec<u8>]) -> Vec<String> {
+    let hashes: Vec<([u8; 32], &String)> = options
+        .iter()
+        .map(|name| (wacore::poll::compute_option_hash(name), name))
+        .collect();
+    selected
+        .iter()
+        .filter_map(|hash| {
+            hashes
+                .iter()
+                .find(|(option_hash, _)| option_hash.as_slice() == hash.as_slice())
+                .map(|(_, name)| (*name).clone())
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[cfg(feature = "whatsapp-web")]
     use wacore_binary::jid::Jid;
+
+    // ── Outgoing image previews ──
+
+    #[cfg(feature = "whatsapp-web")]
+    fn encoded_image(width: u32, height: u32, format: image::ImageFormat) -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(width, height, image::Rgb([200, 40, 60]))
+            .write_to(&mut bytes, format)
+            .expect("encode test image");
+        bytes.into_inner()
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn pairing_qr_is_surfaced_while_the_listener_runs() {
+        let fence = CancellationToken::new();
+        assert!(WhatsAppWebChannel::surface_pairing_qr(
+            "assistant",
+            "2@pairing-ref,noise,identity,adv",
+            &fence,
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn pairing_qr_from_a_stopped_listener_is_not_surfaced() {
+        // whatsapp-rust keeps rotating QR codes after disconnect; once the
+        // listener's fence is cancelled they must not reach the terminal or
+        // the login event stream.
+        let fence = CancellationToken::new();
+        fence.cancel();
+        assert!(!WhatsAppWebChannel::surface_pairing_qr(
+            "assistant",
+            "2@pairing-ref,noise,identity,adv",
+            &fence,
+        ));
+    }
+
+    /// A JPEG whose EXIF block says "rotate 90° clockwise to display"
+    /// (orientation 6), as phone cameras write for portrait shots.
+    #[cfg(feature = "whatsapp-web")]
+    fn rotated_jpeg(stored_width: u32, stored_height: u32) -> Vec<u8> {
+        let jpeg = encoded_image(stored_width, stored_height, image::ImageFormat::Jpeg);
+        let mut exif = b"Exif\0\0II*\0".to_vec();
+        exif.extend_from_slice(&8u32.to_le_bytes());
+        exif.extend_from_slice(&1u16.to_le_bytes());
+        exif.extend_from_slice(&[0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00]);
+        exif.extend_from_slice(&6u32.to_le_bytes());
+        exif.extend_from_slice(&0u32.to_le_bytes());
+        let length = u16::try_from(exif.len() + 2).expect("short segment");
+        let mut out = jpeg[..2].to_vec();
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&length.to_be_bytes());
+        out.extend_from_slice(&exif);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn image_preview_reports_the_full_size_and_a_small_inline_jpeg() {
+        let png = encoded_image(1400, 1981, image::ImageFormat::Png);
+        let preview =
+            render_image_preview(&png, IMAGE_PREVIEW_MAX_SOURCE_SIDE, IMAGE_PREVIEW_MAX_ALLOC)
+                .expect("renders");
+        assert_eq!((preview.width, preview.height), (1400, 1981));
+        let jpeg = preview.jpeg.expect("inline preview");
+        assert!(
+            jpeg.starts_with(&[0xFF, 0xD8]),
+            "the inline preview is a JPEG"
+        );
+        let thumbnail = image::load_from_memory(&jpeg).expect("decodes");
+        assert_eq!(
+            thumbnail.height(),
+            100,
+            "phones only draw an inline preview about the size the official apps send"
+        );
+        assert!(
+            thumbnail.width() < thumbnail.height(),
+            "keeps the aspect ratio"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn image_preview_follows_the_exif_orientation() {
+        let preview = render_image_preview(
+            &rotated_jpeg(40, 20),
+            IMAGE_PREVIEW_MAX_SOURCE_SIDE,
+            IMAGE_PREVIEW_MAX_ALLOC,
+        )
+        .expect("renders");
+        assert_eq!(
+            (preview.width, preview.height),
+            (20, 40),
+            "a portrait photo stored sideways is reported as portrait"
+        );
+        let thumbnail =
+            image::load_from_memory(&preview.jpeg.expect("inline preview")).expect("decodes");
+        assert!(thumbnail.width() < thumbnail.height());
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn image_preview_fails_on_unreadable_or_oversized_input() {
+        assert!(
+            render_image_preview(
+                b"not an image",
+                IMAGE_PREVIEW_MAX_SOURCE_SIDE,
+                IMAGE_PREVIEW_MAX_ALLOC
+            )
+            .is_err()
+        );
+        let png = encoded_image(40, 40, image::ImageFormat::Png);
+        assert!(
+            render_image_preview(&png, 20, IMAGE_PREVIEW_MAX_ALLOC).is_err(),
+            "images over the decoding limit get no preview"
+        );
+    }
+
+    /// The side limits let a small file through whose decoded buffer is huge:
+    /// a 10000x10000 RGB JPEG is inside 12000 px per side but needs 300 MB.
+    /// The decoder enforces dimensions, not the allocation budget, so the
+    /// budget has to be checked before the buffer is asked for.
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn image_preview_refuses_a_decode_that_would_blow_the_allocation_budget() {
+        let png = encoded_image(200, 200, image::ImageFormat::Png);
+        let needed = 200u64 * 200 * 3;
+
+        let error = render_image_preview(&png, IMAGE_PREVIEW_MAX_SOURCE_SIDE, needed - 1)
+            .expect_err("a decode over the budget is refused");
+        assert!(error.contains("budget"), "{error}");
+
+        assert!(
+            render_image_preview(&png, IMAGE_PREVIEW_MAX_SOURCE_SIDE, needed).is_ok(),
+            "the same image renders when the budget covers it"
+        );
+    }
+
+    /// `image-webp` sizes its working planes from the header, and neither
+    /// `Limits` nor the `total_bytes` check sees them: a 3000x3000 lossless WebP
+    /// is a few KB on disk and its output buffer fits this function's own
+    /// budget, but the gate also charges the decoder's working planes, which
+    /// puts the projected peak over the per-image cap.
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn image_preview_refuses_a_webp_whose_decode_peak_is_over_the_per_image_cap() {
+        let webp = encoded_image(3000, 3000, image::ImageFormat::WebP);
+        assert!(
+            webp.len() < 1024 * 1024,
+            "fixture must stay small so the declared canvas is what is refused"
+        );
+
+        let error = render_image_preview(
+            &webp,
+            IMAGE_PREVIEW_MAX_SOURCE_SIDE,
+            IMAGE_PREVIEW_MAX_ALLOC,
+        )
+        .expect_err("a WebP over the per-image cap gets no preview");
+        assert!(
+            error.contains("refused before decoding") && error.contains("per-image limit"),
+            "refusal must come from the per-image cap, before decoding: {error}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn image_preview_still_renders_a_webp_inside_the_per_image_cap() {
+        let webp = encoded_image(200, 200, image::ImageFormat::WebP);
+        let preview = render_image_preview(
+            &webp,
+            IMAGE_PREVIEW_MAX_SOURCE_SIDE,
+            IMAGE_PREVIEW_MAX_ALLOC,
+        )
+        .expect("an in-cap WebP renders");
+        assert_eq!((preview.width, preview.height), (200, 200));
+        assert!(preview.jpeg.is_some(), "an inline preview is produced");
+    }
+
+    /// The gate is for WebP only. A 4096x4096 RGBA PNG decodes to exactly the
+    /// per-image cap, which the gate would refuse, but it is bounded by the
+    /// `total_bytes` check against this function's own budget and keeps its
+    /// preview. (A still PNG is charged its `total_bytes` and
+    /// no scratch, so a PNG the gate refuses decodes to at least the cap and
+    /// this fixture cannot be smaller.)
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn image_preview_does_not_apply_the_webp_gate_to_other_formats() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(4096, 4096, image::Rgba([200, 40, 60, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("encode test image");
+
+        let preview = render_image_preview(
+            &png.into_inner(),
+            IMAGE_PREVIEW_MAX_SOURCE_SIDE,
+            IMAGE_PREVIEW_MAX_ALLOC,
+        )
+        .expect("a PNG outside the WebP gate keeps its preview");
+        assert_eq!((preview.width, preview.height), (4096, 4096));
+    }
+
+    /// A WebP chunk with the frame header the decoder reads before it sizes
+    /// its planes: 3-byte tag, start code `9d 01 2a`, 14-bit width and height.
+    #[cfg(feature = "whatsapp-web")]
+    fn vp8_header_chunk(width: u16, height: u16) -> Vec<u8> {
+        let mut chunk = vec![0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a];
+        chunk.extend_from_slice(&width.to_le_bytes());
+        chunk.extend_from_slice(&height.to_le_bytes());
+        chunk
+    }
+
+    #[cfg(feature = "whatsapp-web")]
+    fn riff_chunk(out: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            out.push(0);
+        }
+    }
+
+    /// A `VP8X` canvas of `side` x `side` around a 16x16 frame, as a few dozen
+    /// bytes on disk: animated (one `ANMF` frame) or a still with an `ALPH`.
+    #[cfg(feature = "whatsapp-web")]
+    fn large_canvas_tiny_frame_webp(side: u32, animated: bool) -> Vec<u8> {
+        let mut vp8x = vec![if animated { 0x02 } else { 0x10 }, 0, 0, 0];
+        vp8x.extend_from_slice(&(side - 1).to_le_bytes()[..3]);
+        vp8x.extend_from_slice(&(side - 1).to_le_bytes()[..3]);
+        let mut body = Vec::new();
+        riff_chunk(&mut body, b"VP8X", &vp8x);
+        if animated {
+            riff_chunk(&mut body, b"ANIM", &[0; 6]);
+            let mut frame = vec![0u8; 16];
+            frame[6..9].copy_from_slice(&15u32.to_le_bytes()[..3]);
+            frame[9..12].copy_from_slice(&15u32.to_le_bytes()[..3]);
+            riff_chunk(&mut frame, b"VP8 ", &vp8_header_chunk(16, 16));
+            riff_chunk(&mut body, b"ANMF", &frame);
+        } else {
+            riff_chunk(&mut body, b"ALPH", &[0u8; 1 + 16 * 16]);
+            riff_chunk(&mut body, b"VP8 ", &vp8_header_chunk(16, 16));
+        }
+        let mut webp = b"RIFF".to_vec();
+        webp.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        webp.extend_from_slice(b"WEBP");
+        webp.extend_from_slice(&body);
+        webp
+    }
+
+    /// The decoder sizes its planes from the canvas, not from the frame, so a
+    /// file that is a few dozen bytes on disk can still declare a large decode.
+    /// Both shapes are refused before the decoder runs.
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn image_preview_refuses_a_large_canvas_around_a_tiny_frame() {
+        for (name, animated) in [("animated", true), ("still with ALPH", false)] {
+            let webp = large_canvas_tiny_frame_webp(2000, animated);
+            assert!(webp.len() < 1024, "{name}: the file itself is tiny");
+
+            let error = render_image_preview(
+                &webp,
+                IMAGE_PREVIEW_MAX_SOURCE_SIDE,
+                IMAGE_PREVIEW_MAX_ALLOC,
+            )
+            .expect_err(name);
+            assert!(
+                error.contains("refused before decoding"),
+                "{name}: the gate, not the decoder, must refuse it: {error}"
+            );
+        }
+    }
+
+    /// The send path treats `None` as "send the image without a preview".
+    #[tokio::test]
+    #[cfg(feature = "whatsapp-web")]
+    async fn image_preview_is_none_for_an_over_cap_webp() {
+        let webp = encoded_image(3000, 3000, image::ImageFormat::WebP);
+        assert!(image_preview(webp).await.is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn image_preview_fills_the_image_card_fields() {
+        let mut image = waproto::whatsapp::message::ImageMessage::default();
+        ImagePreview {
+            width: 1400,
+            height: 1981,
+            jpeg: Some(vec![0xFF, 0xD8, 0xFF]),
+        }
+        .apply_to(&mut image);
+        assert_eq!((image.width, image.height), (Some(1400), Some(1981)));
+        assert_eq!(image.jpeg_thumbnail, Some(vec![0xFF, 0xD8, 0xFF]));
+
+        let mut size_only = waproto::whatsapp::message::ImageMessage::default();
+        ImagePreview {
+            width: 10,
+            height: 20,
+            jpeg: None,
+        }
+        .apply_to(&mut size_only);
+        assert_eq!((size_only.width, size_only.height), (Some(10), Some(20)));
+        assert_eq!(size_only.jpeg_thumbnail, None);
+    }
+
+    // ── Poll votes ──
+
+    #[cfg(feature = "whatsapp-web")]
+    fn poll_target(options: &[&str]) -> PollTarget {
+        PollTarget {
+            secret: vec![7u8; 32],
+            options: options.iter().map(|o| (*o).to_string()).collect(),
+            vote_reply: zeroclaw_api::channel::PollVoteReply::Ignore,
+            recorded_at: std::time::Instant::now(),
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn a_recorded_poll_can_be_looked_up_and_an_unknown_one_cannot() {
+        let targets: PollTargets = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        record_poll_target(
+            &targets,
+            "POLL1".into(),
+            poll_target(&["Friday", "Saturday"]),
+        );
+
+        let found = lookup_poll_target(&targets, "POLL1").expect("the poll was recorded");
+        assert_eq!(found.options, vec!["Friday", "Saturday"]);
+        assert!(
+            lookup_poll_target(&targets, "SOMEONE-ELSES-POLL").is_none(),
+            "a poll this channel did not post has no secret to read it with"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn an_expired_poll_is_forgotten() {
+        let targets: PollTargets = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let mut expired = poll_target(&["Friday"]);
+        expired.recorded_at = std::time::Instant::now() - POLL_TARGET_TTL;
+        targets.lock().insert("OLD".to_string(), expired);
+
+        assert!(lookup_poll_target(&targets, "OLD").is_none());
+        assert!(
+            targets.lock().is_empty(),
+            "the expired entry is dropped rather than kept around"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn the_registry_stays_bounded_and_keeps_the_newest_polls() {
+        let targets: PollTargets = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        for index in 0..POLL_TARGET_CAPACITY + 5 {
+            let mut target = poll_target(&["Friday"]);
+            // Ordered ages, oldest first, so eviction order is observable.
+            target.recorded_at = std::time::Instant::now()
+                - std::time::Duration::from_secs((POLL_TARGET_CAPACITY + 5 - index) as u64);
+            record_poll_target(&targets, format!("POLL{index}"), target);
+        }
+
+        assert_eq!(targets.lock().len(), POLL_TARGET_CAPACITY);
+        assert!(
+            lookup_poll_target(&targets, "POLL0").is_none(),
+            "the oldest poll is the one dropped"
+        );
+        assert!(
+            lookup_poll_target(&targets, &format!("POLL{}", POLL_TARGET_CAPACITY + 4)).is_some(),
+            "the newest poll is kept"
+        );
+    }
+
+    /// Group and direct alike: `ignore` means the vote is recorded and
+    /// nothing else. An earlier revision read `passive_group_context` here,
+    /// so a group without that setting - and every direct chat - had the
+    /// agent answering voters the poll never asked to answer.
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn an_ignored_vote_is_recorded_without_starting_a_turn() {
+        use zeroclaw_api::channel::PollVoteReply;
+        let group = "120363000000000001@g.us";
+        let voter: Jid = "15550001111@s.whatsapp.net".parse().expect("voter");
+
+        for (passive_group_context, is_group, chat) in [
+            (true, true, group),
+            (false, true, group),
+            (false, false, "15550001111@s.whatsapp.net"),
+        ] {
+            let msg = vote_message(
+                "ventas",
+                "+15550001111",
+                &voter,
+                chat,
+                "Malbec",
+                PollVoteReply::Ignore,
+                passive_group_context,
+                is_group,
+            );
+            assert!(
+                msg.passive_context,
+                "an ignored vote is context only (passive_group_context={passive_group_context}, is_group={is_group})"
+            );
+            assert!(
+                !msg.explicitly_addressed,
+                "an ignored vote asks the agent for nothing (passive_group_context={passive_group_context}, is_group={is_group})"
+            );
+            assert_eq!(msg.content, "[choice]Malbec");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn an_in_chat_vote_answers_where_the_poll_was_posted() {
+        use zeroclaw_api::channel::PollVoteReply;
+        let group = "120363000000000001@g.us";
+
+        let msg = vote_message(
+            "ventas",
+            "+15550001111",
+            &"15550001111@s.whatsapp.net".parse::<Jid>().expect("voter"),
+            group,
+            "Malbec",
+            PollVoteReply::InChat,
+            true,
+            true,
+        );
+
+        assert_eq!(
+            msg.reply_target, group,
+            "the answer goes to the poll's chat"
+        );
+        assert!(msg.explicitly_addressed, "the poll asked for an answer");
+        assert!(!msg.passive_context, "an answered vote is not mere context");
+    }
+
+    /// A private answer has to land in the voter's ordinary conversation:
+    /// their chat address, not a bare phone number. An earlier revision sent
+    /// the normalized number, which keys a different session from the one
+    /// their next direct message opens, and dropped a LID voter's namespace.
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn a_direct_vote_answers_the_voter_in_their_own_chat() {
+        use zeroclaw_api::channel::PollVoteReply;
+        let group = "120363000000000001@g.us";
+
+        // As a vote arrives: a group participant, addressed by phone number or
+        // by LID, and carrying the device the vote was cast from.
+        for (voter, chat) in [
+            (
+                "15550001111:12@s.whatsapp.net",
+                "15550001111@s.whatsapp.net",
+            ),
+            ("76188559093817:3@lid", "76188559093817@lid"),
+        ] {
+            let voter: Jid = voter.parse().expect("voter");
+            let msg = vote_message(
+                "ventas",
+                "+15550001111",
+                &voter,
+                group,
+                "Malbec",
+                PollVoteReply::Direct,
+                true,
+                true,
+            );
+
+            assert_eq!(
+                msg.reply_target,
+                WhatsAppWebChannel::compute_reply_target(chat),
+                "a vote and a direct message from {voter} address the same chat"
+            );
+            assert!(msg.explicitly_addressed, "the poll asked for an answer");
+            assert!(!msg.passive_context);
+        }
+    }
+
+    /// The bug this guards cost a live debugging session: a mixed pair
+    /// (phone-number creator, LID voter) fails GCM verification, and the
+    /// library's retry swaps both sides at once so it never lands on a
+    /// homogeneous pair either.
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn the_creator_identity_follows_the_voters_namespace() {
+        let pn: Jid = "15550001111@s.whatsapp.net".parse().expect("pn");
+        let lid: Jid = "192837465500000@lid".parse().expect("lid");
+        let lid_voter: Jid = "261654491213840:3@lid".parse().expect("lid voter");
+        let pn_voter: Jid = "15550002222@s.whatsapp.net".parse().expect("pn voter");
+
+        assert_eq!(
+            vote_creator_identity(&lid_voter, Some(pn.clone()), Some(lid.clone())),
+            Some(lid),
+            "a group vote is authored under LID, so the creator must be the LID too"
+        );
+        assert_eq!(
+            vote_creator_identity(&pn_voter, Some(pn.clone()), None),
+            Some(pn),
+            "a direct chat is addressed by phone number"
+        );
+        assert_eq!(
+            vote_creator_identity(
+                &lid_voter,
+                Some("15550001111@s.whatsapp.net".parse().expect("pn")),
+                None
+            ),
+            None,
+            "without our own LID there is no homogeneous pair to try"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn votes_resolve_to_the_option_names_they_hash_to() {
+        let options: Vec<String> = ["Judas Malbec", "Colosso Malbec", "La Bestia"]
+            .iter()
+            .map(|o| (*o).to_string())
+            .collect();
+        let selected = vec![
+            wacore::poll::compute_option_hash("La Bestia").to_vec(),
+            wacore::poll::compute_option_hash("Judas Malbec").to_vec(),
+        ];
+
+        assert_eq!(
+            poll_option_names(&options, &selected),
+            vec!["La Bestia", "Judas Malbec"],
+            "a multi-select vote reports every option it picked, in vote order"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn a_vote_for_an_option_this_poll_does_not_have_is_skipped() {
+        let options = vec!["Judas Malbec".to_string()];
+        let selected = vec![
+            wacore::poll::compute_option_hash("Something else").to_vec(),
+            wacore::poll::compute_option_hash("Judas Malbec").to_vec(),
+        ];
+
+        assert_eq!(poll_option_names(&options, &selected), vec!["Judas Malbec"]);
+    }
 
     /// Wrap one message in the single-entry batch that 0.7 delivers for live
     /// traffic, so tests keep expressing "one inbound message" directly.
@@ -3619,6 +5749,24 @@ mod tests {
                 .origin(BatchOrigin::Live)
                 .build(),
         )
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn authority_persistence_preserves_live_handle_identity() {
+        let authority =
+            zeroclaw_runtime::LiveConfigAuthority::new(zeroclaw_config::schema::Config::default());
+        let channel = WhatsAppWebChannel::new(
+            &zeroclaw_config::schema::WhatsAppConfig::default(),
+            "default",
+            Arc::new(Vec::<String>::new),
+            Arc::new(Vec::<String>::new),
+        )
+        .with_persistence_authority(authority.clone());
+        let stored = channel.persist.as_ref().expect("authority is stored");
+
+        assert!(authority.live_handle().same_storage(&stored.live_handle()));
+        assert_eq!(authority.config_epoch(), stored.config_epoch());
     }
 
     #[test]
@@ -3751,6 +5899,41 @@ mod tests {
             &groups,
             &zeroclaw_config::schema::WhatsAppChatPolicy::All
         ));
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn direct_message_jid_accepts_individual_chats() {
+        // Both individual addressing forms: the plain phone JID and the hidden
+        // identity (LID) form WhatsApp uses for privacy-preserving chats.
+        assert!(super::is_direct_message_jid("15550001111@s.whatsapp.net"));
+        assert!(super::is_direct_message_jid("100000000000001@lid"));
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn direct_message_jid_rejects_groups() {
+        assert!(!super::is_direct_message_jid("120363000000000001@g.us"));
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn direct_message_jid_rejects_non_conversational_domains() {
+        // Not groups, but not direct messages either. An allow-list keeps these
+        // out; a "not @g.us" check would wrongly admit all three.
+        assert!(!super::is_direct_message_jid("status@broadcast"));
+        assert!(!super::is_direct_message_jid(
+            "120363000000000000@newsletter"
+        ));
+        assert!(!super::is_direct_message_jid("15550001111@call"));
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn direct_message_jid_rejects_malformed_input() {
+        assert!(!super::is_direct_message_jid(""));
+        assert!(!super::is_direct_message_jid("15550001111"));
+        assert!(!super::is_direct_message_jid("@s.whatsapp.net"));
     }
 
     #[test]
@@ -4135,6 +6318,102 @@ mod tests {
         assert!(ch.is_number_allowed("+9999999999"));
     }
 
+    /// Resolve peers the way the daemon does, so these cover the
+    /// config-to-adapter boundary rather than a hand-built vector.
+    #[cfg(feature = "whatsapp-web")]
+    fn whatsapp_peers_from_config(toml_src: &str, alias: &str) -> Vec<String> {
+        let config: zeroclaw_config::schema::Config =
+            toml::from_str(toml_src).expect("peer-group config should parse");
+
+        config.channel_external_peers("whatsapp", alias)
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn whatsapp_web_deny_survives_the_whitespace_wildcard() {
+        // A wildcard written with surrounding whitespace, resolved from config.
+        // Gating deny emission on the exact string `"*"` emitted no deny here
+        // while this matcher still read the entry as a wildcard.
+        let peers = whatsapp_peers_from_config(
+            r#"
+            [peer_groups.whatsapp_ops]
+            channel = "whatsapp.ops"
+            external_peers = [" * "]
+            ignore = ["+15551234567"]
+            "#,
+            "ops",
+        );
+        assert!(!WhatsAppWebChannel::is_number_allowed_for_list(
+            &peers,
+            "+15551234567"
+        ));
+        assert!(WhatsAppWebChannel::is_number_allowed_for_list(
+            &peers,
+            "+15559999999"
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn whatsapp_web_ignore_denies_an_equivalent_phone_spelling() {
+        // This matcher reads `+15551234567` and `15551234567` as one number.
+        // Resolving the deny by comparing raw strings kept the grant and
+        // dropped the `ignore`, and the sender was then admitted.
+        let peers = whatsapp_peers_from_config(
+            r#"
+            [peer_groups.whatsapp_ops]
+            channel = "whatsapp.ops"
+            external_peers = ["+15551234567"]
+            ignore = ["15551234567"]
+            "#,
+            "ops",
+        );
+        assert!(!WhatsAppWebChannel::is_number_allowed_for_list(
+            &peers,
+            "+15551234567"
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn whatsapp_web_ignore_denies_a_jid_spelling_of_the_granted_number() {
+        // A sender arrives as a JID, which normalizes to the same number.
+        let peers = whatsapp_peers_from_config(
+            r#"
+            [peer_groups.whatsapp_ops]
+            channel = "whatsapp.ops"
+            external_peers = ["*"]
+            ignore = ["15551234567@s.whatsapp.net"]
+            "#,
+            "ops",
+        );
+        assert!(!WhatsAppWebChannel::is_number_allowed_for_list(
+            &peers,
+            "+15551234567"
+        ));
+        assert!(WhatsAppWebChannel::is_number_allowed_for_list(
+            &peers,
+            "+15559999999"
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn whatsapp_web_deny_on_one_sender_number_covers_the_others() {
+        // A sender arrives as several numbers (JID, alternate JID, LID
+        // mapping). Denying one of them must reject the sender rather than
+        // letting the next number pick up the wildcard.
+        let peers = vec!["*".to_string(), "!+15551234567".to_string()];
+        assert!(!WhatsAppWebChannel::are_numbers_allowed_for_list(
+            &peers,
+            &["+447700900000", "+15551234567"]
+        ));
+        assert!(WhatsAppWebChannel::are_numbers_allowed_for_list(
+            &peers,
+            &["+447700900000", "+15559999999"]
+        ));
+    }
+
     #[test]
     #[cfg(feature = "whatsapp-web")]
     fn whatsapp_web_number_denied_empty() {
@@ -4229,6 +6508,78 @@ mod tests {
         assert_eq!(
             WhatsAppWebChannel::normalize_phone_token("+1 (555) 123-4567"),
             Some("+15551234567".to_string())
+        );
+    }
+
+    /// Config to writer to runtime, on the one identity WhatsApp spells three
+    /// ways. The writer runs on every reconnect, so a wrong answer here is the
+    /// operator's whole experience of pairing: told it worked, never able to
+    /// talk, and no conflict to act on.
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn whatsapp_pairing_write_honors_a_deny_spelled_as_a_jid() {
+        use zeroclaw_config::multi_agent::{PeerGroupConfig, PeerUsername};
+        use zeroclaw_config::providers::ChannelRef;
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.whatsapp.insert(
+            "admin".to_string(),
+            zeroclaw_config::schema::WhatsAppConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        config.peer_groups.insert(
+            "whatsapp_admin".to_string(),
+            PeerGroupConfig {
+                channel: ChannelRef::new("whatsapp.admin".to_string()),
+                external_peers: vec![PeerUsername::new("+15551234567".to_string())],
+                ignore: vec![PeerUsername::new("15551234567@s.whatsapp.net".to_string())],
+                ..Default::default()
+            },
+        );
+
+        let resolved = config.channel_external_peers("whatsapp", "admin");
+        assert!(
+            !WhatsAppWebChannel::are_numbers_allowed_for_list(&resolved, &["+15551234567"]),
+            "the runtime canonicalizes the JID deny and rejects the account"
+        );
+
+        let err = crate::identity_persist::merge_external_peer(
+            &mut config,
+            "whatsapp",
+            "admin",
+            "+15551234567",
+            WhatsAppWebChannel::phone_matches,
+        )
+        .expect_err("the deny names this account, whichever spelling it uses");
+        assert!(
+            err.to_string().contains("ignore"),
+            "the operator is told which field to edit: {err}"
+        );
+
+        config
+            .peer_groups
+            .get_mut("whatsapp_admin")
+            .expect("group exists")
+            .ignore
+            .clear();
+        assert!(
+            crate::identity_persist::merge_external_peer(
+                &mut config,
+                "whatsapp",
+                "admin",
+                "+15551234567",
+                WhatsAppWebChannel::phone_matches,
+            )
+            .expect("merge succeeds once the deny is gone")
+            .is_none(),
+            "the existing grant is now effective, so nothing needs writing"
+        );
+        let resolved = config.channel_external_peers("whatsapp", "admin");
+        assert!(
+            WhatsAppWebChannel::are_numbers_allowed_for_list(&resolved, &["+15551234567"]),
+            "a no-op write leaves the identity admissible: the recovery path ends"
         );
     }
 
@@ -4555,6 +6906,7 @@ mod tests {
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let context = WhatsAppInboundContext {
+            poll_targets: Arc::new(Mutex::new(std::collections::HashMap::new())),
             tx,
             alias: Arc::new("persistent-lid-test".to_string()),
             peer_resolver: Arc::new(|| vec!["+15551234567".to_string()]),
@@ -4699,6 +7051,7 @@ mod tests {
         let context_for =
             |mode: &Mode, policy: &Policy, tx: tokio::sync::mpsc::Sender<ChannelMessage>| {
                 WhatsAppInboundContext {
+                    poll_targets: Arc::new(Mutex::new(std::collections::HashMap::new())),
                     tx,
                     alias: Arc::new("both-modes-policy".to_string()),
                     peer_resolver: Arc::new(|| vec![format!("+{ALLOWED}")]),
@@ -4765,6 +7118,47 @@ mod tests {
                     "{mode:?} must honour policy=ignore for a listed sender (is_group={is_group})"
                 );
             }
+
+            // Drive caption extraction through the real sender/group policy,
+            // mention gate and dispatch tail. No structured mention is present:
+            // without the caption fallback this event would be dropped.
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let mut context = context_for(&mode, &Policy::Allowlist, tx);
+            context.mention_only = true;
+            *context.bot_phone.lock() = Some("15550001234".to_string());
+            let caption = "@15550001234 what is this?";
+            let captioned = single_message_event(
+                Arc::new(captioned_media("image", Some(caption))),
+                Arc::new(MessageInfo {
+                    source: MessageSource {
+                        chat: GROUP_JID.parse().unwrap(),
+                        sender: Jid::pn(ALLOWED),
+                        is_from_me: false,
+                        is_group: true,
+                        ..Default::default()
+                    },
+                    id: format!("caption-{mode:?}"),
+                    r#type: "image".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    ..Default::default()
+                }),
+            );
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                WhatsAppWebChannel::handle_inbound_message_event(&captioned, &client, &context),
+            )
+            .await
+            .expect("caption handling must finish without a paired account");
+            let dispatched = rx
+                .try_recv()
+                .expect("allowed captioned group mention must reach dispatch");
+            assert_eq!(dispatched.content, caption);
+            assert_eq!(dispatched.sender, format!("+{ALLOWED}"));
+            assert_eq!(dispatched.reply_target, GROUP_JID);
+            assert!(
+                rx.try_recv().is_err(),
+                "one caption must dispatch only once"
+            );
         }
     }
 
@@ -4826,6 +7220,7 @@ mod tests {
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let context = WhatsAppInboundContext {
+            poll_targets: Arc::new(Mutex::new(std::collections::HashMap::new())),
             tx,
             alias: Arc::new("batch-order".to_string()),
             peer_resolver: Arc::new(|| vec![format!("+{ALLOWED}")]),
@@ -4925,6 +7320,7 @@ mod tests {
 
         let context_for =
             |mode: Mode, tx: tokio::sync::mpsc::Sender<ChannelMessage>| WhatsAppInboundContext {
+                poll_targets: Arc::new(Mutex::new(std::collections::HashMap::new())),
                 tx,
                 alias: Arc::new("self-chat-policy".to_string()),
                 peer_resolver: Arc::new(Vec::new),
@@ -4968,6 +7364,106 @@ mod tests {
                 .is_err(),
             "business mode must not acquire the personal self-chat bypass"
         );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "whatsapp-web")]
+    async fn inbound_path_rejects_business_from_me_before_direct_message_bypass() {
+        use wacore::types::message::{MessageInfo, MessageSource};
+        use whatsapp_rust::TokioRuntime;
+        use whatsapp_rust::bot::Bot;
+        use whatsapp_rust_tokio_transport::TokioWebSocketTransportFactory;
+        use whatsapp_rust_ureq_http_client::UreqHttpClient;
+        use zeroclaw_config::schema::{WhatsAppChatPolicy as Policy, WhatsAppWebMode as Mode};
+
+        const OPERATOR: &str = "15557654321";
+        const CUSTOMER: &str = "15551234567";
+
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let store = Arc::new(crate::whatsapp_storage::RusqliteStore::new(tmp.path()).unwrap());
+        let bot = Bot::builder()
+            .with_backend_arc(store)
+            .with_transport_factory(TokioWebSocketTransportFactory::new())
+            .with_http_client(UreqHttpClient::new())
+            .with_runtime(TokioRuntime)
+            .build()
+            .await
+            .unwrap();
+        let client = bot.client();
+
+        let event = |sender: &str, from_me: bool, content: &str| {
+            single_message_event(
+                Arc::new(waproto::whatsapp::Message {
+                    conversation: Some(content.to_string()),
+                    ..Default::default()
+                }),
+                Arc::new(MessageInfo {
+                    source: MessageSource {
+                        chat: Jid::pn(CUSTOMER),
+                        sender: Jid::pn(sender),
+                        is_from_me: from_me,
+                        is_group: false,
+                        ..Default::default()
+                    },
+                    id: format!("business-from-me-{from_me}"),
+                    r#type: "text".to_string(),
+                    push_name: "Business DM Probe".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    ..Default::default()
+                }),
+            )
+        };
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let context = WhatsAppInboundContext {
+            poll_targets: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            tx,
+            alias: Arc::new("business-dm-provenance".to_string()),
+            peer_resolver: Arc::new(Vec::new),
+            allowed_groups_resolver: Arc::new(Vec::new),
+            mode: Mode::Business,
+            dm_policy: Policy::All,
+            group_policy: Policy::All,
+            self_chat_mode: false,
+            mention_only: false,
+            passive_group_context: false,
+            bot_phone: Arc::new(Mutex::new(None)),
+            bot_lid: Arc::new(Mutex::new(None)),
+            dm_mention_patterns: Arc::new(Vec::new()),
+            group_mention_patterns: Arc::new(Vec::new()),
+            transcription_config: None,
+            transcription_manager: None,
+            voice_chats: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        };
+
+        let outbound_echo = event(OPERATOR, true, "outbound delivery mirror");
+        WhatsAppWebChannel::handle_inbound_message_event(&outbound_echo, &client, &context).await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
+                .await
+                .is_err(),
+            "a business-mode fromMe mirror must not reach channel dispatch"
+        );
+
+        let customer_message = event(CUSTOMER, false, "genuine customer message");
+        WhatsAppWebChannel::handle_inbound_message_event(&customer_message, &client, &context)
+            .await;
+        let dispatched = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("a genuine business DM must reach channel dispatch")
+            .expect("channel dispatch sender must remain open");
+        assert_eq!(dispatched.content, "genuine customer message");
+
+        let channel = WhatsAppWebChannel::new(
+            &zeroclaw_config::schema::WhatsAppConfig::default(),
+            "business-dm-provenance",
+            Arc::new(Vec::new),
+            Arc::new(Vec::new),
+        );
+        assert!(zeroclaw_api::channel::Channel::is_direct_message(
+            &channel,
+            &dispatched
+        ));
     }
 
     // ── Reconnect retry state machine tests (exercise production helpers) ──
@@ -5080,6 +7576,78 @@ mod tests {
         .with_transcription(tc);
         assert!(ch.transcription.is_some());
         assert!(ch.transcription_manager.is_some());
+    }
+
+    /// Regression: channel wiring must be able to install a manager the caller
+    /// already bound to the owning agent's provider, instead of the
+    /// legacy-only manager `with_transcription` builds.
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn with_transcription_manager_installs_caller_resolved_manager() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.transcription.enabled = true;
+        config.providers.transcription.groq.insert(
+            "fast".to_string(),
+            zeroclaw_config::schema::GroqTranscriptionProviderConfig {
+                base: zeroclaw_config::schema::TranscriptionProviderConfig {
+                    api_key: Some("test-key".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let manager = zeroclaw_providers::transcription::build_channel_transcription_manager(
+            &config,
+            "groq.fast",
+        )
+        .expect("typed provider must build a manager");
+
+        let cfg = zeroclaw_config::schema::WhatsAppConfig {
+            enabled: true,
+            session_path: Some("/tmp/test-whatsapp.db".into()),
+            ..Default::default()
+        };
+        let ch = WhatsAppWebChannel::new(
+            &cfg,
+            "whatsapp_web_test_alias",
+            Arc::new(|| vec!["+1234567890".into()]),
+            Arc::new(Vec::new),
+        )
+        .with_transcription_manager(config.transcription.clone(), Some(Arc::new(manager)));
+
+        assert!(ch.transcription.is_some());
+        let manager = ch
+            .transcription_manager
+            .as_ref()
+            .expect("caller-resolved manager must be installed on the channel");
+        assert_eq!(manager.bound_provider(), "groq.fast");
+    }
+
+    /// REGRESSION: WhatsApp Web's own `with_transcription` never bound a
+    /// provider, so voice notes always failed with "no transcription_provider
+    /// configured". The shared snapshot path binds the lone provider.
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn with_transcription_binds_the_sole_provider() {
+        let tc = zeroclaw_config::schema::TranscriptionConfig {
+            enabled: true,
+            api_key: Some("test_key".to_string()),
+            ..Default::default()
+        };
+        let cfg = zeroclaw_config::schema::WhatsAppConfig {
+            enabled: true,
+            session_path: Some("/tmp/test-whatsapp.db".into()),
+            ..Default::default()
+        };
+        let ch = WhatsAppWebChannel::new(
+            &cfg,
+            "whatsapp_web_test_alias",
+            Arc::new(|| vec!["+1234567890".into()]),
+            Arc::new(Vec::new),
+        )
+        .with_transcription(tc);
+        let manager = ch.transcription_manager.as_ref().expect("manager is built");
+        assert_eq!(manager.bound_provider(), "groq");
     }
 
     #[test]
@@ -5419,6 +7987,120 @@ mod tests {
             WhatsAppWebChannel::media_fallback_content(String::new(), &msg),
             ""
         );
+    }
+
+    /// The content the inbound handler builds before mention gating.
+    #[cfg(feature = "whatsapp-web")]
+    fn inbound_content(msg: &waproto::whatsapp::Message) -> String {
+        WhatsAppWebChannel::media_fallback_content(
+            WhatsAppWebChannel::inbound_text(msg).trim().to_string(),
+            msg,
+        )
+    }
+
+    #[cfg(feature = "whatsapp-web")]
+    fn captioned_media(kind: &str, caption: Option<&str>) -> waproto::whatsapp::Message {
+        let caption = caption.map(str::to_string);
+        let mut msg = waproto::whatsapp::Message::default();
+        match kind {
+            "image" => {
+                msg.image_message = waproto::whatsapp::message::ImageMessage {
+                    caption,
+                    ..Default::default()
+                }
+                .into();
+            }
+            "video" => {
+                msg.video_message = waproto::whatsapp::message::VideoMessage {
+                    caption,
+                    ..Default::default()
+                }
+                .into();
+            }
+            "document" => {
+                msg.document_message = waproto::whatsapp::message::DocumentMessage {
+                    caption,
+                    ..Default::default()
+                }
+                .into();
+            }
+            other => panic!("unknown media kind {other}"),
+        }
+        msg
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn inbound_content_uses_media_captions() {
+        for kind in ["image", "video", "document"] {
+            let msg = captioned_media(kind, Some("  what is this?  "));
+            assert_eq!(inbound_content(&msg), "what is this?", "{kind}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn inbound_content_keeps_placeholders_for_media_without_caption() {
+        for (kind, placeholder) in [
+            ("image", "[Image]"),
+            ("video", "[Video]"),
+            ("document", "[Document]"),
+        ] {
+            assert_eq!(inbound_content(&captioned_media(kind, None)), placeholder);
+            assert_eq!(
+                inbound_content(&captioned_media(kind, Some("   "))),
+                placeholder
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn inbound_content_reads_captions_inside_wrappers() {
+        let document_with_caption = waproto::whatsapp::Message {
+            document_with_caption_message: waproto::whatsapp::message::FutureProofMessage {
+                message: captioned_media("document", Some("invoice")).into(),
+            }
+            .into(),
+            ..Default::default()
+        };
+        assert_eq!(inbound_content(&document_with_caption), "invoice");
+
+        let ephemeral = waproto::whatsapp::Message {
+            ephemeral_message: waproto::whatsapp::message::FutureProofMessage {
+                message: captioned_media("image", Some("receipt")).into(),
+            }
+            .into(),
+            ..Default::default()
+        };
+        assert_eq!(inbound_content(&ephemeral), "receipt");
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn inbound_content_leaves_text_messages_unchanged() {
+        let conversation = waproto::whatsapp::Message {
+            conversation: Some("hello".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(inbound_content(&conversation), "hello");
+        assert_eq!(
+            inbound_content(&extended_text_reply("200@lid", &[])),
+            "expand the previous response"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn captioned_media_text_mention_addresses_the_bot() {
+        let msg = captioned_media("image", Some("@15550001234 what is this?"));
+        let content = inbound_content(&msg);
+        assert!(WhatsAppWebChannel::is_message_addressed_to_bot(
+            &msg,
+            &content,
+            "15550001234",
+            None
+        ));
     }
 
     #[test]
@@ -5864,6 +8546,7 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "ls".to_string(),
             raw_arguments: None,
+            position: None,
         };
 
         let err = channel
@@ -5926,6 +8609,7 @@ mod tests {
                 tool_name: "shell".to_string(),
                 arguments_summary: "ls -la".to_string(),
                 raw_arguments: None,
+                position: None,
             };
             channel
                 .request_approval(recipient, &request)
@@ -5984,7 +8668,7 @@ mod tests {
         let dm_token = token_of(&dm);
         assert_eq!(
             dm,
-            crate::util::build_yesno_approval_prompt(&dm_token, "shell", "ls -la"),
+            crate::util::build_yesno_approval_prompt(&dm_token, "shell", "ls -la", None),
             "the direct-chat prompt must be exactly what the shared builder produces"
         );
 
@@ -6002,7 +8686,7 @@ mod tests {
             group,
             format!(
                 "{}\n\n{group_warning}",
-                crate::util::build_yesno_approval_prompt(&group_token, "shell", "ls -la")
+                crate::util::build_yesno_approval_prompt(&group_token, "shell", "ls -la", None)
             ),
             "the group prompt must be the shared builder's output plus exactly one warning"
         );
@@ -6145,6 +8829,7 @@ mod tests {
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let context = WhatsAppInboundContext {
+            poll_targets: Arc::new(Mutex::new(std::collections::HashMap::new())),
             tx,
             alias: Arc::new(alias.to_string()),
             peer_resolver: Arc::new(|| vec![format!("+{SENDER_PHONE}")]),
@@ -6260,6 +8945,7 @@ mod tests {
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let context = WhatsAppInboundContext {
+            poll_targets: Arc::new(Mutex::new(std::collections::HashMap::new())),
             tx,
             alias: Arc::new(alias.to_string()),
             peer_resolver: Arc::new(|| vec![format!("+{SENDER_PHONE}")]),
@@ -6317,6 +9003,7 @@ mod tests {
                 tool_name: "shell".to_string(),
                 arguments_summary: format!("echo {word}"),
                 raw_arguments: None,
+                position: None,
             };
 
             let asking = channel.request_approval(&chat, &request);
@@ -6455,6 +9142,7 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "ls".to_string(),
             raw_arguments: None,
+            position: None,
         };
         let err = channel
             .request_approval("1@s.whatsapp.net", &request)
@@ -6961,6 +9649,7 @@ mod tests {
         // than a permissive policy.
         let context_for = |self_chat_mode: bool, tx: tokio::sync::mpsc::Sender<ChannelMessage>| {
             WhatsAppInboundContext {
+                poll_targets: Arc::new(Mutex::new(std::collections::HashMap::new())),
                 tx,
                 alias: Arc::new("default".to_string()),
                 peer_resolver: Arc::new(|| vec![format!("+{OPERATOR}")]),
@@ -7204,6 +9893,128 @@ mod tests {
         );
     }
 
+    // ── Automatic voice queue ──
+
+    #[cfg(feature = "whatsapp-web")]
+    fn voice_channel() -> WhatsAppWebChannel {
+        WhatsAppWebChannel::new(
+            &approval_cfg(300),
+            "alias",
+            Arc::new(Vec::new),
+            Arc::new(Vec::new),
+        )
+    }
+
+    /// Long enough and plain enough to pass the content heuristic, so what the
+    /// tests below observe is the suppression flag and nothing else.
+    #[cfg(feature = "whatsapp-web")]
+    const SPOKEN_REPLY: &str = "Sure, the tasting is on Friday at seven and there are still seats.";
+
+    /// A notice that says it must not be spoken is not spoken, however
+    /// conversational it reads. Producers that set this flag include SOP
+    /// approval notices and `send_via` against a text-only peer group.
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn a_suppressed_message_never_reaches_the_voice_queue() {
+        let ch = voice_channel();
+
+        assert_eq!(
+            ch.queue_pending_voice("chat", SPOKEN_REPLY, true),
+            Some("suppress_voice")
+        );
+        assert!(
+            ch.pending_voice.lock().expect("lock").is_empty(),
+            "a suppressed message queues nothing to synthesize"
+        );
+
+        // Positive control: the same text, unsuppressed, is queued.
+        assert_eq!(ch.queue_pending_voice("chat", SPOKEN_REPLY, false), None);
+        assert!(ch.pending_voice.lock().expect("lock").contains_key("chat"));
+    }
+
+    /// The reason suppression is answered before the queue is touched: a
+    /// notice arriving mid-conversation used to overwrite the reply waiting to
+    /// be spoken and restart its ten-second timer, so the chat heard the
+    /// notice instead of the answer, later.
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn a_suppressed_notice_leaves_a_queued_reply_untouched() {
+        let ch = voice_channel();
+        ch.queue_pending_voice("chat", SPOKEN_REPLY, false);
+        let queued = ch
+            .pending_voice
+            .lock()
+            .expect("lock")
+            .get("chat")
+            .cloned()
+            .expect("queued");
+
+        ch.queue_pending_voice("chat", "Approval request expired.", true);
+
+        let after = ch
+            .pending_voice
+            .lock()
+            .expect("lock")
+            .get("chat")
+            .cloned()
+            .expect("still queued");
+        assert_eq!(after.0, queued.0, "the reply text is the one queued");
+        assert_eq!(after.1, queued.1, "and its timer was not restarted");
+    }
+
+    /// Suppression is a property of one message, not a sign that the
+    /// conversation went back to text: the chat stays marked, so the next
+    /// conversational reply is still spoken.
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn suppression_does_not_end_the_voice_conversation() {
+        let ch = voice_channel();
+        ch.voice_chats
+            .lock()
+            .expect("lock")
+            .insert("chat".to_string());
+
+        ch.queue_pending_voice("chat", "Approval request expired.", true);
+
+        assert!(
+            ch.voice_chats.lock().expect("lock").contains("chat"),
+            "the chat is still a voice chat"
+        );
+        assert_eq!(ch.queue_pending_voice("chat", SPOKEN_REPLY, false), None);
+    }
+
+    /// The content heuristic is unchanged, and still applies when nothing is
+    /// suppressed.
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn the_content_heuristic_still_decides_when_nothing_is_suppressed() {
+        for (content, reason) in [
+            (
+                "{\"status\": \"ok\", \"count\": 3, \"note\": \"a long json body\"}",
+                "json_object",
+            ),
+            (
+                "https://example.com/a/rather/long/link/to/somewhere/else",
+                "url_prefix",
+            ),
+            (
+                "Error: the upstream request timed out after thirty seconds",
+                "error_prefix",
+            ),
+            ("ok", "too_short"),
+        ] {
+            assert_eq!(
+                WhatsAppWebChannel::voice_queue_skip_reason(false, content),
+                Some(reason),
+                "{content}"
+            );
+        }
+        assert_eq!(
+            WhatsAppWebChannel::voice_queue_skip_reason(false, SPOKEN_REPLY),
+            None
+        );
+    }
+
     /// `approval_timeout_secs` reaches the channel from config, so every
     /// construction path picks it up rather than three call sites each
     /// remembering to.
@@ -7232,6 +10043,68 @@ mod tests {
         );
         let ch = WhatsAppWebChannel::new(&cfg, "alias", Arc::new(Vec::new), Arc::new(Vec::new));
         assert_eq!(ch.approval_timeout_secs, 300);
+    }
+
+    // ── Native polls ──
+
+    #[cfg(feature = "whatsapp-web")]
+    fn poll_channel(allowed_numbers: &[&str]) -> WhatsAppWebChannel {
+        let cfg = zeroclaw_config::schema::WhatsAppConfig {
+            enabled: true,
+            session_path: Some("/tmp/test-whatsapp-polls.db".into()),
+            ..Default::default()
+        };
+        let peers: Vec<String> = allowed_numbers.iter().map(|n| (*n).to_string()).collect();
+        WhatsAppWebChannel::new(
+            &cfg,
+            "poll_alias",
+            Arc::new(move || peers.clone()),
+            Arc::new(Vec::new),
+        )
+    }
+
+    #[cfg(feature = "whatsapp-web")]
+    fn poll_request(recipient: &str) -> zeroclaw_api::channel::PollRequest {
+        zeroclaw_api::channel::PollRequest::new(
+            recipient,
+            "Which tasting slot?",
+            vec!["Friday".into(), "Saturday".into()],
+        )
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn the_channel_advertises_native_polls() {
+        assert!(poll_channel(&["+15550001111"]).supports_native_polls());
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "whatsapp-web")]
+    async fn a_poll_without_a_client_reports_the_same_not_connected_error_as_send() {
+        let channel = poll_channel(&["+15550001111"]);
+        let error = channel
+            .send_poll(&poll_request("+15550001111"))
+            .await
+            .expect_err("no client is connected");
+        assert!(error.to_string().contains("not connected"), "{error}");
+    }
+
+    /// `send` drops a disallowed recipient with a warning and reports success.
+    /// A poll is a tool call, so it has to say that nothing was posted.
+    #[tokio::test]
+    #[cfg(feature = "whatsapp-web")]
+    async fn a_poll_to_a_number_outside_the_allowlist_fails_loudly() {
+        let channel = poll_channel(&["+15550001111"]);
+        let error = channel
+            .send_poll(&poll_request("+15559999999"))
+            .await
+            .expect_err("the recipient is not allowed");
+        let message = error.to_string();
+        assert!(message.contains("allowlist"), "{message}");
+        assert!(
+            !message.contains("not connected"),
+            "the allowlist must be checked before the client, so the caller learns the real reason: {message}"
+        );
     }
 
     /// ...and a config built in Rust now agrees with one parsed from a file.
@@ -7319,6 +10192,7 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "ls".to_string(),
             raw_arguments: None,
+            position: None,
         };
 
         let decision = channel
@@ -7396,6 +10270,7 @@ mod tests {
                 tool_name: "shell".to_string(),
                 arguments_summary: "ls".to_string(),
                 raw_arguments: None,
+                position: None,
             };
 
             let started = tokio::time::Instant::now();
@@ -7483,5 +10358,850 @@ mod tests {
             assert_eq!(got_token, token.to_lowercase());
             assert_eq!(got, want);
         }
+    }
+
+    // ── PDF document previews ──
+
+    /// A JPEG header carrying only what `jpeg_dimensions` reads: SOI, an
+    /// APP0 segment, optionally a DHT segment, then a start-of-frame marker.
+    #[cfg(feature = "whatsapp-web")]
+    fn jpeg_header(sof_marker: u8, width: u16, height: u16, with_dht: bool) -> Vec<u8> {
+        let mut jpeg = vec![0xFF, 0xD8];
+        jpeg.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00]);
+        if with_dht {
+            jpeg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x04, 0x00, 0x00]);
+        }
+        jpeg.extend_from_slice(&[0xFF, sof_marker, 0x00, 0x11, 0x08]);
+        jpeg.extend_from_slice(&height.to_be_bytes());
+        jpeg.extend_from_slice(&width.to_be_bytes());
+        jpeg.extend_from_slice(&[0x03; 12]);
+        jpeg
+    }
+
+    /// A minimal three-page PDF, so the preview can be exercised end to end
+    /// without a fixture file.
+    #[cfg(feature = "whatsapp-web")]
+    fn three_page_pdf() -> Vec<u8> {
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".to_string(),
+        ];
+        for _ in 0..3 {
+            objects.push(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R >>"
+                    .to_string(),
+            );
+        }
+        let stream = "0.2 0.4 0.8 rg 72 420 468 200 re f";
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{stream}\nendstream",
+            stream.len()
+        ));
+
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, object) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", index + 1).as_bytes());
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    #[cfg(feature = "whatsapp-web")]
+    fn tool_on_path(program: &str) -> bool {
+        std::env::var_os("PATH").is_some_and(|paths| {
+            std::env::split_paths(&paths).any(|dir| dir.join(program).is_file())
+        })
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn document_thumbnails_are_off_by_default() {
+        assert!(!zeroclaw_config::schema::WhatsAppConfig::default().document_thumbnails);
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn jpeg_dimensions_reads_the_start_of_frame() {
+        assert_eq!(
+            jpeg_dimensions(&jpeg_header(0xC0, 464, 600, false)),
+            Some((464, 600))
+        );
+        assert_eq!(
+            jpeg_dimensions(&jpeg_header(0xC2, 600, 338, false)),
+            Some((600, 338)),
+            "progressive JPEGs carry the size in SOF2"
+        );
+        assert_eq!(
+            jpeg_dimensions(&jpeg_header(0xC0, 464, 600, true)),
+            Some((464, 600)),
+            "a DHT segment (0xC4) is not a frame header and must be skipped"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn jpeg_dimensions_rejects_malformed_input() {
+        let full = jpeg_header(0xC0, 464, 600, false);
+        for bytes in [
+            &b""[..],
+            &b"%PDF-1.4"[..],
+            &full[..full.len() - 14],
+            &jpeg_header(0xC0, 0, 600, false)[..],
+        ] {
+            assert_eq!(jpeg_dimensions(bytes), None);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn pdfinfo_page_count_reads_the_pages_line() {
+        let stdout =
+            "Producer:        example\nPages:           12\nPage size:       612 x 792 pts\n";
+        assert_eq!(pdfinfo_page_count(stdout), Some(12));
+        assert_eq!(pdfinfo_page_count("Producer: example\n"), None);
+        assert_eq!(pdfinfo_page_count("Pages:           0\n"), None);
+        assert_eq!(pdfinfo_page_count("Pages:           many\n"), None);
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn thumbnail_is_dropped_when_empty_oversized_or_unreadable() {
+        let jpeg = jpeg_header(0xC0, 75, 96, false);
+        let thumbnail =
+            DocumentThumbnail::from_jpeg(jpeg.clone(), DOCUMENT_PREVIEW_INLINE_MAX_BYTES)
+                .expect("valid JPEG");
+        assert_eq!((thumbnail.width, thumbnail.height), (75, 96));
+
+        assert!(
+            DocumentThumbnail::from_jpeg(Vec::new(), DOCUMENT_PREVIEW_INLINE_MAX_BYTES).is_none()
+        );
+        assert!(
+            DocumentThumbnail::from_jpeg(b"not a jpeg".to_vec(), DOCUMENT_PREVIEW_INLINE_MAX_BYTES)
+                .is_none()
+        );
+        let mut oversized = jpeg;
+        oversized.resize(DOCUMENT_PREVIEW_INLINE_MAX_BYTES + 1, 0);
+        assert!(
+            DocumentThumbnail::from_jpeg(oversized, DOCUMENT_PREVIEW_INLINE_MAX_BYTES).is_none()
+        );
+    }
+
+    /// The failure this guards is the one that does not look like a failure:
+    /// a media host that accepts the connection and then says nothing. An
+    /// `await` deadline around a request cannot end it, so the deadline has to
+    /// belong to the transport. What the caller must see is an error, soon,
+    /// after which the document goes out with the inline preview it already
+    /// has — the fallback `inline_only_preview_fills_the_card_with_its_own_size`
+    /// covers.
+    #[tokio::test]
+    #[cfg(feature = "whatsapp-web")]
+    async fn a_silent_thumbnail_host_ends_the_request_rather_than_hanging() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let host = listener.local_addr().expect("addr").to_string();
+        // Take the request in full and then say nothing: the connection is
+        // open, the upload was accepted, and no status line ever comes. That is
+        // the shape the report names, and the one an `await` deadline around a
+        // blocking client cannot end.
+        let silent = ::zeroclaw_spawn::spawn!(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut scratch = [0u8; 1024];
+            let _read = tokio::io::AsyncReadExt::read(&mut socket, &mut scratch).await;
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(500))
+            .connect_timeout(std::time::Duration::from_millis(500))
+            .build()
+            .expect("client");
+
+        let started = std::time::Instant::now();
+        let result = post_document_thumbnail(
+            &http,
+            &[wacore::net::HttpRequest::post(format!(
+                "http://{host}/upload"
+            ))],
+            bytes::Bytes::from_static(b"encrypted thumbnail"),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        silent.abort();
+
+        assert!(
+            result.is_err(),
+            "a host that never answers cannot report a direct_path"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "the request ended on its own deadline rather than outliving the send, in {elapsed:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn inline_only_preview_fills_the_card_with_its_own_size() {
+        let jpeg = jpeg_header(0xC2, 75, 96, false);
+        let mut document = waproto::whatsapp::message::DocumentMessage::default();
+        DocumentPreview {
+            inline: DocumentThumbnail::from_jpeg(jpeg.clone(), DOCUMENT_PREVIEW_INLINE_MAX_BYTES),
+            uploaded: None,
+            page_count: Some(3),
+        }
+        .apply_to(&mut document);
+        assert_eq!(document.jpeg_thumbnail.as_deref(), Some(&jpeg[..]));
+        assert_eq!(document.thumbnail_width, Some(75));
+        assert_eq!(document.thumbnail_height, Some(96));
+        assert_eq!(document.page_count, Some(3));
+        assert_eq!(document.thumbnail_direct_path, None);
+
+        let mut untouched = waproto::whatsapp::message::DocumentMessage::default();
+        DocumentPreview::default().apply_to(&mut untouched);
+        assert_eq!(
+            untouched,
+            waproto::whatsapp::message::DocumentMessage::default(),
+            "no preview must leave the card exactly as it was"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn uploaded_preview_is_referenced_and_sets_the_card_size() {
+        let jpeg = jpeg_header(0xC2, 75, 96, false);
+        let mut document = waproto::whatsapp::message::DocumentMessage::default();
+        DocumentPreview {
+            inline: DocumentThumbnail::from_jpeg(jpeg.clone(), DOCUMENT_PREVIEW_INLINE_MAX_BYTES),
+            uploaded: Some(UploadedThumbnail {
+                direct_path: "/v/t62.example/thumbnail.enc".into(),
+                sha256: [1; 32],
+                enc_sha256: [2; 32],
+                width: 371,
+                height: 480,
+            }),
+            page_count: Some(3),
+        }
+        .apply_to(&mut document);
+        assert_eq!(document.jpeg_thumbnail.as_deref(), Some(&jpeg[..]));
+        assert_eq!(
+            document.thumbnail_direct_path.as_deref(),
+            Some("/v/t62.example/thumbnail.enc")
+        );
+        assert_eq!(document.thumbnail_sha256, Some(vec![1; 32]));
+        assert_eq!(document.thumbnail_enc_sha256, Some(vec![2; 32]));
+        assert_eq!(
+            (document.thumbnail_width, document.thumbnail_height),
+            (Some(371), Some(480)),
+            "the card size is that of the uploaded preview"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn media_blob_encryption_matches_the_library_scheme() {
+        // Link thumbnails are a type the library encrypts itself, so the two
+        // outputs must agree byte for byte under the same key and info.
+        let key = [7u8; 32];
+        let plaintext = jpeg_header(0xC0, 371, 480, false);
+        let ours = encrypt_media_blob(&key, b"WhatsApp Link Thumbnail Keys", &plaintext)
+            .expect("encrypts");
+        let library = wacore::upload::encrypt_media_with_key(
+            &plaintext,
+            wacore::download::MediaType::LinkThumbnail,
+            Some(&key),
+        )
+        .expect("library encrypts");
+        assert_eq!(ours.data, library.data_to_upload);
+        assert_eq!(ours.sha256, library.file_sha256);
+        assert_eq!(ours.enc_sha256, library.file_enc_sha256);
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn document_thumbnail_is_not_encrypted_with_the_document_keys() {
+        let key = [7u8; 32];
+        let plaintext = jpeg_header(0xC0, 371, 480, false);
+        let blob =
+            encrypt_media_blob(&key, DOCUMENT_THUMBNAIL_KEY_INFO, &plaintext).expect("encrypts");
+        assert!(
+            wacore::download::DownloadUtils::verify_and_decrypt(
+                &blob.data,
+                &key,
+                wacore::download::MediaType::Document
+            )
+            .is_err(),
+            "phones reject a preview encrypted with the document's own keys"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn document_thumbnail_upload_goes_to_the_thumbnail_path() {
+        let request = document_thumbnail_upload_request("media.example.net", "auth-1", "tok");
+        assert_eq!(request.method, "POST");
+        assert_eq!(
+            request.url,
+            "https://media.example.net/mms/thumbnail-document/tok?auth=auth-1&token=tok"
+        );
+        assert_eq!(
+            request.headers.get("Content-Type").map(String::as_str),
+            Some("application/octet-stream")
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn upload_response_yields_the_direct_path() {
+        assert_eq!(
+            upload_response_direct_path(
+                br#"{"url":"https://media.example.net/v/t62/x.enc","direct_path":"/v/t62/x.enc"}"#
+            )
+            .as_deref(),
+            Some("/v/t62/x.enc")
+        );
+        assert_eq!(upload_response_direct_path(br#"{"url":"x"}"#), None);
+        assert_eq!(upload_response_direct_path(br#"{"direct_path":""}"#), None);
+        assert_eq!(upload_response_direct_path(b"<html>"), None);
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn markdown_inline_markers_collapse_to_whatsapp_syntax() {
+        assert_eq!(markdown_to_whatsapp("**bold**"), "*bold*");
+        assert_eq!(markdown_to_whatsapp("__underscored__"), "_underscored_");
+        assert_eq!(markdown_to_whatsapp("~~gone~~"), "~gone~");
+        assert_eq!(
+            markdown_to_whatsapp("a **b** and ~~c~~ and __d__ end"),
+            "a *b* and ~c~ and _d_ end"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn markdown_headings_become_bold_lines() {
+        assert_eq!(markdown_to_whatsapp("# Title"), "*Title*");
+        assert_eq!(markdown_to_whatsapp("###### Deep"), "*Deep*");
+        // Seven hashes is not a heading, and neither is a bare `#tag`.
+        assert_eq!(markdown_to_whatsapp("####### Nope"), "####### Nope");
+        assert_eq!(markdown_to_whatsapp("#tag"), "#tag");
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn markdown_links_become_text_then_url() {
+        assert_eq!(
+            markdown_to_whatsapp("see [the docs](https://example.com/x) now"),
+            "see the docs: https://example.com/x now"
+        );
+        // A bare URL is left for WhatsApp to auto-link.
+        assert_eq!(
+            markdown_to_whatsapp("https://example.com/x"),
+            "https://example.com/x"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn whatsapp_native_constructs_pass_through() {
+        let native = "- first\n- second\n1. one\n2. two\n> quoted\n`inline code`";
+        assert_eq!(markdown_to_whatsapp(native), native);
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn already_whatsapp_styled_text_is_unchanged() {
+        let styled = "*bold* and _italic_ and ~struck~ and `code`";
+        assert_eq!(markdown_to_whatsapp(styled), styled);
+        assert_eq!(
+            markdown_to_whatsapp(&markdown_to_whatsapp("**bold** and __italic__")),
+            "*bold* and _italic_"
+        );
+    }
+
+    /// A rule has no counterpart in WhatsApp, so what survives is the
+    /// separation it stood for, written the same way however the source
+    /// spaced it, and never the marker itself.
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn a_thematic_break_leaves_the_separation_and_no_marker() {
+        for marker in ["---", "***", "___", "- - -", "  *****"] {
+            // After a blank line nothing is being underlined, so every marker
+            // is a break here, `---` included.
+            assert_eq!(
+                markdown_to_whatsapp(&format!("para\n\n{marker}\n\nnext")),
+                "para\n\nnext",
+                "`{marker}` does not add to the blank lines already there"
+            );
+            // At the start there is nothing to separate, and nothing above to
+            // underline either.
+            assert_eq!(markdown_to_whatsapp(&format!("{marker}\npara")), "para");
+        }
+
+        // Directly under a paragraph only the markers that cannot be a setext
+        // underline are breaks; `---` there is a heading, covered separately.
+        for marker in ["***", "___", "- - -", "  *****"] {
+            assert_eq!(
+                markdown_to_whatsapp(&format!("para\n{marker}\nnext")),
+                "para\n\nnext",
+                "`{marker}` separates without showing"
+            );
+            // At the end there is nothing left to separate.
+            assert_eq!(markdown_to_whatsapp(&format!("para\n{marker}")), "para");
+        }
+
+        // Four spaces is indented code, which this converter does not touch.
+        assert_eq!(markdown_to_whatsapp("para\n\n    ---"), "para\n\n    ---");
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn a_setext_underline_makes_the_line_above_it_a_heading() {
+        assert_eq!(markdown_to_whatsapp("Title\n---"), "*Title*");
+        assert_eq!(markdown_to_whatsapp("Title\n==="), "*Title*");
+        assert_eq!(markdown_to_whatsapp("Title\n-"), "*Title*");
+        // The whole line is bold already, as with `# **Title**`.
+        assert_eq!(markdown_to_whatsapp("**Title**\n---"), "*Title*");
+        assert_eq!(
+            markdown_to_whatsapp("Title\n---\nbody"),
+            "*Title*\nbody",
+            "the underline is consumed, not turned into a separator"
+        );
+    }
+
+    /// An underline underlines the whole paragraph, not the line above it.
+    /// `first\nsecond\n---` is one heading in CommonMark, and WhatsApp has
+    /// only one shape for a heading, so the soft line break becomes a space.
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn a_setext_heading_covers_every_line_of_its_paragraph() {
+        assert_eq!(markdown_to_whatsapp("first\nsecond\n---"), "*first second*");
+        assert_eq!(
+            markdown_to_whatsapp("first\nsecond\nthird\n==="),
+            "*first second third*"
+        );
+        // The heading sheds its own bold markers, as an ATX heading does.
+        assert_eq!(
+            markdown_to_whatsapp("**first**\nsecond\n---"),
+            "*first second*"
+        );
+        // Only the paragraph the underline belongs to: a blank line ends one.
+        assert_eq!(
+            markdown_to_whatsapp("before\n\nfirst\nsecond\n---"),
+            "before\n\n*first second*"
+        );
+        // And the run ends at the block above it, not before.
+        assert_eq!(
+            markdown_to_whatsapp("- item\nfirst\n---"),
+            "- item\nfirst",
+            "`first` continues the list item, so the rule underlines nothing \
+             and closes the list instead"
+        );
+    }
+
+    /// Four spaces or a tab is indented code, which this converter leaves
+    /// alone: it is not a paragraph, so the rule below it is a separator and
+    /// not an underline. But it cannot interrupt a paragraph already open,
+    /// where the same indentation is a lazy continuation line.
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn indented_code_is_not_underlined_but_does_not_break_a_paragraph() {
+        assert_eq!(
+            markdown_to_whatsapp("    code\n---\nnext"),
+            "    code\n\nnext"
+        );
+        assert_eq!(
+            markdown_to_whatsapp("\tcode\n---\nnext"),
+            "\tcode\n\nnext",
+            "a tab indents code the same way"
+        );
+        assert_eq!(
+            markdown_to_whatsapp("first\n    second\n---"),
+            "*first second*",
+            "inside a paragraph the indented line is a continuation, not code"
+        );
+    }
+
+    /// The ambiguous case: a rule under a list item underlines nothing.
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn a_rule_under_a_block_is_still_a_rule() {
+        assert_eq!(markdown_to_whatsapp("- item\n---\nnext"), "- item\n\nnext");
+        assert_eq!(
+            markdown_to_whatsapp("> quoted\n---\nnext"),
+            "> quoted\n\nnext"
+        );
+        assert_eq!(markdown_to_whatsapp("1. one\n---\nnext"), "1. one\n\nnext");
+        assert_eq!(
+            markdown_to_whatsapp("## Title\n---\nnext"),
+            "*Title*\n\nnext",
+            "a heading is already a heading and is not underlined again"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn rules_and_underlines_inside_a_fence_are_untouched() {
+        let fenced = "```\n---\n***\nTitle\n===\n```";
+        assert_eq!(markdown_to_whatsapp(fenced), fenced);
+    }
+
+    /// The cases this converter has to get wrong-proof: the same three lines
+    /// mean different things depending on what sits above them.
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn the_same_rule_reads_differently_by_position() {
+        for (source, want, why) in [
+            (
+                "Title\n---\nbody",
+                "*Title*\nbody",
+                "under a paragraph: heading",
+            ),
+            (
+                "Title\n\n---\nbody",
+                "Title\n\nbody",
+                "after a blank line the paragraph has closed: break, and the \
+                 line above stays plain",
+            ),
+            (
+                "> quoted\n---\nbody",
+                "> quoted\n\nbody",
+                "under a quote: break",
+            ),
+            (
+                "    code\n---\nbody",
+                "    code\n\nbody",
+                "under indented code: break",
+            ),
+            (
+                "```\nTitle\n---\n```",
+                "```\nTitle\n---\n```",
+                "inside a fence: nothing",
+            ),
+        ] {
+            assert_eq!(markdown_to_whatsapp(source), want, "{why}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn converting_twice_changes_nothing_more() {
+        for source in [
+            "para\n---\nnext",
+            "Title\n===\n\nbody\n***\nmore",
+            "- item\n---",
+            "```\n---\n```",
+        ] {
+            let once = markdown_to_whatsapp(source);
+            assert_eq!(markdown_to_whatsapp(&once), once, "`{source}`");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn leading_list_marker_is_not_read_as_bold() {
+        assert_eq!(markdown_to_whatsapp("* item one"), "* item one");
+        assert_eq!(
+            markdown_to_whatsapp("* item one\n* item two"),
+            "* item one\n* item two"
+        );
+        assert_eq!(markdown_to_whatsapp("* **hot** item"), "* *hot* item");
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn code_fences_keep_their_contents_and_lose_the_language_tag() {
+        assert_eq!(
+            markdown_to_whatsapp("```rust\nlet x = **y**;\n```"),
+            "```\nlet x = **y**;\n```"
+        );
+        assert_eq!(
+            markdown_to_whatsapp("```\n# not a heading\n[a](b)\n```"),
+            "```\n# not a heading\n[a](b)\n```"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn mixed_hebrew_and_english_gains_no_direction_marks() {
+        let input = "## סיכום Summary\n**חשוב**: ראה [the docs](https://example.com) עכשיו";
+        let rendered = markdown_to_whatsapp(input);
+        assert_eq!(
+            rendered,
+            "*סיכום Summary*\n*חשוב*: ראה the docs: https://example.com עכשיו"
+        );
+        assert!(!rendered.contains('\u{200f}'));
+        assert!(!rendered.contains('\u{200e}'));
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn multi_line_message_converts_heading_list_and_bold() {
+        let input = "# Report\n\nThe **build** is green.\n\n- run `cargo test`\n- read [the log](https://ci.example.com/1)\n";
+        assert_eq!(
+            markdown_to_whatsapp(input),
+            "*Report*\n\nThe *build* is green.\n\n- run `cargo test`\n- read the log: https://ci.example.com/1\n"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn link_destination_boundaries_follow_commonmark() {
+        // An angle-bracket destination may contain spaces.
+        assert_eq!(
+            markdown_to_whatsapp("[docs](<https://example.test/a b>)"),
+            "docs: https://example.test/a b"
+        );
+        // An escaped parenthesis belongs to the destination.
+        assert_eq!(
+            markdown_to_whatsapp("[docs](https://example.test/a\\)b)"),
+            "docs: https://example.test/a)b"
+        );
+        assert_eq!(
+            markdown_to_whatsapp("[docs](<https://example.test/a\\>b>)"),
+            "docs: https://example.test/a>b"
+        );
+        // A title in any of its three forms is dropped, not sent as URL.
+        assert_eq!(
+            markdown_to_whatsapp("[docs](https://example.test/x \"Title\")"),
+            "docs: https://example.test/x"
+        );
+        assert_eq!(
+            markdown_to_whatsapp("[docs](https://example.test/x 'Title')"),
+            "docs: https://example.test/x"
+        );
+        assert_eq!(
+            markdown_to_whatsapp("[docs](https://example.test/x (Title))"),
+            "docs: https://example.test/x"
+        );
+        // Not a CommonMark link: an unclosed angle bracket or a bare
+        // destination with a space stays literal.
+        assert_eq!(
+            markdown_to_whatsapp("[docs](<https://example.test/a b)"),
+            "[docs](<https://example.test/a b)"
+        );
+        assert_eq!(
+            markdown_to_whatsapp("[docs](https://example.test/a b)"),
+            "[docs](https://example.test/a b)"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn pdftoppm_renders_page_one_at_the_requested_size() {
+        let path = Path::new("/tmp/example.pdf");
+        let inline = pdftoppm_args(path, DOCUMENT_PREVIEW_INLINE_SIDE, true);
+        let upload = pdftoppm_args(path, DOCUMENT_PREVIEW_UPLOAD_SIDE, false);
+        let as_strs = |args: &[std::ffi::OsString]| {
+            args.iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let inline = as_strs(&inline);
+        let upload = as_strs(&upload);
+        for args in [&inline, &upload] {
+            assert_eq!(&args[..4], ["-f", "1", "-l", "1"]);
+            assert_eq!(args.last().map(String::as_str), Some("/tmp/example.pdf"));
+        }
+        assert!(inline.contains(&"96".to_string()));
+        assert!(inline.contains(&"quality=70,progressive=y".to_string()));
+        assert!(upload.contains(&"480".to_string()));
+        assert!(upload.contains(&"quality=75".to_string()));
+    }
+
+    #[tokio::test]
+    #[cfg(all(feature = "whatsapp-web", unix))]
+    async fn preview_tool_failures_are_reported_not_raised() {
+        let short = std::time::Duration::from_millis(200);
+
+        let missing = run_preview_tool("zeroclaw-no-such-preview-tool", &[], short)
+            .await
+            .expect_err("a missing tool is an error value");
+        assert!(missing.contains("could not start"), "{missing}");
+
+        let failed = run_preview_tool("false", &[], short)
+            .await
+            .expect_err("a non-zero exit is an error value");
+        assert!(failed.contains("exited"), "{failed}");
+
+        let started = std::time::Instant::now();
+        let slow = run_preview_tool("sleep", &["5".into()], short)
+            .await
+            .expect_err("a slow tool is cut off");
+        assert!(slow.contains("timed out"), "{slow}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "whatsapp-web")]
+    async fn preview_of_an_unreadable_pdf_is_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("broken.pdf");
+        std::fs::write(&path, b"not a pdf").expect("write");
+        assert_eq!(render_pdf_preview(&path).await, RenderedPreview::default());
+    }
+
+    /// Runs only where poppler-utils is installed; elsewhere there is nothing
+    /// to render with and the other tests cover the fallback.
+    #[tokio::test]
+    #[cfg(feature = "whatsapp-web")]
+    async fn preview_renders_the_first_page_when_poppler_is_installed() {
+        if !(tool_on_path("pdftoppm") && tool_on_path("pdfinfo")) {
+            eprintln!("skipping: pdftoppm/pdfinfo not on PATH");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("example-spec-sheet.pdf");
+        std::fs::write(&path, three_page_pdf()).expect("write");
+
+        let preview = render_pdf_preview(&path).await;
+        assert_eq!(preview.page_count, Some(3));
+        for (thumbnail, side) in [
+            (preview.inline, DOCUMENT_PREVIEW_INLINE_SIDE),
+            (preview.upload, DOCUMENT_PREVIEW_UPLOAD_SIDE),
+        ] {
+            let thumbnail = thumbnail.expect("page 1 is rendered");
+            assert_eq!(thumbnail.width.max(thumbnail.height), side);
+            assert!(
+                thumbnail.width < thumbnail.height,
+                "letter pages are portrait"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn bare_url_bytes_survive_unchanged() {
+        let url = "https://example.test/a__b__c";
+        assert_eq!(markdown_to_whatsapp(url), url);
+        assert_eq!(
+            markdown_to_whatsapp("see https://example.test/a__b__c now"),
+            "see https://example.test/a__b__c now"
+        );
+        // Trailing punctuation and an unbalanced `)` belong to the sentence,
+        // not the URL, so the markers after a URL still convert.
+        assert_eq!(
+            markdown_to_whatsapp("(see https://example.test/x_(y)_z). **ok**"),
+            "(see https://example.test/x_(y)_z). *ok*"
+        );
+        assert_eq!(
+            markdown_to_whatsapp("**https://example.test/a~~b~~c**"),
+            "*https://example.test/a~~b~~c*"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn only_enabled_pdf_documents_get_a_preview() {
+        assert!(wants_document_preview(
+            true,
+            WhatsAppMediaKind::Document,
+            "application/pdf"
+        ));
+        assert!(!wants_document_preview(
+            false,
+            WhatsAppMediaKind::Document,
+            "application/pdf"
+        ));
+        assert!(!wants_document_preview(
+            true,
+            WhatsAppMediaKind::Document,
+            "application/msword"
+        ));
+        assert!(!wants_document_preview(
+            true,
+            WhatsAppMediaKind::Image,
+            "application/pdf"
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn link_destination_keeps_balanced_parentheses() {
+        assert_eq!(
+            markdown_to_whatsapp("[docs](https://example.test/a_(b)/c)"),
+            "docs: https://example.test/a_(b)/c"
+        );
+        assert_eq!(
+            markdown_to_whatsapp("[docs](https://example.test/a__b \"title\") tail"),
+            "docs: https://example.test/a__b tail"
+        );
+        // An unbalanced destination is not a link, and the URL still passes whole.
+        assert_eq!(
+            markdown_to_whatsapp("[docs](https://example.test/a_(b"),
+            "[docs](https://example.test/a_(b"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn channel_takes_document_thumbnails_from_config() {
+        for enabled in [false, true] {
+            let cfg = zeroclaw_config::schema::WhatsAppConfig {
+                enabled: true,
+                session_path: Some("/tmp/test-whatsapp.db".into()),
+                document_thumbnails: enabled,
+                ..Default::default()
+            };
+            let ch = WhatsAppWebChannel::new(&cfg, "alias", Arc::new(Vec::new), Arc::new(Vec::new));
+            assert_eq!(ch.document_thumbnails, enabled);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn code_span_closes_only_on_a_matching_backtick_run() {
+        assert_eq!(markdown_to_whatsapp("``a **b**``"), "``a **b**``");
+        assert_eq!(
+            markdown_to_whatsapp("``has ` inside`` and **bold**"),
+            "``has ` inside`` and *bold*"
+        );
+        // An unmatched run is literal text and does not swallow the line.
+        assert_eq!(markdown_to_whatsapp("``open **bold**"), "``open *bold*");
+        assert_eq!(markdown_to_whatsapp("```mono __x__```"), "```mono __x__```");
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn longer_fence_encloses_a_triple_backtick_example() {
+        let input = "````\n```rust\nlet x = **y**;\n```\n[a](b)\n````\n**after**";
+        assert_eq!(
+            markdown_to_whatsapp(input),
+            "````\n```rust\nlet x = **y**;\n```\n[a](b)\n````\n*after*"
+        );
+        // A fence line carrying an info string never closes a block.
+        assert_eq!(
+            markdown_to_whatsapp("```\n```rust\n**x**\n```\n**y**"),
+            "```\n```rust\n**x**\n```\n*y*"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn bold_heading_is_wrapped_once_and_stays_put() {
+        assert_eq!(markdown_to_whatsapp("# **Title**"), "*Title*");
+        assert_eq!(
+            markdown_to_whatsapp(&markdown_to_whatsapp("# **Title**")),
+            "*Title*"
+        );
+        // Bold inside a heading is redundant: the whole line is already bold.
+        assert_eq!(markdown_to_whatsapp("## Plain **part**"), "*Plain part*");
+        assert_eq!(markdown_to_whatsapp("## `**` and __u__"), "*`**` and _u_*");
     }
 }

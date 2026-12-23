@@ -329,7 +329,11 @@ fn gateway_path_prefix_accepts_none() {
 #[test]
 fn security_config_defaults() {
     let sec = SecurityConfig::default();
-    assert!(sec.audit.enabled, "audit should be enabled by default");
+    assert!(
+        sec.audit.enabled,
+        "audit should default to enabled: it carries the certificate issuance \
+         and renewal trail, which a default of false would silently drop"
+    );
     // V3: sandbox/resource limits live on risk_profiles entries, not SecurityConfig.
     let profile = RiskProfileConfig::default();
     assert!(
@@ -586,7 +590,6 @@ allowed_users = ["@user:example.com"]
 
 #[test]
 fn config_toplevel_cli_section_with_whatsapp_parses() {
-    // Exact config from
     let toml_str = r#"
 [cli]
 
