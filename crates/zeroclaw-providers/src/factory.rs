@@ -195,6 +195,15 @@ impl<T: CompatFamilySpec> FamilyProviderFactory for T {
         let mut b = self.build_compat(alias, key, api_url);
         if let Some(profile) = profile {
             b = b.router_profile(profile);
+            // fork(#84): only a key that came from the environment follows the rotation
+            // file; an explicit alias `api_key` does not.
+            let env_key = std::env::var("OPENCODE_GO_API_KEY").ok();
+            if key.is_some()
+                && (key == crate::credential_from_file_env("OPENCODE_GO_API_KEY_FILE").as_deref()
+                    || key == env_key.as_deref().map(str::trim))
+            {
+                b = b.credential_file_env("OPENCODE_GO_API_KEY_FILE");
+            }
         }
         Ok(apply_compat_options(b, opts))
     }

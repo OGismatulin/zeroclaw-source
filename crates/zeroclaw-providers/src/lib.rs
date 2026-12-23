@@ -1367,8 +1367,9 @@ fn provider_env_candidates(name: &str) -> &'static [&'static str] {
 /// fork patch #35: read a credential from the file named by `<CAND>_FILE`.
 ///
 /// Enables hot key rotation: the daemon's own `std::env` cannot be changed from
-/// the outside, but a file on the volume can, and every live path rebuilds its
-/// provider per request (webhook override, delegate spawn, cron job).
+/// the outside, but a file on the volume can. Providers built afterwards read it
+/// (webhook override, delegate spawn, cron job); Chat Completions providers also
+/// reread it per request (fork(#84)).
 ///
 /// A missing file is the normal pre-rollout state and the documented rollback,
 /// so it stays silent. A file that exists but cannot be read is a real fault and
@@ -6222,6 +6223,87 @@ mod tests {
         assert!(
             result.is_ok(),
             "a deep acyclic chain must be depth-capped, never overflow or abort the build"
+        );
+    }
+
+    /// Two chat turns against a mock upstream with the key file (re)written in between.
+    /// Without a file at boot the key comes from `OPENCODE_GO_API_KEY`.
+    fn auth_headers_across_rotation(api_key: Option<&str>, file_at_boot: bool) -> Vec<String> {
+        use axum::{Json, Router, http::HeaderMap, routing::post};
+
+        let _env_lock = env_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("go_api_key");
+        if file_at_boot {
+            std::fs::write(&path, "key-a\n").expect("write");
+        }
+        let _file = EnvGuard::set("OPENCODE_GO_API_KEY_FILE", Some(path.to_str().unwrap()));
+        let _go = EnvGuard::set("OPENCODE_GO_API_KEY", (!file_at_boot).then_some("key-a"));
+        let _opencode = EnvGuard::set("OPENCODE_API_KEY", None);
+        let _zeroclaw = EnvGuard::set("ZEROCLAW_API_KEY", None);
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&seen);
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |headers: HeaderMap| {
+                let sink = std::sync::Arc::clone(&sink);
+                async move {
+                    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+                    sink.lock()
+                        .unwrap()
+                        .push(auth.unwrap_or_default().to_string());
+                    Json(serde_json::json!({
+                        "choices": [{"message": {"role": "assistant", "content": "ok"}}]
+                    }))
+                }
+            }),
+        );
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = ::zeroclaw_spawn::spawn!(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let provider = create_model_provider_with_url("opencode-go", api_key, Some(&url))
+                .expect("provider");
+            provider
+                .chat_with_system(None, "ping", "m", None)
+                .await
+                .expect("first turn");
+            std::fs::write(&path, "key-b\n").expect("rotate");
+            provider
+                .chat_with_system(None, "ping", "m", None)
+                .await
+                .expect("second turn");
+            server.abort();
+        });
+        seen.lock().unwrap().clone()
+    }
+
+    // fork(#84): the boot chain outlives a key rotation.
+    #[test]
+    fn go_key_rotation_reaches_a_live_provider() {
+        assert_eq!(
+            auth_headers_across_rotation(None, true),
+            ["Bearer key-a", "Bearer key-b"]
+        );
+    }
+
+    #[test]
+    fn go_key_file_written_after_boot_reaches_a_live_provider() {
+        assert_eq!(
+            auth_headers_across_rotation(None, false),
+            ["Bearer key-a", "Bearer key-b"]
+        );
+    }
+
+    #[test]
+    fn explicit_api_key_is_not_replaced_by_the_key_file() {
+        assert_eq!(
+            auth_headers_across_rotation(Some("alias-key"), true),
+            ["Bearer alias-key", "Bearer alias-key"]
         );
     }
 }

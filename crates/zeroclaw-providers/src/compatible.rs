@@ -39,6 +39,8 @@ pub struct OpenAiCompatibleModelProvider {
     pub base_url: String,
     canonical_base_url: Option<&'static str>,
     pub credential: Option<String>,
+    /// Env var naming a key file that is reread on every request.
+    credential_file_env: Option<&'static str>,
     auth_service: Option<AuthService>,
     auth_model_provider: Option<String>,
     auth_profile_override: Option<String>,
@@ -369,6 +371,7 @@ pub struct OpenAiCompatibleBuilder {
     base_url: Option<String>,
     canonical_base_url: Option<&'static str>,
     credential: Option<String>,
+    credential_file_env: Option<&'static str>,
     auth_style: Option<AuthStyle>,
     supports_vision: bool,
     tool_result_image_policy: ToolResultImagePolicy,
@@ -436,6 +439,11 @@ impl OpenAiCompatibleBuilder {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(ToString::to_string);
+        self
+    }
+
+    pub(crate) fn credential_file_env(mut self, var: &'static str) -> Self {
+        self.credential_file_env = Some(var);
         self
     }
 
@@ -649,6 +657,7 @@ impl OpenAiCompatibleBuilder {
             base_url,
             canonical_base_url: self.canonical_base_url,
             credential: self.credential,
+            credential_file_env: self.credential_file_env,
             auth_service: self.auth_service,
             auth_model_provider: self.auth_model_provider,
             auth_profile_override: self.auth_profile_override,
@@ -691,6 +700,7 @@ impl OpenAiCompatibleModelProvider {
             base_url: None,
             canonical_base_url: None,
             credential: None,
+            credential_file_env: None,
             auth_style: None,
             supports_vision: false,
             tool_result_image_policy: ToolResultImagePolicy::default(),
@@ -1000,6 +1010,12 @@ impl OpenAiCompatibleModelProvider {
     }
 
     async fn resolve_credential(&self) -> anyhow::Result<Option<String>> {
+        // fork(#84): a hot rotation must reach long-lived provider chains.
+        if let Some(var) = self.credential_file_env
+            && let Some(key) = crate::credential_from_file_env(var)
+        {
+            return Ok(Some(key));
+        }
         if self
             .credential
             .as_deref()
