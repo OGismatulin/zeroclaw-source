@@ -1059,7 +1059,7 @@ async fn delegate_span_records_target_runtime_profile_and_redacts_secrets() {
             "agentic",
             &agent_cfg,
             "openai.codex_luna",
-            "gpt-6-luna",
+            "gpt-6-luna-span-probe",
             &provider,
             &format!("Task containing {secret}"),
             None,
@@ -1072,7 +1072,10 @@ async fn delegate_span_records_target_runtime_profile_and_redacts_secrets() {
     let events: Vec<serde_json::Value> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
     let maintenance = events
         .iter()
-        .find(|ev| ev["message"] == "delegate_context_maintenance")
+        .find(|ev| {
+            ev["message"] == "delegate_context_maintenance"
+                && ev["attributes"]["model"] == "gpt-6-luna-span-probe"
+        })
         .expect("delegate_context_maintenance event emitted");
     assert_eq!(
         maintenance["zeroclaw"]["runtime_profile"], "jira_research",

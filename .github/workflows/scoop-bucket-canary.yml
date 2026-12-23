@@ -34,6 +34,8 @@ permissions:
 jobs:
   latest-release:
     name: Resolve Current Release
+    # fork has no releases or package channels
+    if: github.repository == 'zeroclaw-labs/zeroclaw'
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}

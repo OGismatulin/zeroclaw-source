@@ -814,11 +814,14 @@ fn scoop_credential_canary_fails_closed_without_weakening_generic_dry_runs() {
         "the Scoop canary must stay manually dispatchable for credential rotation proof"
     );
     let canary_resolve_job = yaml_block(&canary_workflow, "  latest-release:\n");
-    assert!(
-        !canary_resolve_job.lines().any(|line| {
-            line.starts_with("    if:") || line.starts_with("    continue-on-error:")
-        }),
-        "the Scoop canary tag resolver must run and fail closed on every scheduled invocation"
+    let resolve_guards = canary_resolve_job
+        .lines()
+        .filter(|line| line.starts_with("    if:") || line.starts_with("    continue-on-error:"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        resolve_guards,
+        ["    if: github.repository == 'zeroclaw-labs/zeroclaw'"],
+        "the Scoop canary tag resolver may only be skipped outside the upstream repository"
     );
     let canary_job = yaml_block(&canary_workflow, "  rehearse:\n");
     assert!(
