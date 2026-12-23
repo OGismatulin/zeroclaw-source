@@ -40,6 +40,8 @@ UNAVAILABLE = (
 )
 CHAT_READ_PAGE_SIZE = 25
 CHAT_READ_MAX_PAGES = 10
+CHAT_READ_MAX_CHAT_PAGES = 5
+PREVIEW_LIMIT = 280
 CHAT_READ_SEARCH_START_SECS = 15
 BAD_DATE = (
     "afterDateTime and beforeDateTime must be ISO 8601 date-times with a zone, for "
@@ -56,8 +58,9 @@ LOCAL_NOTES: dict[str, str] = {
         "ZeroClaw: to read a chat or DM for a period call m365__teams_read_chat instead "
         "of composing a URI. teams:///chats/{chatId}/messages returns at most 50 "
         "messages ordered by last update; a final item with truncated: true means "
-        "older and some recent messages are missing. A channel reply has no URI of its "
-        "own: .../messages/{replyId} fails with NOT_FOUND and "
+        "older and some recent messages are missing, its nextUri is the next page. "
+        "To export a chat to a file run skills/m365/scripts/teams_export.py. A channel "
+        "reply has no URI of its own: .../messages/{replyId} fails with NOT_FOUND and "
         ".../messages/{parentId}/replies/{replyId} silently returns the parent. Read "
         "replies with m365__teams_list_channel_messages and parentMessageId."
     ),
@@ -118,21 +121,22 @@ CHAT_READ_TOOL: dict[str, Any] = {
         "Read the messages of one Teams chat (1:1, group or meeting) for a period, with "
         "a coverage status computed by code. Use it whenever the user asks what was "
         "written in a known chat or DM or asks for all messages of a period. It reads "
-        "the chat directly and, when the chat is longer than one page, adds "
-        "chat_message_search hits for the period that belong to this chat. status "
-        "complete: every message of the chat in the period is listed. status partial: "
-        "the chat is longer than one page and the search index can miss messages: tell "
-        "the user which period was read and that the list may be incomplete, never "
-        "that a message does not exist. chatId comes from m365__teams_list_chats or "
-        "the chatId of a search result. Texts are previews: read a full message with "
-        "m365__read_resource on its uri."
+        "the chat page by page until the period is covered. status complete: every "
+        "message of the chat in the period is listed. status partial: some messages of "
+        "the period may be missing (see reasons): tell the user which period was read "
+        "and that the list may be incomplete, never that a message does not exist; a "
+        "shorter period may fit. chatId comes from m365__teams_list_chats or "
+        "the chatId of a search result. Texts are previews: textTruncated: true means the text "
+        "is cut, read the full message with m365__read_resource on its uri; hasImage: "
+        "true means the message has a picture, a full read does not show it. To export "
+        "a chat to a file do not retype it: run skills/m365/scripts/teams_export.py."
     ),
     "inputSchema": {
         "type": "object",
         "properties": {
             "chatId": {"type": "string", "minLength": 1, "maxLength": 512},
             "afterDateTime": {**_DATE_SCHEMA, "description": _DATE_SCHEMA["description"]
-                              + " Messages sent at or after it. Needed to search a long "
+                              + " Messages sent at or after it. Needed to read a long "
                               "chat beyond its first page."},
             "beforeDateTime": {**_DATE_SCHEMA, "description": _DATE_SCHEMA["description"]
                                + " Messages sent before it."},
@@ -302,6 +306,10 @@ def _message(item: Mapping[str, Any], source: str) -> dict[str, Any]:
     out = {"id": str(item["id"]), "createdDateTime": item["createdDateTime"],
            "from": sender, "text": item.get("bodyPreview") or item.get("summary") or "",
            "uri": item.get("uri"), "source": source}
+    if len(out["text"]) >= PREVIEW_LIMIT:
+        out["textTruncated"] = True
+    if "<img" in out["text"]:
+        out["hasImage"] = True
     if email:
         out["email"] = email
     web_url = item.get("webUrl")
@@ -380,6 +388,40 @@ def _search_chat(key: str, chat_id: str, after: datetime.datetime,
         offset = next_offset
 
 
+def _covers(key: str, uri: str, items: list[dict[str, Any]], after: datetime.datetime,
+            rid: object) -> bool:
+    """Whether the pages read so far hold every message sent at or after `after`.
+
+    Pages go by last update, newest first, and an update is never earlier than sending:
+    once the last item was updated before the period, nothing older can belong to it.
+    The list has no update time, so the last item is read on its own.
+    """
+    last = next((i for i in reversed(items) if "id" in i), None)
+    sent = _sent(last) if last else None
+    if last is None or sent is None or sent >= after:
+        return False
+    full = _call_upstream(key, "read_resource", {
+        "uri": f"{uri}/{urllib.parse.quote(str(last['id']), safe='')}"}, rid)
+    read = [] if full.get("isError") else _items(full)[0]
+    try:
+        updated = _moment(read[0].get("lastModifiedDateTime")) if read else None
+    except (ValueError, OverflowError):
+        return False
+    return updated is not None and str(read[0].get("id")) == str(last["id"]) and updated < after
+
+
+def _chat_tail(items: list[dict[str, Any]], uri: str) -> tuple[bool, str | None]:
+    """(the chat has older messages, URI of the next page) from the page's last item."""
+    for item in items:
+        if "id" not in item and "createdDateTime" not in item \
+                and item.get("truncated") not in (None, False):
+            following = item.get("nextUri")
+            # The URI comes from outside: follow it only inside this chat.
+            ok = isinstance(following, str) and following.startswith(uri + "?")
+            return True, following if ok else None
+    return False, None
+
+
 def _read_chat(key: str, args: object, rid: object) -> dict[str, Any]:
     started = time.monotonic()
     if not isinstance(args, Mapping):
@@ -400,12 +442,38 @@ def _read_chat(key: str, args: object, rid: object) -> dict[str, Any]:
     if isinstance(page, dict) and page.get("isError"):
         return page
     items, unreadable = _items(page)
+    truncated, next_uri = _chat_tail(items, uri)
+    paged = next_uri is not None
+    pages = 1
+    covered = not truncated
+    stopped = None
+    while after is not None and not covered and next_uri is not None:
+        if time.monotonic() - started >= CHAT_READ_SEARCH_START_SECS:
+            stopped = "chat_pages_time_budget"
+            break
+        if _covers(key, uri, items, after, rid):
+            covered = True
+            break
+        if pages >= CHAT_READ_MAX_CHAT_PAGES:
+            stopped = "chat_pages_limit"
+            break
+        if time.monotonic() - started >= CHAT_READ_SEARCH_START_SECS:
+            stopped = "chat_pages_time_budget"
+            break
+        page = _call_upstream(key, "read_resource", {"uri": next_uri}, rid)
+        if page.get("isError"):
+            stopped = "chat_next_page_error"
+            break
+        more, bad = _items(page)
+        pages += 1
+        unreadable += bad
+        items += more
+        truncated, next_uri = _chat_tail(more, uri)
+        covered = bool(more) and not truncated
     found: Found = {}
-    truncated = False
     system = unparsed = 0
     for item in items:
         if "id" not in item and "createdDateTime" not in item:
-            truncated = truncated or item.get("truncated") not in (None, False)
             continue
         if item.get("messageType") not in (None, "message"):
             system += 1
@@ -418,10 +486,12 @@ def _read_chat(key: str, args: object, rid: object) -> dict[str, Any]:
     page_order = sorted(found.values(), key=lambda pair: pair[0])
     reasons: list[str] = []
     search = None
-    if truncated:
+    if not covered:
         reasons.append("chat_has_more_than_one_page")
         if after is None:
             reasons.append("no_afterDateTime")
+        elif paged:
+            reasons.append(stopped or "chat_next_page_missing")
         else:
             search = _search_chat(key, chat_id, after, before, rid, started, found)
             if search["stopped"]:
@@ -435,7 +505,7 @@ def _read_chat(key: str, args: object, rid: object) -> dict[str, Any]:
                 if (after is None or sent >= after) and (before is None or sent < before)]
     status = "partial" if reasons else "complete"
     note = (
-        "The whole chat fits in one page: every message of the period is listed."
+        "Every message of the chat in the period is listed."
         if status == "complete" else
         "The list may be incomplete (see reasons): tell the user which period was read "
         "and that some messages may be missing, never that a message does not exist."
@@ -446,7 +516,7 @@ def _read_chat(key: str, args: object, rid: object) -> dict[str, Any]:
         "before": _iso(before, up=True) if before else None,
         "status": status,
         "reasons": reasons,
-        "chat_page": {"messages": len(page_order), "truncated": truncated,
+        "chat_page": {"messages": len(page_order), "pages": pages, "truncated": truncated,
                       "oldest": page_order[0][1]["createdDateTime"] if page_order else None,
                       "newest": page_order[-1][1]["createdDateTime"] if page_order else None},
         "search": search,
