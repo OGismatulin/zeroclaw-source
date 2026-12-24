@@ -646,7 +646,7 @@ allowed_tools = [
     "lalafo-db__query_file", "lalafo-db__databases", "lalafo-db__ch_query", "lalafo-db__ch_databases",
     "lalafo-db__ch_tables", "lalafo-db__query_to_file", "lalafo-db__ch_query_to_file", "lalafo-db__health",
     "graylog__health", "graylog__count", "graylog__search", "graylog__by_request_id",
-    "graylog__by_user", "graylog__search_to_file",
+    "graylog__by_user", "graylog__search_to_file", "graylog__aggregate",
     # m365: read-only Microsoft 365 (spec 2026-09-25 §4.3) + own login tools.
     "m365__login_start", "m365__login_status", "m365__teams_read_chat",
     "m365__read_resource",

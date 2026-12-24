@@ -20,7 +20,8 @@ import tempfile
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -1609,18 +1610,25 @@ async def tool_count(
             }
         )
     data = response.json()
+    total = data.get("total_results") if isinstance(data, dict) else None
+    if type(total) is not int:  # no number is not zero messages
+        _audit_tool(
+            "count", started, status="error",
+            error_code="graylog_bad_reply", query=query, range=range, user_id=_user_id,
+        )
+        return json.dumps({"error": "graylog_bad_reply"})
     _audit_tool(
         "count",
         started,
         status="ok",
-        row_count=data.get("total_results", 0),
+        row_count=total,
         query=query,
         range=range,
         user_id=_user_id,
     )
     return json.dumps(
         {
-            "total_results": data.get("total_results", 0),
+            "total_results": total,
             "time_range": data.get("time_range"),
         }
     )
@@ -1976,6 +1984,8 @@ async def _stream_csv_to_tempfile(
                 "Check /health for ms_session.status; re-bootstrap via "
                 "scripts/extract_ms_cookies.py + make graylog-set-ms-cookies if needed."
             )
+        if response.status_code != 200:
+            raise OSError(f"graylog_http_{response.status_code}")
         with tmp.open("wb") as fh:
             async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
                 if time.monotonic() - start > timeout_s:
@@ -1986,7 +1996,20 @@ async def _stream_csv_to_tempfile(
                 if bytes_written > max_bytes:
                     truncated = True
                     raise OSError(f"export exceeded {max_bytes} bytes")
+    if not bytes_written and ct.startswith("text/csv"):
+        # Graylog sends no header when nothing matched: spell the proven zero out.
+        tmp.write_text(params["fields"] + "\n")
+    elif not _has_requested_column(tmp, params["fields"]):
+        tmp.unlink(missing_ok=True)
+        raise OSError("graylog_bad_csv")
     return tmp, truncated
+
+
+def _has_requested_column(path: Path, fields: str) -> bool:
+    """An error body is not an export: its first line names none of the asked fields."""
+    with path.open(newline="", encoding="utf-8-sig", errors="replace") as fh:
+        header = next(csv_module.reader([fh.readline(10_000)]), [])
+    return not set(header).isdisjoint(fields.split(","))
 
 
 def _convert_csv_to_target(
@@ -2249,6 +2272,100 @@ async def tool_search_to_file(
         return json.dumps({"error": "conversion_failed", "detail": str(e)})
 
 
+_AGGREGATE_FIELDS = frozenset({"facility", "category", "status_code", "level", "source"})
+_AGGREGATE_MAX_LIMIT = 100  # buckets per field: the query runs on shared production Graylog
+_EMPTY_BUCKET = "(Empty Value)"  # Graylog's label for messages without the field
+
+
+def _aggregate_rows(response: httpx.Response, width: int) -> list[list] | None:
+    """Bucket values and a count per row; None when the reply has no usable numbers."""
+    try:
+        rows = response.json()["datarows"]
+        if not all(len(r) == width + 1 and type(r[-1]) in (int, float) for r in rows):
+            return None
+        return [[None if v == _EMPTY_BUCKET else v for v in r[:-1]] + [int(r[-1])]
+                for r in rows]
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+async def tool_aggregate(
+    query: str,
+    workspace: str,
+    out_name: str,
+    day: str,
+    group_by: str = "facility,category",
+    limit: int = _AGGREGATE_MAX_LIMIT,
+    timeout_secs: int = 60,
+    _user_id: int | str | None = None,
+) -> str:
+    """Count one UTC day inside Graylog, grouped by fields. Rows go to a file."""
+    started = time.monotonic()
+
+    def fail(code: str, **extra: Any) -> str:
+        _audit_tool("aggregate", started, status="error", error_code=code,
+                    query=query, day=day, user_id=_user_id)
+        return json.dumps({"error": code, **extra})
+
+    fields = [f.strip() for f in group_by.split(",")]
+    if not _AGGREGATE_FIELDS.issuperset(fields):
+        return fail("invalid_group_by")
+    try:
+        first = datetime.strptime(day, "%Y-%m-%d")
+        day = f"{first:%Y-%m-%d}"
+    except ValueError as e:
+        return fail("invalid_day", detail=str(e))
+    try:
+        out_path = _resolve_upload_path(workspace, out_name, "json")
+    except ValueError as e:
+        return fail("invalid_out_name_or_workspace", detail=str(e))
+    _purge_old_dumps(out_path.parent)
+    size = max(1, min(int(limit), _AGGREGATE_MAX_LIMIT))
+    bounds = [f"{d:%Y-%m-%d}T00:00:00.000Z" for d in (first, first + timedelta(days=1))]
+    try:
+        response = await _call_graylog(
+            "POST", "/api/search/aggregate", auth=get_auth(),
+            json_body={
+                "query": query,
+                "timerange": {"type": "absolute", "from": bounds[0], "to": bounds[1]},
+                "group_by": [{"field": f, "limit": size} for f in fields],
+                "metrics": [{"function": "count"}],
+            },
+            timeout=min(int(timeout_secs), EXPORT_HARD_TIMEOUT_S),
+        )
+    except SessionExpired:
+        return fail("graylog_session_expired", tool="aggregate")
+    except httpx.HTTPError as e:
+        return fail("graylog_request_failed", detail=type(e).__name__)
+    if response.status_code != 200:
+        return fail(f"graylog_http_{response.status_code}", body=response.text[:500])
+    rows = _aggregate_rows(response, len(fields))
+    if rows is None:
+        return fail("graylog_bad_reply")
+    # A field that filled its limit may have lost buckets, and their counts with them.
+    prefixes = {tuple(r[:n]) for r in rows for n in range(1, len(fields) + 1)}
+    truncated = max(Counter(p[:-1] for p in prefixes).values(), default=0) >= size
+    meta = {
+        "query": query, "day": day, "group_by": group_by, "limit": size,
+        "row_count": len(rows), "truncated": truncated,
+        "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "duration_ms": int((time.monotonic() - started) * 1000),
+    }
+    try:
+        out_path.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+        Path(f"{out_path}.meta.json").write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError as e:
+        return fail("write_failed", detail=type(e).__name__)
+    _audit_tool("aggregate", started, status="ok", query=query, day=day,
+                row_count=len(rows), truncated=truncated, user_id=_user_id)
+    return json.dumps({
+        "path": str(out_path.relative_to(Path(workspace).resolve())),
+        "rows": len(rows), "total": sum(r[-1] for r in rows),
+        "truncated": truncated, "day": day,
+    })
+
+
 # --- MCP JSON-RPC dispatch (Task 6) ---
 
 # IMPORTANT: TOOLS keys are BARE tool names (no `graylog__` prefix).
@@ -2303,6 +2420,20 @@ TOOLS: dict[str, tuple[Any, dict[str, Any], str]] = {
             "timeout_secs": int,
         },
         "Stream search results to <workspace>/uploads/graylog/ as parquet/csv/json.",
+    ),
+    "aggregate": (
+        tool_aggregate,
+        {
+            "query": str,
+            "workspace": str,
+            "out_name": str,
+            "day": str,
+            "group_by": str,
+            "limit": int,
+            "timeout_secs": int,
+        },
+        "Count errors of one UTC day (YYYY-MM-DD) grouped by facility, category, "
+        "status_code, level or source; rows go to a JSON file in <workspace>/uploads/graylog/.",
     ),
 }
 
