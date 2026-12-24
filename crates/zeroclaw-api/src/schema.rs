@@ -84,6 +84,39 @@ pub const GEMINI_UNSUPPORTED_KEYWORDS: &[&str] = &[
     "maxProperties",
     // Non-standard
     "examples", // OpenAPI keyword, not JSON Schema
+    // Also answered with `Unknown name` by gemini-4-argon
+    "if",
+    "then",
+    "else",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "contains",
+    "minContains",
+    "maxContains",
+    "prefixItems",
+    "additionalItems",
+    "unevaluatedProperties",
+    "unevaluatedItems",
+    "propertyNames",
+    "dependencies",
+    "dependentRequired",
+    "dependentSchemas",
+    "deprecated",
+    "readOnly",
+    "writeOnly",
+    "contentEncoding",
+    "contentMediaType",
+    "contentSchema",
+    "$comment",
+    "$anchor",
+    "$vocabulary",
+    "$dynamicRef",
+    "$dynamicAnchor",
+    "$recursiveRef",
+    "$recursiveAnchor",
+    "discriminator",
+    "externalDocs",
+    "xml",
 ];
 
 /// Keywords that should be preserved during cleaning (metadata).
@@ -1632,6 +1665,7 @@ mod tests {
             expected["allOf"][index]["if"]["properties"]["mode"] = json!({"enum": [mode]});
         }
         if strategy == CleaningStrategy::Gemini {
+            expected["allOf"] = json!([{}, {}]);
             expected["anyOf"][0]["properties"]["target_alias"] = json!({"type": "string"});
             expected["anyOf"][1]["properties"]["target"] = json!({"type": "string"});
         }
@@ -1872,5 +1906,56 @@ mod tests {
 
         assert_eq!(cleaned["not"]["type"], "integer");
         assert!(cleaned["not"].get("minimum").is_none());
+    }
+
+    #[test]
+    fn test_gemini_strips_keywords_its_api_rejects() {
+        // Each of these returned `Unknown name` from gemini-4-argon.
+        let rejected = [
+            "if",
+            "then",
+            "else",
+            "exclusiveMinimum",
+            "exclusiveMaximum",
+            "contains",
+            "minContains",
+            "maxContains",
+            "prefixItems",
+            "additionalItems",
+            "unevaluatedProperties",
+            "unevaluatedItems",
+            "propertyNames",
+            "dependencies",
+            "dependentRequired",
+            "dependentSchemas",
+            "deprecated",
+            "readOnly",
+            "writeOnly",
+            "contentEncoding",
+            "contentMediaType",
+            "contentSchema",
+            "$comment",
+            "$anchor",
+            "$vocabulary",
+            "$dynamicRef",
+            "$dynamicAnchor",
+            "$recursiveRef",
+            "$recursiveAnchor",
+            "discriminator",
+            "externalDocs",
+            "xml",
+        ];
+        for keyword in rejected {
+            let mut property = json!({"type": "string"});
+            property[keyword] = json!(true);
+            let schema = json!({"type": "object", "properties": {(keyword): property}});
+
+            assert_eq!(
+                SchemaCleanr::clean_for_gemini(schema.clone()),
+                json!({"type": "object", "properties": {(keyword): {"type": "string"}}}),
+                "{keyword}"
+            );
+            assert_eq!(SchemaCleanr::clean_for_openai(schema.clone()), schema);
+        }
     }
 }
