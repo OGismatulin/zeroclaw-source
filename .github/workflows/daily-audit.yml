@@ -28,15 +28,46 @@ jobs:
         with:
           toolchain: 1.98.0
 
+      # Same pinned builds as the Security job in ci.yml, so this scan and PR CI
+      # judge master with the same tools.
       - name: Install cargo-deny
-        run: cargo install cargo-deny --locked
+        run: |
+          curl -LsSf https://github.com/EmbarkStudios/cargo-deny/releases/download/0.19.9/cargo-deny-0.19.9-x86_64-unknown-linux-musl.tar.gz \
+            | tar zxf - -C ~/.cargo/bin --strip-components=1
+
+      - name: Install cargo-audit
+        run: |
+          curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-audit.tgz" \
+            https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv0.22.2/cargo-audit-x86_64-unknown-linux-gnu-v0.22.2.tgz
+          tar zxf "$RUNNER_TEMP/cargo-audit.tgz" -C ~/.cargo/bin --strip-components=1
 
       - name: Run advisory scan
         id: scan
         continue-on-error: true
         shell: bash
         run: |
-          cargo deny check advisories 2>&1 | tee /tmp/advisory-output.txt
+          {
+            scan_exit_code=0
+            printf 'Scoped advisory policy\n'
+            python3 - <<'PY' || scan_exit_code=1
+          import subprocess
+          import sys
+          import tomllib
+
+          with open(".cargo/audit.toml", "rb") as policy_file:
+              ignored = tomllib.load(policy_file).get("advisories", {}).get("ignore", [])
+          if "RUSTSEC-2026-0382" in ignored:
+              subprocess.run(["cargo", "fetch", "--locked"], check=True)
+              subprocess.run(
+                  [sys.executable, "scripts/ci/webpki_advisory_scope.py"], check=True
+              )
+          PY
+            printf '\ncargo-deny (resolved dependency graph)\n'
+            cargo deny check advisories || scan_exit_code=1
+            printf '\ncargo-audit (full Cargo.lock)\n'
+            cargo audit || scan_exit_code=1
+            exit "$scan_exit_code"
+          } 2>&1 | tee /tmp/advisory-output.txt
           exit "${PIPESTATUS[0]}"
 
       - name: Open issue on advisory failure

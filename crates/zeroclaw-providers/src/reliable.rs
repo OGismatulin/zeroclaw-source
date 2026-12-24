@@ -1,23 +1,29 @@
+use super::AnthropicRefusalError;
 use super::ModelProvider;
 use super::dispatch::{
     AcceptedRoute, AccountedCallReport, ProviderDispatch, current_dispatch_billable_usage,
     mark_current_dispatch_composite, stream_as_dispatch_composite,
     stream_with_exact_dispatch_route, with_exact_dispatch_route,
 };
+use super::safeguard_notice::{
+    SafeguardFallbackKind, SafeguardFallbackNotice, commit_safeguard_fallback,
+    take_last_safeguard_fallback,
+};
 use super::traits::{
-    ChatMessage, ChatRequest, ChatResponse, StreamChunk, StreamEvent, StreamOptions, StreamResult,
-    TokenUsage,
+    ChatMessage, ChatRequest, ChatResponse, StreamChunk, StreamError, StreamEvent, StreamOptions,
+    StreamResult, TokenUsage,
 };
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
 use parking_lot::Mutex as ParkingMutex;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode, tag, turn_stop};
 
 /// Info about a model_provider fallback that occurred during a request.
 #[derive(Debug, Clone)]
@@ -56,10 +62,71 @@ tokio::task_local! {
     static RELIABLE_CALL_ACCOUNTING: Arc<ParkingMutex<ReliableCallAccounting>>;
 }
 
+tokio::task_local! {
+    static STREAM_REFUSAL_RECOVERY: RefCell<Option<AnthropicRefusalError>>;
+}
+
+tokio::task_local! {
+    static PROVIDER_ATTEMPT_ALLOWLIST: Option<Arc<HashSet<String>>>;
+}
+
+/// Restrict physical provider attempts for one automatically routed turn.
+/// `None` preserves the existing unrestricted reliability behavior.
+pub async fn scope_provider_attempt_allowlist<F: std::future::Future>(
+    allowed: Option<Arc<HashSet<String>>>,
+    future: F,
+) -> F::Output {
+    PROVIDER_ATTEMPT_ALLOWLIST.scope(allowed, future).await
+}
+
+/// Return whether a physical provider reference is eligible in the current
+/// turn. Direct side routes (for example the configured vision provider) use
+/// this before dispatch so they cannot bypass Reliable's candidate filter.
+pub fn provider_ref_allowed_for_turn(provider_ref: &str) -> bool {
+    PROVIDER_ATTEMPT_ALLOWLIST
+        .try_with(|allowed| {
+            allowed
+                .as_ref()
+                .is_none_or(|candidates| candidates.contains(provider_ref))
+        })
+        .unwrap_or(true)
+}
+
+/// Seed a non-streaming recovery with the refusal that ended a pre-output
+/// stream. Reliable consumes it to skip the exact already-billed candidate;
+/// a direct Anthropic provider consumes it to return the same refusal without
+/// replaying the HTTP request.
+pub(crate) async fn scope_stream_refusal_recovery<F: std::future::Future>(
+    refusal: AnthropicRefusalError,
+    future: F,
+) -> F::Output {
+    STREAM_REFUSAL_RECOVERY
+        .scope(RefCell::new(Some(refusal)), future)
+        .await
+}
+
+pub(crate) fn take_stream_refusal_recovery() -> Option<AnthropicRefusalError> {
+    STREAM_REFUSAL_RECOVERY
+        .try_with(|cell| cell.borrow_mut().take())
+        .ok()
+        .flatten()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ReliableEntryId {
     model_slot: usize,
     entry_index: usize,
+}
+
+/// Explicit outcome of the retry policy for one entry. Returned by the pure
+/// [`ReliableModelProvider::stream_recovery_decision`]; callers must not infer
+/// precedence from branch order — read the `match` arms instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryDecision {
+    /// Attempt the entry with the given retry budget.
+    Admit(u32),
+    /// Skip the entry entirely (avoids replaying a failed stream entry).
+    Skip,
 }
 
 /// Call-scoped outcome retained independently of the provider result.
@@ -73,8 +140,17 @@ pub(crate) struct ReliableCallAccounting {
     stream_entry_retry_budget: u32,
     stream_recovery_semantic_empty: bool,
     stream_recovery_semantic_empty_permission: bool,
+    stream_recovery_image_replacement_permission: bool,
     stream_recovery_failure: Option<ProviderErrorDiagnostic>,
     stream_recovery_terminal: Option<TerminalProviderFailure>,
+    /// True iff the recorded stream failure carries a transport-reported
+    /// connect failure: some error in the chain downcasts to
+    /// `StreamError::ConnectFailed`, which only a send site emits. This
+    /// grant matches the non-streaming retry loop, which already retries
+    /// connect failures on the same entry; the redirect limit on that
+    /// variant applies equally to both paths. Provider error text never
+    /// sets this.
+    stream_recovery_connect_failed: bool,
 }
 
 impl ReliableCallAccounting {
@@ -201,11 +277,39 @@ pub(crate) fn mark_stream_recovery_semantic_empty() {
     });
 }
 
+/// Permit one non-streaming call to the exact entry whose image-bearing stream
+/// ended in HTTP 400. Runtime grants this only after constructing a provider-
+/// only request view with the novel image identities removed.
+#[doc(hidden)]
+pub fn permit_exact_image_recovery() {
+    let _ = RELIABLE_CALL_ACCOUNTING.try_with(|accounting| {
+        accounting
+            .lock()
+            .stream_recovery_image_replacement_permission = true;
+    });
+}
+
 /// Preserve the classified stream failure while runtime attempts eligible
 /// non-streaming recovery candidates.
+///
+/// The diagnostic is presentation-only. The recovery exception is decided
+/// from the error chain itself: it is granted only when some cause
+/// downcasts to `StreamError::ConnectFailed`, which a streaming adapter
+/// emits at the send site on a transport-reported connect failure. The
+/// exception matches the non-streaming retry loop, which already retries
+/// connect failures on the same entry; the redirect limit on that variant
+/// applies equally to both paths. Provider error text never grants it.
 pub(crate) fn record_stream_recovery_failure(error: &anyhow::Error) {
+    let stream_recovery_connect_failed = error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<StreamError>(),
+            Some(StreamError::ConnectFailed(_))
+        )
+    }) || terminal_provider_failure(error)
+        .is_some_and(|failure| failure.connect_failed);
     let _ = RELIABLE_CALL_ACCOUNTING.try_with(|accounting| {
         let mut accounting = accounting.lock();
+        accounting.stream_recovery_connect_failed = stream_recovery_connect_failed;
         accounting.stream_recovery_failure = Some(provider_error_diagnostic(error));
         accounting.stream_recovery_terminal = terminal_provider_failure(error).cloned();
     });
@@ -227,9 +331,17 @@ fn stream_with_terminal_metadata<T: Send + 'static>(
     stream
         .map(move |result| {
             result.map_err(|error| {
+                if matches!(
+                    error,
+                    StreamError::ModelRefusal(_) | StreamError::Terminal(_)
+                ) {
+                    return error;
+                }
+                let connect_failed = matches!(error, StreamError::ConnectFailed(_));
                 let transport_replayable = matches!(
                     error,
                     super::traits::StreamError::Http(_)
+                        | super::traits::StreamError::ConnectFailed(_)
                         | super::traits::StreamError::Io(_)
                         | super::traits::StreamError::TransportFailure(_)
                 );
@@ -245,6 +357,10 @@ fn stream_with_terminal_metadata<T: Send + 'static>(
                             provider_error_diagnostic(&cause),
                         )
                     });
+                let terminal = TerminalProviderFailure {
+                    connect_failed: terminal.connect_failed || connect_failed,
+                    ..terminal
+                };
                 if transport_replayable {
                     super::traits::StreamError::TransportFailure(terminal.into())
                 } else {
@@ -340,6 +456,7 @@ pub async fn scope_provider_fallback<F: std::future::Future>(future: F) -> F::Ou
 }
 
 /// Record a model_provider fallback event.
+/// No-ops when called outside a `scope_provider_fallback` scope.
 fn record_provider_fallback(
     requested_provider: &str,
     requested_model: &str,
@@ -371,6 +488,46 @@ fn record_provider_fallback(
         }));
     }
     fallback
+}
+
+/// Retain refusal accounting and presentation data independently from the
+/// terminal cause. A later candidate failure may replace the terminal error,
+/// while the billed usage and a successful-rescue notice must still survive.
+fn remember_refusal(
+    refusal_seen: &mut Option<AnthropicRefusalError>,
+    rejected_attempt_usage: &mut Option<TokenUsage>,
+    error: &anyhow::Error,
+) {
+    if let Some(refusal) = error.downcast_ref::<AnthropicRefusalError>() {
+        accumulate_usage(rejected_attempt_usage, refusal.usage.as_deref());
+        if refusal_seen.is_none() {
+            *refusal_seen = Some(refusal.clone());
+        }
+    }
+}
+
+fn record_refusal_rescue(
+    refusal_seen: &Option<AnthropicRefusalError>,
+    requested_model: &str,
+    served_model: &str,
+) {
+    let Some(refusal) = refusal_seen else {
+        return;
+    };
+    let server_notice = take_last_safeguard_fallback()
+        .filter(|notice| notice.kind == SafeguardFallbackKind::ServerSide);
+    commit_safeguard_fallback(Some(SafeguardFallbackNotice {
+        kind: if server_notice.is_some() {
+            SafeguardFallbackKind::ClientAndServer
+        } else {
+            SafeguardFallbackKind::ClientSide
+        },
+        requested_model: requested_model.to_string(),
+        served_model: server_notice
+            .map(|notice| notice.served_model)
+            .unwrap_or_else(|| served_model.to_string()),
+        category: refusal.category.clone(),
+    }));
 }
 
 struct ProviderFallbackRecord {
@@ -494,7 +651,39 @@ fn record_accepted_route(route: AcceptedRoute) {
         .try_with(|accounting| accounting.lock().accepted_route = Some(route));
 }
 
+/// Classify a chat call that exhausted every provider/model in the chain.
+/// The kind comes from the typed terminal failure the exhaustion path already
+/// built, so the auth case is classified where it was identified rather than
+/// re-sniffed from the aggregate text.
+fn provider_exhausted_stop(err: &anyhow::Error) -> TurnStop {
+    let kind = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ReliableProviderTerminalFailure>())
+        .map(ReliableProviderTerminalFailure::kind);
+    let detail = err.to_string();
+    match kind {
+        Some(
+            ReliableProviderTerminalFailureKind::Authentication
+            | ReliableProviderTerminalFailureKind::CredentialsMissing,
+        ) => TurnStop::fatal(TurnStopCode::ProviderAuth, detail),
+        _ => TurnStop::recoverable(TurnStopCode::ProviderUnavailable, detail),
+    }
+}
+
+/// Attach the exhaustion stop without disturbing the error itself: `tag` keeps
+/// the cause's `Display` and source chain, so every existing `chain()` walk
+/// (rejected usage, semantic-empty, terminal failure) still finds what it did.
+fn provider_exhausted(err: anyhow::Error) -> anyhow::Error {
+    let stop = provider_exhausted_stop(&err);
+    tag(err, stop)
+}
+
 pub fn transient_error_hint(err: &anyhow::Error) -> Option<&'static str> {
+    if crate::model_refusal_from_error(err).is_some() {
+        return Some(
+            "The model's safety system declined this request. Rephrase it, or configure fallback_models on the provider to auto-switch models.",
+        );
+    }
     let msg = err.to_string();
     // 503 / service unavailable / high demand (Gemini, OpenAI, etc.)
     if msg.contains("503")
@@ -516,8 +705,86 @@ pub fn transient_error_hint(err: &anyhow::Error) -> Option<&'static str> {
     None
 }
 
+/// Provider-declared terminal failures override retry/message heuristics.
+fn has_typed_non_retryable_marker(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|source| source.is::<crate::traits::NonRetryableProviderError>())
+}
+
+/// The status shape rule shared by `embedded_status_code` and the
+/// error-text marker parser (`http_status_from_error_text`): a status
+/// code is a run of exactly three ASCII digits with no alphanumeric byte
+/// on either side.
+fn is_status_shaped_run(bytes: &[u8], start: usize) -> bool {
+    start + 3 <= bytes.len()
+        && bytes[start..start + 3].iter().all(u8::is_ascii_digit)
+        && (start == 0 || !bytes[start - 1].is_ascii_alphanumeric())
+        && (start + 3 == bytes.len() || !bytes[start + 3].is_ascii_alphanumeric())
+}
+
+/// First status-shaped HTTP status code embedded in an error message and
+/// admitted by `accept`: a run of exactly three ASCII digits, not adjacent
+/// (either side) to an ASCII alphanumeric character
+/// (`is_status_shaped_run`). Numbers glued to units or words ("480s"),
+/// longer digit runs ("0409", "4800"), and values `accept` rejects are
+/// not status codes. This keeps timing and sizing numbers in provider
+/// messages (for example a stream-idle bound of 480 s) from being misread
+/// as an HTTP status.
+fn embedded_status_code(message: &str, accept: impl Fn(u16) -> bool) -> Option<u16> {
+    let bytes = message.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() {
+        if !bytes[start].is_ascii_digit() {
+            start += 1;
+            continue;
+        }
+        let mut end = start;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        if is_status_shaped_run(bytes, start)
+            && let Ok(code) = message[start..start + 3].parse::<u16>()
+            && accept(code)
+        {
+            return Some(code);
+        }
+        start = end;
+    }
+    None
+}
+
+/// First status-shaped HTTP client error (4xx) code embedded in a message.
+fn embedded_client_status(message: &str) -> Option<u16> {
+    embedded_status_code(message, |code| (400..500).contains(&code))
+}
+
 /// Check if an error is non-retryable (client errors that won't resolve with retries).
 pub fn is_non_retryable(err: &anyhow::Error) -> bool {
+    // A provider's typed classification is definitive. Check the full chain
+    // before text or status heuristics so recoverable-looking wording cannot
+    // override an explicit provider safety decision.
+    if has_typed_non_retryable_marker(err) {
+        return true;
+    }
+
+    // A typed model refusal cannot be repaired by replaying the same request
+    // against the same candidate. Advance directly to the next configured
+    // provider/model entry.
+    if crate::model_refusal_from_error(err).is_some() {
+        return true;
+    }
+
+    // Typed stop next; the string heuristics below stay as the fallback for
+    // errors that came from outside our code.
+    if let Some(stop) = turn_stop(err) {
+        match stop.code {
+            // Recoverable by trimming history — same carve-out as the string path.
+            TurnStopCode::ContextOverflow => return false,
+            TurnStopCode::ProviderAuth => return true,
+            _ => {}
+        }
+    }
+
     // Context-window ownership lives outside this reliability wrapper. Keep
     // the legacy predicate false for callers that distinguish it separately;
     // every reliability loop detects the typed kind first and returns it.
@@ -549,13 +816,12 @@ pub fn is_non_retryable(err: &anyhow::Error) -> bool {
     }
     // Fallback: parse status codes from stringified errors (some model_providers
     // embed codes in error messages rather than returning typed HTTP errors).
+    // Only status-shaped numbers count (see `embedded_client_status`), so
+    // elapsed times and other digit noise in a message never look like an
+    // HTTP client error.
     let msg = error_chain_text(err);
-    for word in msg.split(|c: char| !c.is_ascii_digit()) {
-        if let Ok(code) = word.parse::<u16>()
-            && (400..500).contains(&code)
-        {
-            return code != 429 && code != 408;
-        }
+    if let Some(code) = embedded_client_status(&msg) {
+        return code != 429 && code != 408;
     }
 
     // Heuristic: detect auth/model failures by keyword when no HTTP status
@@ -585,10 +851,30 @@ pub fn is_non_retryable(err: &anyhow::Error) -> bool {
     has_model_not_found_hint(&msg_lower)
 }
 
+/// The single terminal-failure predicate the four non-streaming retry arms
+/// consult. Typed provider decisions (`NonRetryableProviderError`), typed
+/// refusals, and business-quota rate limits are definitive and never
+/// retried — overload wording cannot clear them. Overload downgrades only
+/// the heuristic non-retryable classification (status text, auth keyword
+/// hints), where the same wording can describe a transient server shed.
+/// Centralising the precedence here means the four arms cannot drift.
+fn is_terminal_provider_failure(err: &anyhow::Error) -> bool {
+    has_typed_non_retryable_marker(err)
+        || err.downcast_ref::<AnthropicRefusalError>().is_some()
+        || is_non_retryable_rate_limit(err)
+        || (is_non_retryable(err) && !is_overloaded(err))
+}
+
 /// Check if an error indicates an authentication/authorization failure.
 /// Used by channels to evict cached model_providers whose OAuth tokens may have
 /// expired so the next request triggers a fresh credential resolution.
 pub fn is_auth_error(err: &anyhow::Error) -> bool {
+    if let Some(stop) = turn_stop(err)
+        && stop.code == TurnStopCode::ProviderAuth
+    {
+        return true;
+    }
+
     // Terminal failures intentionally have no raw provider source. Preserve
     // auth eviction semantics from their safe diagnostic instead.
     if let Some(failure) = terminal_provider_failure(err) {
@@ -651,18 +937,24 @@ pub fn is_tool_schema_error(err: &anyhow::Error) -> bool {
 }
 
 pub fn is_context_window_exceeded(err: &anyhow::Error) -> bool {
+    if let Some(stop) = turn_stop(err)
+        && stop.code == TurnStopCode::ContextOverflow
+    {
+        return true;
+    }
     if terminal_provider_failure(err)
         .is_some_and(|failure| failure.diagnostic().kind() == "context_window")
     {
         return true;
     }
-
     let hints = [
         "exceeds the context window",
         "exceeds the available context size",
         "context window of this model",
         "maximum context length",
         "context length exceeded",
+        // snake_case form used by local OpenAI-compatible servers.
+        "context_length_exceeded",
         "too many tokens",
         "token limit exceeded",
         "prompt is too long",
@@ -752,6 +1044,61 @@ fn is_rate_limited(err: &anyhow::Error) -> bool {
         && (msg.contains("Too Many") || msg.contains("rate") || msg.contains("limit"))
 }
 
+/// Check if an error is an overload (transient server-side shed): the
+/// upstream accepted the request and dropped it under load. The decision is
+/// layered, each layer decisive when it applies:
+///
+/// 1. A typed HTTP status: 529 is an overload, any 4xx is not; another
+///    5xx is decided by the wording only when the typed error carries the
+///    provider body.
+/// 2. The outermost status the crate's recognised markers yield
+///    (`modelprovider error:`, `api error (`, `http `): 529 is an
+///    overload; any 4xx is definitive and not one; another 5xx falls
+///    through to the wording, so a gateway's 502 or 503 whose body says
+///    "overloaded" still gets the overload floor. A status quoted from
+///    an upstream body never outranks the adapter's own status.
+/// 3. A status-shaped embedded client status (4xx): definitive, not an
+///    overload; a parsed client status outranks wording, so
+///    "429 ...: servers overloaded" is a rate limit, not a shed.
+/// 4. Otherwise the wording: "overloaded" (case-insensitive, covering
+///    `overloaded_error`) or a status-shaped 529.
+///
+/// Residual: a status-shaped `529` (space or punctuation on both sides) in
+/// a message with no recognised status marker and no typed classification
+/// is treated as overload — the price of the text fallback.
+/// `is_terminal_provider_failure` keeps that residual from overriding
+/// typed or quota decisions. Consulted on error values only — successful
+/// response text never reaches it. A plain 503 (even one whose body
+/// mentions "overload") is not an overload signal; it keeps the ordinary
+/// server-error policy without the overload backoff floor.
+fn is_overloaded(err: &anyhow::Error) -> bool {
+    if let Some(failure) = terminal_provider_failure(err) {
+        return failure.diagnostic().status() == Some(529);
+    }
+    if let Some(status) = typed_http_status(err) {
+        if status == 529 {
+            return true;
+        }
+        if (400..500).contains(&status) || typed_reqwest_error(err).is_some() {
+            return false;
+        }
+    }
+    let msg = error_chain_text(err);
+    let lower = msg.to_lowercase();
+    if let Some(status) = http_status_from_error_text(&lower) {
+        if status == 529 {
+            return true;
+        }
+        if (400..500).contains(&status) {
+            return false;
+        }
+    }
+    if embedded_client_status(&msg).is_some() {
+        return false;
+    }
+    lower.contains("overloaded") || embedded_status_code(&lower, |code| code == 529).is_some()
+}
+
 fn is_non_retryable_rate_limit(err: &anyhow::Error) -> bool {
     if !is_rate_limited(err) {
         return false;
@@ -792,6 +1139,38 @@ fn is_non_retryable_rate_limit(err: &anyhow::Error) -> bool {
     }
 
     matches_business_failure(&error_chain_text(err).to_lowercase(), &business_hints)
+}
+
+/// Try to extract the time until a quota resets (in milliseconds) from an
+/// error body that states it. OpenAI Codex's `usage_limit_reached` 429 carries
+/// `"resets_in_seconds": <n>` (and `"resets_at": <unix seconds>`) for a rolling
+/// window that lasts hours; this is distinct from Retry-After, which asks for
+/// a short wait before retrying the same request.
+fn parse_stated_reset_ms(err: &anyhow::Error) -> Option<u64> {
+    let msg = typed_provider_http_error(err).map_or_else(
+        || err.to_string(),
+        |provider_err| provider_err.detail().to_string(),
+    );
+    let number_after = |key: &str| -> Option<u64> {
+        let start = msg.find(key)? + key.len();
+        let rest =
+            msg[start..].trim_start_matches(|c: char| c == '"' || c == ':' || c.is_whitespace());
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u64>().ok()
+    };
+    let ms = if let Some(secs) = number_after("\"resets_in_seconds\"") {
+        secs.saturating_mul(1000)
+    } else {
+        let resets_at = number_after("\"resets_at\"")?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        resets_at.saturating_sub(now).saturating_mul(1000)
+    };
+    // A reset that is already due says nothing about how long to wait, so
+    // leave the choice to Retry-After or the default cooldown.
+    (ms > 0).then_some(ms)
 }
 
 const MAX_RETRY_AFTER_SECS: f64 = 86_400.0;
@@ -859,6 +1238,8 @@ fn compact_error_detail(err: &anyhow::Error) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
+
+pub use super::ProviderHttpError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderErrorDisposition {
@@ -1041,6 +1422,7 @@ pub struct TerminalProviderFailure {
     route: ProviderRoute,
     attempts_for_call: u32,
     diagnostic: ProviderErrorDiagnostic,
+    connect_failed: bool,
 }
 
 impl TerminalProviderFailure {
@@ -1057,6 +1439,7 @@ impl TerminalProviderFailure {
             route,
             attempts_for_call,
             diagnostic,
+            connect_failed: false,
         }
     }
 
@@ -1108,10 +1491,12 @@ impl std::fmt::Display for TerminalProviderFailure {
 impl std::error::Error for TerminalProviderFailure {}
 
 pub fn terminal_provider_failure(err: &anyhow::Error) -> Option<&TerminalProviderFailure> {
-    err.downcast_ref::<TerminalProviderFailure>().or_else(|| {
-        err.chain()
-            .find_map(|source| source.downcast_ref::<TerminalProviderFailure>())
-    })
+    err.downcast_ref::<TerminalProviderFailure>()
+        .or_else(|| {
+            err.chain()
+                .find_map(|source| source.downcast_ref::<TerminalProviderFailure>())
+        })
+        .or_else(|| zeroclaw_api::turn_stop::tagged_cause(err).and_then(terminal_provider_failure))
 }
 
 /// Preserve an existing terminal provider record, or classify one bare error
@@ -1138,6 +1523,9 @@ pub fn ensure_terminal_provider_failure(
     if is_semantic_empty_completion_error(&err) {
         return anyhow::Error::new(zeroclaw_api::model_provider::SemanticEmptyTerminalCompletion)
             .context(terminal);
+    }
+    if let Some(refusal) = crate::model_refusal_from_error(&err) {
+        return anyhow::Error::new(refusal.clone()).context(terminal);
     }
     terminal.into()
 }
@@ -1189,6 +1577,13 @@ fn typed_http_status(err: &anyhow::Error) -> Option<u16> {
             typed_reqwest_error(err)
                 .and_then(|reqwest_err| reqwest_err.status().map(|status| status.as_u16()))
         })
+        .or_else(|| {
+            err.chain()
+                .find_map(|source| match source.downcast_ref::<StreamError>() {
+                    Some(StreamError::HttpStatus { status, .. }) => Some(*status),
+                    _ => None,
+                })
+        })
 }
 
 fn typed_provider_http_error(err: &anyhow::Error) -> Option<&super::ProviderHttpError> {
@@ -1223,6 +1618,16 @@ fn legacy_http_status_for_classification(error_detail: &str) -> Option<u16> {
     })
 }
 
+/// HTTP status code carried by one of the crate's recognised error-text
+/// markers: a `modelprovider error:` prefix at the start of the text, or
+/// an `api error (` / `http ` marker anywhere in it. The outermost marker
+/// wins: adapters format their own response status first and append the
+/// upstream body after it (the Gemini CLI OAuth refresh bail in
+/// `gemini.rs` is the shape in hand), and `anyhow::Error::to_string`
+/// renders the outermost message, so the first marker in the text carries
+/// the wrapper's status; anything later is quoted payload and never
+/// outranks it. The shape rule is the one `embedded_status_code` applies:
+/// exactly three digits, no alphanumeric neighbour.
 fn http_status_from_error_text(text: &str) -> Option<u16> {
     for prefix in [
         "model_provider stream error: modelprovider error:",
@@ -1244,21 +1649,29 @@ fn http_status_from_error_text(text: &str) -> Option<u16> {
         }
     }
 
+    // Earliest accepted marker occurrence wins, across both markers: a
+    // status quoted from an upstream body sits after the adapter's own
+    // status and must not override it.
+    let bytes = text.as_bytes();
+    let mut outermost: Option<(usize, u16)> = None;
     for marker in ["api error (", "http "] {
+        let mut scanned_to = 0;
         let mut remainder = text;
         while let Some(start) = remainder.find(marker) {
-            let after_marker = &remainder[start + marker.len()..];
-            if let Some(code) = after_marker
-                .get(..3)
-                .and_then(|value| value.parse::<u16>().ok())
-                .filter(|code| (400..600).contains(code))
+            let marker_at = scanned_to + start;
+            let status_at = marker_at + marker.len();
+            if is_status_shaped_run(bytes, status_at)
+                && let Ok(code) = text[status_at..status_at + 3].parse::<u16>()
+                && (400..600).contains(&code)
+                && outermost.is_none_or(|(at, _)| marker_at < at)
             {
-                return Some(code);
+                outermost = Some((marker_at, code));
             }
-            remainder = after_marker;
+            scanned_to = status_at;
+            remainder = &remainder[start + marker.len()..];
         }
     }
-    None
+    outermost.map(|(_, code)| code)
 }
 
 fn typed_retry_after_secs(err: &anyhow::Error) -> Option<u64> {
@@ -1356,7 +1769,14 @@ impl ReliableProviderTerminalFailure {
                 .as_ref()
                 .and_then(terminal_provider_failure)
                 .cloned()
-                .map(Into::into),
+                .map(Into::into)
+                .or_else(|| {
+                    self.terminal_cause
+                        .as_ref()
+                        .and_then(crate::model_refusal_from_error)
+                        .cloned()
+                        .map(anyhow::Error::new)
+                }),
             detail: self.detail.clone(),
             typed_diagnostic: self.typed_diagnostic.clone(),
         }
@@ -1409,6 +1829,17 @@ impl ReliableProviderTerminalFailure {
         let provider = provider.into();
         self.provider = (!provider.is_empty()).then_some(provider);
         self
+    }
+
+    /// Attach an underlying terminal cause while retaining diagnostic and kind mapping.
+    pub fn with_terminal_cause(mut self, cause: anyhow::Error) -> Self {
+        self.terminal_cause = Some(cause);
+        self
+    }
+
+    /// The underlying terminal cause if one was attached.
+    pub fn terminal_cause(&self) -> Option<&anyhow::Error> {
+        self.terminal_cause.as_ref()
     }
 
     pub fn provider(&self) -> Option<&str> {
@@ -1578,8 +2009,7 @@ pub(crate) fn provider_error_diagnostic(err: &anyhow::Error) -> ProviderErrorDia
         .or_else(|| endpoint_from_error_text(&error_detail));
     let status = typed_http_status(err);
     let rate_limited = is_rate_limited(err);
-    let non_retryable_rate_limit = is_non_retryable_rate_limit(err);
-    let non_retryable = is_non_retryable(err) || non_retryable_rate_limit;
+    let non_retryable = is_terminal_provider_failure(err);
     let disposition = match (rate_limited, non_retryable) {
         (true, true) => ProviderErrorDisposition::RateLimitedNonRetryable,
         (true, false) => ProviderErrorDisposition::RateLimited,
@@ -1699,6 +2129,21 @@ pub(crate) fn provider_error_diagnostic(err: &anyhow::Error) -> ProviderErrorDia
             disposition,
             phase: "http_response",
             hint: "wait, change key/quota, or switch provider",
+            endpoint,
+            status,
+            retry_after_secs,
+            detail,
+        };
+    }
+
+    if is_overloaded(err) {
+        // Overload (529 / `overloaded_error`) is a server-side shed:
+        // classify and present it exactly like any other 5xx.
+        return ProviderErrorDiagnostic {
+            kind: "provider_server",
+            disposition,
+            phase: "http_response",
+            hint: "provider returned a server error; retry or switch provider",
             endpoint,
             status,
             retry_after_secs,
@@ -2114,11 +2559,7 @@ fn is_semantic_empty_completion_error(error: &anyhow::Error) -> bool {
 /// Extract billing metadata a Reliable terminal error preserves alongside its
 /// actual cause. The caller still returns the original error unchanged.
 pub(crate) fn terminal_error_usage(error: &anyhow::Error) -> Option<TokenUsage> {
-    error.chain().find_map(|cause| {
-        cause
-            .downcast_ref::<ReliableRejectedCompletionUsage>()
-            .map(|rejected| rejected.usage.clone())
-    })
+    crate::rejected_attempt_usage_from_error(error).cloned()
 }
 
 /// A Reliable chat request exhausted its candidates after receiving rejected
@@ -2284,31 +2725,34 @@ fn fork_terminal_error(
     failures: FailureEvents,
     rejected_attempt_usage: Option<TokenUsage>,
     final_cause_is_semantic_empty: bool,
+    final_refusal: Option<AnthropicRefusalError>,
 ) -> anyhow::Error {
     let terminal_failure = terminal_failure.or_else(stream_recovery_terminal_failure);
     let Some(terminal_failure) = terminal_failure else {
-        return reliable_terminal_error_with_cause(
+        return provider_exhausted(reliable_terminal_error_with_cause(
             provider,
             failures,
             rejected_attempt_usage,
             final_cause_is_semantic_empty,
-            None,
-        );
+            final_refusal.map(anyhow::Error::new),
+        ));
     };
     if final_cause_is_semantic_empty {
         return reliable_terminal_error(failures, rejected_attempt_usage, true)
             .context(terminal_failure);
     }
     let diagnostic = terminal_failure.diagnostic();
-    let companion = anyhow::Error::new(
-        ReliableProviderTerminalFailure::new(
+    let companion = anyhow::Error::new(ReliableProviderTerminalFailure {
+        typed_diagnostic: Some(diagnostic.clone()),
+        terminal_cause: final_refusal.map(anyhow::Error::new),
+        ..ReliableProviderTerminalFailure::new(
             ReliableProviderTerminalFailureKind::from_diagnostic_kind(diagnostic.kind()),
             diagnostic.endpoint().map(str::to_owned),
             failure_aggregate(&failures),
         )
         .with_detail(diagnostic.detail())
-        .with_provider(provider.unwrap_or_default()),
-    );
+        .with_provider(provider.unwrap_or_default())
+    });
     let inner = match rejected_attempt_usage.or_else(accounted_rejected_attempt_usage) {
         Some(usage) => anyhow::Error::new(ReliableRejectedCompletionUsage::with_terminal_cause(
             usage, failures, companion,
@@ -2420,7 +2864,6 @@ impl ReliableModelProviderEntry {
     /// Build an entry that serves `pinned_model` regardless of the requested
     /// model. Fork: the pin lives in the candidate descriptor, which is also
     /// what terminal-failure envelopes report (patch #23).
-    #[cfg(test)]
     pub(crate) fn new_pinned(
         display_name: impl Into<String>,
         cooldown_key: impl Into<String>,
@@ -2441,6 +2884,19 @@ impl ReliableModelProviderEntry {
                 descriptor, inner,
             )),
         )
+    }
+
+    /// Build a test-only pinned entry whose provider observes Reliable's dispatch argument.
+    #[cfg(test)]
+    fn new_dispatch_observed_pinned(
+        display_name: impl Into<String>,
+        cooldown_key: impl Into<String>,
+        pinned_model: impl Into<String>,
+        provider: Box<dyn ModelProvider>,
+    ) -> Self {
+        let descriptor =
+            ProviderCandidateDescriptor::pinned(&display_name.into(), None, &pinned_model.into());
+        Self::with_descriptor(descriptor, cooldown_key, provider)
     }
 
     /// Model this entry serves for `requested_model`: the descriptor's pinned
@@ -2541,6 +2997,35 @@ impl ReliableModelProvider {
         self.route = route;
         self
     }
+
+    /// Build a provider whose entries mirror `push_pinned_entries`: every entry
+    /// shares ONE `cooldown_key` (the `<family>.<alias>` reference) and differs
+    /// only in its pinned model, exactly as a `fallback_models` list produces.
+    ///
+    /// Exposed for cross-crate regressions that need the same-alias
+    /// pinned-model failover shape; the production builder reaches
+    /// `new_pinned` directly.
+    #[doc(hidden)]
+    pub fn new_pinned_for_test(
+        alias: &str,
+        entries: Vec<(&str, &str, &str, std::sync::Arc<dyn ModelProvider>)>,
+        max_retries: u32,
+        base_backoff_ms: u64,
+    ) -> Self {
+        let model_providers = entries
+            .into_iter()
+            .map(|(cooldown_key, provider_alias, pinned_model, inner)| {
+                ReliableModelProviderEntry::new_pinned(
+                    cooldown_key,
+                    cooldown_key,
+                    provider_alias,
+                    pinned_model,
+                    Box::new(inner),
+                )
+            })
+            .collect();
+        Self::new_with_entries(alias, model_providers, max_retries, base_backoff_ms)
+    }
     /// Set additional API keys for round-robin rotation on rate-limit errors.
     pub fn with_api_keys(mut self, keys: Vec<String>) -> Self {
         self.api_keys = keys;
@@ -2596,6 +3081,11 @@ impl ReliableModelProvider {
             // the user got an "analyst failed" notice on most runs.
             // A server-supplied Retry-After still wins (branch above).
             base.max(Self::RATE_LIMIT_COOLDOWN.as_millis() as u64)
+        } else if is_overloaded(err) {
+            // Overload sheds arrive without a Retry-After; an immediate
+            // re-send lands back in the same shed window, so hold at least
+            // the floor. Growth across attempts stays the loop's doubling.
+            base.max(Self::OVERLOAD_BACKOFF_FLOOR_MS)
         } else {
             base
         }
@@ -2608,8 +3098,40 @@ impl ReliableModelProvider {
             .filter(|provider| !provider.is_empty())
     }
 
+    fn provider_allowed_for_turn(entry: &ReliableModelProviderEntry) -> bool {
+        provider_ref_allowed_for_turn(entry.candidate_name())
+    }
+
+    fn eligible_provider_count(&self) -> usize {
+        self.model_providers
+            .iter()
+            .filter(|entry| Self::provider_allowed_for_turn(entry))
+            .count()
+    }
+
+    fn log_provider_policy_skip(entry: &ReliableModelProviderEntry) {
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                .with_outcome(::zeroclaw_log::EventOutcome::Success)
+                .with_attrs(::serde_json::json!({
+                    "model_provider": entry.candidate_name(),
+                    "reason": "effort_routing_policy",
+                })),
+            "Skipping model_provider outside the turn routing policy"
+        );
+    }
+
     /// Default cooldown after a retryable 429 when Retry-After is absent.
     const RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(10);
+
+    /// Upper bound on a cooldown taken from a quota's stated reset time.
+    /// Short, because a hot key rotation can restore the quota at any moment.
+    const STATED_RESET_COOLDOWN_CAP: Duration = Duration::from_secs(60);
+
+    /// Minimum wait between attempts after an overload when no Retry-After
+    /// is parsed. Overload sheds typically outlast one round trip.
+    const OVERLOAD_BACKOFF_FLOOR_MS: u64 = 2_000;
 
     /// Returns whether a cooldown is active and prunes expired cooldowns.
     fn provider_cooldown_active(&self, cooldown_key: &str) -> bool {
@@ -2630,30 +3152,134 @@ impl ReliableModelProvider {
     }
 
     fn provider_should_skip_for_cooldown(&self, entry: &ReliableModelProviderEntry) -> bool {
-        self.model_providers.len() > 1 && self.provider_cooldown_active(&entry.cooldown_key)
+        self.eligible_provider_count() > 1 && self.provider_cooldown_active(&entry.cooldown_key)
     }
 
     /// Admit an entry with its configured retry budget, except for the exact
-    /// semantic-empty stream entry, which receives one atomic non-stream
-    /// recovery attempt when the configured budget permits it.
-    fn effective_retry_limit(&self, model_slot: usize, entry_index: usize) -> Option<u32> {
+    /// stream-failed entry, which is skipped to avoid replaying it. Image
+    /// replacement and semantic-empty (with budget) each permit one atomic
+    /// non-stream attempt. A typed connect failure and the single-candidate
+    /// case instead carry the full configured budget. An explicit one-attempt
+    /// grant takes precedence when these exceptions overlap.
+    fn effective_retry_limit(
+        &self,
+        model_slot: usize,
+        entry_index: usize,
+        has_other_candidate: bool,
+    ) -> Option<u32> {
         let max_retries = self.max_retries;
+        let has_other_candidate = has_other_candidate
+            || self
+                .model_providers
+                .get(entry_index)
+                .is_some_and(|entry| entry.provider().delegate_turns_should_stream());
         RELIABLE_CALL_ACCOUNTING
             .try_with(|accounting| {
                 let mut accounting = accounting.lock();
                 let exact_failed_entry = accounting.stream_resume_after.is_some_and(|failed| {
                     model_slot == failed.model_slot && entry_index == failed.entry_index
                 });
-                if !exact_failed_entry {
-                    return Some(max_retries);
+                // Connect-failed is a transport fact, not an error-text
+                // reading: the flag is set only when the recorded failure
+                // carries `StreamError::ConnectFailed`, which adapters emit
+                // at the send site on a transport-reported connect failure.
+                // A provider's own error text (an SSE error frame on an
+                // accepted 200 response, an API error body) never grants
+                // this; unknown provenance keeps the skip.
+                let connect_failed = accounting.stream_recovery_connect_failed;
+                let decision = Self::stream_recovery_decision(
+                    max_retries,
+                    exact_failed_entry,
+                    connect_failed,
+                    accounting.stream_recovery_semantic_empty_permission,
+                    accounting.stream_recovery_image_replacement_permission,
+                    has_other_candidate,
+                );
+                match decision {
+                    RetryDecision::Admit(limit) => {
+                        if exact_failed_entry {
+                            // Consume one-shot recovery grants so each fires at
+                            // most once. Clearing the resume marker merges the
+                            // single-candidate and connect-failed grants into
+                            // an explicit one-attempt recovery when more than
+                            // one applies, and keeps connect-failed from firing
+                            // twice in one call. The next candidate keeps its
+                            // own ordinary budget.
+                            accounting.stream_recovery_semantic_empty_permission = false;
+                            accounting.stream_recovery_image_replacement_permission = false;
+                            if !has_other_candidate || connect_failed {
+                                accounting.stream_resume_after = None;
+                            }
+                        }
+                        Some(limit)
+                    }
+                    RetryDecision::Skip => None,
                 }
-                if max_retries == 0 || !accounting.stream_recovery_semantic_empty_permission {
-                    return None;
-                }
-                accounting.stream_recovery_semantic_empty_permission = false;
-                Some(0)
             })
             .unwrap_or(Some(max_retries))
+    }
+
+    /// Pure retry policy for a single entry: precedence is encoded in this
+    /// `match` so each recovery mode is an explicit, independently testable
+    /// decision rather than a branch in an if-chain. Stateful one-shot
+    /// consumption lives in [`Self::effective_retry_limit`], not here.
+    fn stream_recovery_decision(
+        max_retries: u32,
+        exact_failed_entry: bool,
+        connect_failed: bool,
+        semantic_empty_permission: bool,
+        image_replacement_permission: bool,
+        has_other_candidate: bool,
+    ) -> RetryDecision {
+        if !exact_failed_entry {
+            return RetryDecision::Admit(max_retries);
+        }
+        // Explicit one-attempt recovery wins when exceptions overlap. See
+        // `effective_retry_limit` for the merged one-shot consumption.
+        if image_replacement_permission || (max_retries > 0 && semantic_empty_permission) {
+            return RetryDecision::Admit(0);
+        }
+        // Connect failure on the stream send: the exception matches the
+        // non-streaming retry loop, which already retries connect failures
+        // on the same entry; the redirect limit on the variant applies
+        // equally to both paths. The grant carries the configured budget
+        // even when another candidate exists (a zero budget still means
+        // exactly one attempt).
+        if connect_failed {
+            return RetryDecision::Admit(max_retries);
+        }
+        // Single-candidate stream failure: no alternative entry exists, so a
+        // non-stream retry of the same entry is recovery, not replay, and it
+        // carries the configured budget (a zero budget still means exactly
+        // one attempt). Semantic-empty keeps its single-attempt grant.
+        if !has_other_candidate {
+            return RetryDecision::Admit(max_retries);
+        }
+        RetryDecision::Skip
+    }
+
+    fn streamed_refusal_failure(
+        &self,
+        refusal: &AnthropicRefusalError,
+        model: &str,
+    ) -> Option<TerminalProviderFailure> {
+        let entry = refusal
+            .attempted_candidate_index
+            .and_then(|index| self.model_providers.get(index))
+            .or_else(|| {
+                let candidate = refusal.attempted_candidate.as_deref()?;
+                self.model_providers
+                    .iter()
+                    .find(|entry| entry.candidate_name() == candidate)
+            })
+            .or_else(|| self.model_providers.first())?;
+        Some(TerminalProviderFailure::new(
+            &entry.descriptor,
+            model,
+            self.route,
+            1,
+            provider_error_diagnostic(&anyhow::Error::new(refusal.clone())),
+        ))
     }
 
     fn record_cooldown_skip_failure(failures: &mut FailureEvents, max_attempts: u32) {
@@ -2690,14 +3316,18 @@ impl ReliableModelProvider {
     }
 
     fn set_rate_limit_cooldown(&self, cooldown_key: &str, err: &anyhow::Error) -> Duration {
-        // Prefer the typed Retry-After (fork structured errors), fall back to
-        // parsing it out of the legacy error string. `parse_retry_after_ms`
-        // (upstream string-only helper) was superseded by these two.
-        let retry_after_ms = typed_retry_after_secs(err)
-            .and_then(|secs| secs.checked_mul(1_000))
-            .or_else(|| parse_legacy_retry_after_ms(err));
-        let cooldown = retry_after_ms
-            .map(|ms| Duration::from_millis(ms.min(60_000)))
+        // A quota that says when it resets is out until then: re-trying it on
+        // every call before that only adds a refused round trip and latency.
+        // Otherwise prefer the typed Retry-After (fork structured errors), then
+        // the one parsed out of the legacy error string.
+        let cooldown = parse_stated_reset_ms(err)
+            .map(|ms| Duration::from_millis(ms).min(Self::STATED_RESET_COOLDOWN_CAP))
+            .or_else(|| {
+                typed_retry_after_secs(err)
+                    .and_then(|secs| secs.checked_mul(1_000))
+                    .or_else(|| parse_legacy_retry_after_ms(err))
+                    .map(|ms| Duration::from_millis(ms.min(60_000)))
+            })
             .unwrap_or(Self::RATE_LIMIT_COOLDOWN);
 
         let mut cooldowns = self
@@ -2800,6 +3430,25 @@ impl ModelProvider for ReliableModelProvider {
             .is_some_and(|entry| entry.provider().has_stable_request_identity(model))
     }
 
+    fn supports_exact_request_replay(&self, request: ChatRequest<'_>, model: &str) -> bool {
+        if self.max_retries != 0
+            || !self.api_keys.is_empty()
+            || self.model_providers.len() != 1
+            || self
+                .model_fallbacks
+                .get(model)
+                .is_some_and(|fallbacks| !fallbacks.is_empty())
+        {
+            return false;
+        }
+
+        self.model_providers.first().is_some_and(|entry| {
+            entry
+                .provider()
+                .supports_exact_request_replay(request, entry.served_model(model))
+        })
+    }
+
     async fn warmup(&self) -> anyhow::Result<()> {
         for entry in &self.model_providers {
             let provider_name = entry.display_name.as_str();
@@ -2838,8 +3487,12 @@ impl ModelProvider for ReliableModelProvider {
         let mut failures = FailureEvents::default();
         let mut attempts_for_call = 0;
         let mut terminal_failure = None;
+        let mut final_refusal = None;
+        let mut refusal_seen = None;
+        let mut rejected_attempt_usage = None;
         let mut final_cause_is_semantic_empty = stream_recovery_was_semantic_empty();
         let mut final_cause_provider = None;
+        let mut terminal_provider_keys = HashSet::new();
 
         // Outer: model fallback chain. Middle: model_provider priority. Inner: retries.
         // Each iteration: attempt one (model_provider, model) call. On success, return
@@ -2847,6 +3500,13 @@ impl ModelProvider for ReliableModelProvider {
         // retryable error, sleep with exponential backoff and retry.
         for (model_slot, current_model) in models.iter().enumerate() {
             for (entry_index, entry) in self.model_providers.iter().enumerate() {
+                if !Self::provider_allowed_for_turn(entry) {
+                    Self::log_provider_policy_skip(entry);
+                    continue;
+                }
+                if terminal_provider_keys.contains(&entry.cooldown_key) {
+                    continue;
+                }
                 let provider_name = entry.display_name.as_str();
                 let served_model = entry.served_model(current_model);
                 if self.provider_should_skip_for_cooldown(entry) {
@@ -2861,6 +3521,7 @@ impl ModelProvider for ReliableModelProvider {
 
                 for attempt in 0..=self.max_retries {
                     attempts_for_call += 1;
+                    commit_safeguard_fallback(None);
                     match with_exact_dispatch_route(
                         entry.cooldown_key.clone(),
                         entry.served_model(current_model).to_string(),
@@ -2945,9 +3606,11 @@ impl ModelProvider for ReliableModelProvider {
                                 record_successful_provider_fallback(None);
                                 record_accepted_attempt(entry, current_model, None);
                             }
+                            record_refusal_rescue(&refusal_seen, model, served_model);
                             return Ok(resp);
                         }
                         Err(e) => {
+                            remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
                             if is_semantic_empty_completion_error(&e) {
                                 if attempt < self.max_retries {
                                     self.backoff_after_empty_completion(
@@ -2978,7 +3641,8 @@ impl ModelProvider for ReliableModelProvider {
                                 break;
                             }
                             final_cause_is_semantic_empty = false;
-                            if is_context_window_exceeded(&e) {
+                            final_refusal = e.downcast_ref::<AnthropicRefusalError>().cloned();
+                            if is_context_window_exceeded(&e) && !is_non_retryable(&e) {
                                 let diagnostic = provider_error_diagnostic(&e);
                                 push_failure(
                                     &mut failures,
@@ -2997,13 +3661,18 @@ impl ModelProvider for ReliableModelProvider {
                                     )),
                                     Some(entry.candidate_name()),
                                     failures,
-                                    None,
+                                    rejected_attempt_usage,
                                     false,
+                                    None,
                                 ));
                             }
 
                             let non_retryable_rate_limit = is_non_retryable_rate_limit(&e);
-                            let non_retryable = is_non_retryable(&e) || non_retryable_rate_limit;
+                            // Typed terminal decisions and business quota
+                            // win; overload wording only downgrades
+                            // heuristic non-retryable text (see
+                            // `is_terminal_provider_failure`).
+                            let non_retryable = is_terminal_provider_failure(&e);
                             let rate_limited = is_rate_limited(&e);
                             let failure_reason = failure_reason(rate_limited, non_retryable);
                             let diagnostic = provider_error_diagnostic(&e);
@@ -3055,6 +3724,18 @@ impl ModelProvider for ReliableModelProvider {
                                     ),
                                     "Non-retryable error, moving on"
                                 );
+                                if has_typed_non_retryable_marker(&e) {
+                                    terminal_provider_keys.insert(entry.cooldown_key.clone());
+                                }
+                                // A quota refusal that states its reset time
+                                // keeps the provider out until then, not only
+                                // for this call.
+                                if rate_limited
+                                    && self.model_providers.len() > 1
+                                    && parse_stated_reset_ms(&e).is_some()
+                                {
+                                    self.cool_down_rate_limited_provider(entry, served_model, &e);
+                                }
                                 final_cause_provider = Some(entry.candidate_name().to_string());
                                 break;
                             }
@@ -3119,8 +3800,9 @@ impl ModelProvider for ReliableModelProvider {
                 .as_deref()
                 .or_else(|| self.configured_provider_identity()),
             failures,
-            None,
+            rejected_attempt_usage,
             final_cause_is_semantic_empty,
+            final_refusal,
         ))
     }
 
@@ -3135,11 +3817,22 @@ impl ModelProvider for ReliableModelProvider {
         let mut failures = FailureEvents::default();
         let mut attempts_for_call = 0;
         let mut terminal_failure = None;
+        let mut final_refusal = None;
+        let mut refusal_seen = None;
+        let mut rejected_attempt_usage = None;
         let mut final_cause_is_semantic_empty = stream_recovery_was_semantic_empty();
         let mut final_cause_provider = None;
+        let mut terminal_provider_keys = HashSet::new();
 
         for (model_slot, current_model) in models.iter().enumerate() {
             for (entry_index, entry) in self.model_providers.iter().enumerate() {
+                if !Self::provider_allowed_for_turn(entry) {
+                    Self::log_provider_policy_skip(entry);
+                    continue;
+                }
+                if terminal_provider_keys.contains(&entry.cooldown_key) {
+                    continue;
+                }
                 let provider_name = entry.display_name.as_str();
                 let served_model = entry.served_model(current_model);
                 if self.provider_should_skip_for_cooldown(entry) {
@@ -3154,6 +3847,7 @@ impl ModelProvider for ReliableModelProvider {
 
                 for attempt in 0..=self.max_retries {
                     attempts_for_call += 1;
+                    commit_safeguard_fallback(None);
                     match with_exact_dispatch_route(
                         entry.cooldown_key.clone(),
                         entry.served_model(current_model).to_string(),
@@ -3237,9 +3931,11 @@ impl ModelProvider for ReliableModelProvider {
                                 record_successful_provider_fallback(None);
                                 record_accepted_attempt(entry, current_model, None);
                             }
+                            record_refusal_rescue(&refusal_seen, model, served_model);
                             return Ok(resp);
                         }
                         Err(e) => {
+                            remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
                             if is_semantic_empty_completion_error(&e) {
                                 if attempt < self.max_retries {
                                     self.backoff_after_empty_completion(
@@ -3271,7 +3967,8 @@ impl ModelProvider for ReliableModelProvider {
                                 break;
                             }
                             final_cause_is_semantic_empty = false;
-                            if is_context_window_exceeded(&e) {
+                            final_refusal = e.downcast_ref::<AnthropicRefusalError>().cloned();
+                            if is_context_window_exceeded(&e) && !is_non_retryable(&e) {
                                 let diagnostic = provider_error_diagnostic(&e);
                                 push_failure(
                                     &mut failures,
@@ -3290,13 +3987,18 @@ impl ModelProvider for ReliableModelProvider {
                                     )),
                                     Some(entry.candidate_name()),
                                     failures,
-                                    None,
+                                    rejected_attempt_usage,
                                     false,
+                                    None,
                                 ));
                             }
 
                             let non_retryable_rate_limit = is_non_retryable_rate_limit(&e);
-                            let non_retryable = is_non_retryable(&e) || non_retryable_rate_limit;
+                            // Typed terminal decisions and business quota
+                            // win; overload wording only downgrades
+                            // heuristic non-retryable text (see
+                            // `is_terminal_provider_failure`).
+                            let non_retryable = is_terminal_provider_failure(&e);
                             let rate_limited = is_rate_limited(&e);
                             let failure_reason = failure_reason(rate_limited, non_retryable);
                             let diagnostic = provider_error_diagnostic(&e);
@@ -3346,6 +4048,18 @@ impl ModelProvider for ReliableModelProvider {
                                     ),
                                     "Non-retryable error, moving on"
                                 );
+                                if has_typed_non_retryable_marker(&e) {
+                                    terminal_provider_keys.insert(entry.cooldown_key.clone());
+                                }
+                                // A quota refusal that states its reset time
+                                // keeps the provider out until then, not only
+                                // for this call.
+                                if rate_limited
+                                    && self.model_providers.len() > 1
+                                    && parse_stated_reset_ms(&e).is_some()
+                                {
+                                    self.cool_down_rate_limited_provider(entry, served_model, &e);
+                                }
                                 final_cause_provider = Some(entry.candidate_name().to_string());
                                 break;
                             }
@@ -3406,30 +4120,45 @@ impl ModelProvider for ReliableModelProvider {
                 .as_deref()
                 .or_else(|| self.configured_provider_identity()),
             failures,
-            None,
+            rejected_attempt_usage,
             final_cause_is_semantic_empty,
+            final_refusal,
         ))
+    }
+
+    fn supports_single_tool_rounds(&self, model: &str) -> bool {
+        !self.model_providers.is_empty()
+            && self.model_chain(model).iter().all(|model| {
+                self.model_providers.iter().all(|entry| {
+                    entry
+                        .provider()
+                        .supports_single_tool_rounds(entry.served_model(model))
+                })
+            })
     }
 
     fn capabilities(&self) -> crate::traits::ProviderCapabilities {
         let mut capabilities = self
             .model_providers
-            .first()
+            .iter()
+            .find(|entry| Self::provider_allowed_for_turn(entry))
             .map(|entry| entry.provider().capabilities())
             .unwrap_or_default();
         // A request may advance past the primary after a retryable failure.
         // Report vision only when every reachable provider can accept images;
         // otherwise the turn engine must select a dedicated vision route before
         // dispatch instead of admitting an image that a fallback could reject.
-        capabilities.vision = !self.model_providers.is_empty()
+        capabilities.vision = self.eligible_provider_count() > 0
             && self
                 .model_providers
                 .iter()
+                .filter(|entry| Self::provider_allowed_for_turn(entry))
                 .all(|entry| entry.provider().supports_vision());
-        capabilities.native_tool_calling = !self.model_providers.is_empty()
+        capabilities.native_tool_calling = self.eligible_provider_count() > 0
             && self
                 .model_providers
                 .iter()
+                .filter(|entry| Self::provider_allowed_for_turn(entry))
                 .all(|entry| entry.provider().supports_native_tools());
         capabilities
     }
@@ -3437,21 +4166,27 @@ impl ModelProvider for ReliableModelProvider {
     fn capabilities_for_model(&self, model: &str) -> crate::traits::ProviderCapabilities {
         let mut capabilities = self
             .model_providers
-            .first()
+            .iter()
+            .find(|entry| Self::provider_allowed_for_turn(entry))
             .map(|entry| entry.provider().capabilities_for_model(model))
             .unwrap_or_default();
-        capabilities.vision = !self.model_providers.is_empty()
+        capabilities.vision = self.eligible_provider_count() > 0
             && self
                 .model_providers
                 .iter()
+                .filter(|entry| Self::provider_allowed_for_turn(entry))
                 .all(|entry| entry.provider().capabilities_for_model(model).vision);
-        capabilities.native_tool_calling = !self.model_providers.is_empty()
-            && self.model_providers.iter().all(|entry| {
-                entry
-                    .provider()
-                    .capabilities_for_model(model)
-                    .native_tool_calling
-            });
+        capabilities.native_tool_calling = self.eligible_provider_count() > 0
+            && self
+                .model_providers
+                .iter()
+                .filter(|entry| Self::provider_allowed_for_turn(entry))
+                .all(|entry| {
+                    entry
+                        .provider()
+                        .capabilities_for_model(model)
+                        .native_tool_calling
+                });
         capabilities
     }
 
@@ -3464,6 +4199,7 @@ impl ModelProvider for ReliableModelProvider {
         // the primary's own limitation as a fallback's.
         self.model_providers
             .iter()
+            .filter(|entry| Self::provider_allowed_for_turn(entry))
             .enumerate()
             .find(|(_, entry)| !entry.provider().capabilities_for_model(model).vision)
             .and_then(|(index, entry)| (index != 0).then(|| entry.candidate_name().to_string()))
@@ -3473,7 +4209,11 @@ impl ModelProvider for ReliableModelProvider {
         let mut has_native = false;
         let mut has_text_only = false;
 
-        for entry in &self.model_providers {
+        for entry in self
+            .model_providers
+            .iter()
+            .filter(|entry| Self::provider_allowed_for_turn(entry))
+        {
             let provider = entry.provider();
             if provider.has_mixed_native_tool_support_for_model(model) {
                 return true;
@@ -3495,10 +4235,11 @@ impl ModelProvider for ReliableModelProvider {
         // The turn loop selects one tool protocol before Reliable chooses a
         // candidate. A native request is therefore safe only when every
         // candidate the request may reach accepts native tool specifications.
-        !self.model_providers.is_empty()
+        self.eligible_provider_count() > 0
             && self
                 .model_providers
                 .iter()
+                .filter(|entry| Self::provider_allowed_for_turn(entry))
                 .all(|entry| entry.provider().supports_native_tools())
     }
 
@@ -3534,16 +4275,30 @@ impl ModelProvider for ReliableModelProvider {
         let mut failures = FailureEvents::default();
         let mut attempts_for_call = 0;
         let mut terminal_failure = None;
+        let mut final_refusal = None;
+        let mut refusal_seen = None;
         let mut final_cause_is_semantic_empty = stream_recovery_was_semantic_empty();
+        let mut terminal_provider_keys = HashSet::new();
         let mut rejected_attempt_usage = None;
         let mut final_cause_provider = None;
 
+        let has_other_candidate = models.len().saturating_mul(self.eligible_provider_count()) > 1;
+
         for (model_slot, current_model) in models.iter().enumerate() {
             for (entry_index, entry) in self.model_providers.iter().enumerate() {
-                let Some(retry_limit) = self.effective_retry_limit(model_slot, entry_index) else {
+                if !Self::provider_allowed_for_turn(entry) {
+                    Self::log_provider_policy_skip(entry);
+                    continue;
+                }
+                let Some(retry_limit) =
+                    self.effective_retry_limit(model_slot, entry_index, has_other_candidate)
+                else {
                     final_cause_provider = Some(entry.candidate_name().to_string());
                     continue;
                 };
+                if terminal_provider_keys.contains(&entry.cooldown_key) {
+                    continue;
+                }
                 let provider_name = entry.display_name.as_str();
                 let served_model = entry.served_model(current_model);
                 if self.provider_should_skip_for_cooldown(entry) {
@@ -3558,6 +4313,7 @@ impl ModelProvider for ReliableModelProvider {
 
                 for attempt in 0..=retry_limit {
                     attempts_for_call += 1;
+                    commit_safeguard_fallback(None);
                     match with_exact_dispatch_route(
                         entry.cooldown_key.clone(),
                         entry.served_model(current_model).to_string(),
@@ -3652,9 +4408,11 @@ impl ModelProvider for ReliableModelProvider {
                                 record_successful_provider_fallback(None);
                                 record_accepted_attempt(entry, current_model, None);
                             }
+                            record_refusal_rescue(&refusal_seen, model, served_model);
                             return Ok(resp);
                         }
                         Err(e) => {
+                            remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
                             if is_semantic_empty_completion_error(&e) {
                                 if attempt < retry_limit {
                                     self.backoff_after_empty_completion(
@@ -3685,7 +4443,8 @@ impl ModelProvider for ReliableModelProvider {
                                 break;
                             }
                             final_cause_is_semantic_empty = false;
-                            if is_context_window_exceeded(&e) {
+                            final_refusal = e.downcast_ref::<AnthropicRefusalError>().cloned();
+                            if is_context_window_exceeded(&e) && !is_non_retryable(&e) {
                                 let diagnostic = provider_error_diagnostic(&e);
                                 push_failure(
                                     &mut failures,
@@ -3706,11 +4465,16 @@ impl ModelProvider for ReliableModelProvider {
                                     failures,
                                     rejected_attempt_usage,
                                     false,
+                                    None,
                                 ));
                             }
 
                             let non_retryable_rate_limit = is_non_retryable_rate_limit(&e);
-                            let non_retryable = is_non_retryable(&e) || non_retryable_rate_limit;
+                            // Typed terminal decisions and business quota
+                            // win; overload wording only downgrades
+                            // heuristic non-retryable text (see
+                            // `is_terminal_provider_failure`).
+                            let non_retryable = is_terminal_provider_failure(&e);
                             let rate_limited = is_rate_limited(&e);
                             let failure_reason = failure_reason(rate_limited, non_retryable);
                             let diagnostic = provider_error_diagnostic(&e);
@@ -3760,6 +4524,18 @@ impl ModelProvider for ReliableModelProvider {
                                     ),
                                     "Non-retryable error, moving on"
                                 );
+                                if has_typed_non_retryable_marker(&e) {
+                                    terminal_provider_keys.insert(entry.cooldown_key.clone());
+                                }
+                                // A quota refusal that states its reset time
+                                // keeps the provider out until then, not only
+                                // for this call.
+                                if rate_limited
+                                    && self.model_providers.len() > 1
+                                    && parse_stated_reset_ms(&e).is_some()
+                                {
+                                    self.cool_down_rate_limited_provider(entry, served_model, &e);
+                                }
                                 final_cause_provider = Some(entry.candidate_name().to_string());
                                 break;
                             }
@@ -3822,6 +4598,7 @@ impl ModelProvider for ReliableModelProvider {
             failures,
             rejected_attempt_usage,
             final_cause_is_semantic_empty,
+            final_refusal,
         ))
     }
 
@@ -3831,21 +4608,82 @@ impl ModelProvider for ReliableModelProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<ChatResponse> {
+        self.chat_with_tool_round_policy(
+            request,
+            model,
+            temperature,
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+        )
+        .await
+    }
+
+    async fn chat_with_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    ) -> anyhow::Result<ChatResponse> {
         mark_current_dispatch_composite();
         let models = self.model_chain(model);
         let mut failures = FailureEvents::default();
-        let mut attempts_for_call = 0;
-        let mut terminal_failure = None;
+        let mut streamed_refusal = take_stream_refusal_recovery();
+        let mut refusal_seen = streamed_refusal.clone();
         let mut final_cause_is_semantic_empty = stream_recovery_was_semantic_empty();
-        let mut rejected_attempt_usage = None;
-        let mut final_cause_provider = None;
+        let mut terminal_provider_keys = HashSet::new();
+        let mut rejected_attempt_usage = streamed_refusal
+            .as_ref()
+            .and_then(|refusal| refusal.usage.as_deref().cloned());
+        // A streamed refusal is already a terminal typed failure for its
+        // exact physical candidate. Retain it while skipping that candidate's
+        // non-streaming replay; a later distinct failure deliberately
+        // overwrites this cause below.
+        let mut attempts_for_call = 0;
+        let mut terminal_failure = streamed_refusal
+            .as_ref()
+            .and_then(|refusal| self.streamed_refusal_failure(refusal, model));
+        let mut final_refusal = streamed_refusal.clone();
+        let mut final_cause_provider = streamed_refusal
+            .as_ref()
+            .and_then(|refusal| refusal.attempted_candidate.clone());
+
+        let has_other_candidate = models.len().saturating_mul(self.eligible_provider_count()) > 1;
 
         for (model_slot, current_model) in models.iter().enumerate() {
             for (entry_index, entry) in self.model_providers.iter().enumerate() {
-                let Some(retry_limit) = self.effective_retry_limit(model_slot, entry_index) else {
+                if !Self::provider_allowed_for_turn(entry) {
+                    Self::log_provider_policy_skip(entry);
+                    continue;
+                }
+                let skip_streamed_refusal = streamed_refusal.as_ref().is_some_and(|refusal| {
+                    refusal.requested_model == *current_model
+                        && model_slot == 0
+                        && refusal.attempted_candidate_index.map_or_else(
+                            || {
+                                refusal
+                                    .attempted_candidate
+                                    .as_deref()
+                                    .map_or(entry_index == 0, |candidate| {
+                                        candidate == entry.candidate_name()
+                                    })
+                            },
+                            |index| index == entry_index,
+                        )
+                });
+                if skip_streamed_refusal {
+                    final_cause_provider = Some(entry.candidate_name().to_string());
+                    streamed_refusal = None;
+                    continue;
+                }
+                let Some(retry_limit) =
+                    self.effective_retry_limit(model_slot, entry_index, has_other_candidate)
+                else {
                     final_cause_provider = Some(entry.candidate_name().to_string());
                     continue;
                 };
+                if terminal_provider_keys.contains(&entry.cooldown_key) {
+                    continue;
+                }
                 let provider_name = entry.display_name.as_str();
                 let served_model = entry.served_model(current_model);
                 if self.provider_should_skip_for_cooldown(entry) {
@@ -3859,6 +4697,7 @@ impl ModelProvider for ReliableModelProvider {
                 let mut last_diagnostic: Option<ProviderErrorDiagnostic> = None;
 
                 for attempt in 0..=retry_limit {
+                    commit_safeguard_fallback(None);
                     let req = ChatRequest {
                         messages: request.messages,
                         tools: request.tools,
@@ -3868,10 +4707,11 @@ impl ModelProvider for ReliableModelProvider {
                     match with_exact_dispatch_route(
                         entry.cooldown_key.clone(),
                         entry.served_model(current_model).to_string(),
-                        ProviderDispatch::from_ref(entry.provider()).chat(
+                        ProviderDispatch::from_ref(entry.provider()).chat_with_tool_round_policy(
                             req,
                             served_model,
                             temperature,
+                            policy,
                         ),
                     )
                     .await
@@ -3958,9 +4798,11 @@ impl ModelProvider for ReliableModelProvider {
                                 record_successful_provider_fallback(None);
                                 record_accepted_attempt(entry, current_model, None);
                             }
+                            record_refusal_rescue(&refusal_seen, model, served_model);
                             return Ok(resp);
                         }
                         Err(e) => {
+                            remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
                             if is_semantic_empty_completion_error(&e) {
                                 if attempt < retry_limit {
                                     self.backoff_after_empty_completion(
@@ -3991,7 +4833,8 @@ impl ModelProvider for ReliableModelProvider {
                                 break;
                             }
                             final_cause_is_semantic_empty = false;
-                            if is_context_window_exceeded(&e) {
+                            final_refusal = e.downcast_ref::<AnthropicRefusalError>().cloned();
+                            if is_context_window_exceeded(&e) && !is_non_retryable(&e) {
                                 let diagnostic = provider_error_diagnostic(&e);
                                 push_failure(
                                     &mut failures,
@@ -4012,11 +4855,16 @@ impl ModelProvider for ReliableModelProvider {
                                     failures,
                                     rejected_attempt_usage,
                                     false,
+                                    None,
                                 ));
                             }
 
                             let non_retryable_rate_limit = is_non_retryable_rate_limit(&e);
-                            let non_retryable = is_non_retryable(&e) || non_retryable_rate_limit;
+                            // Typed terminal decisions and business quota
+                            // win; overload wording only downgrades
+                            // heuristic non-retryable text (see
+                            // `is_terminal_provider_failure`).
+                            let non_retryable = is_terminal_provider_failure(&e);
                             let rate_limited = is_rate_limited(&e);
                             let failure_reason = failure_reason(rate_limited, non_retryable);
                             let diagnostic = provider_error_diagnostic(&e);
@@ -4066,6 +4914,18 @@ impl ModelProvider for ReliableModelProvider {
                                     ),
                                     "Non-retryable error, moving on"
                                 );
+                                if has_typed_non_retryable_marker(&e) {
+                                    terminal_provider_keys.insert(entry.cooldown_key.clone());
+                                }
+                                // A quota refusal that states its reset time
+                                // keeps the provider out until then, not only
+                                // for this call.
+                                if rate_limited
+                                    && self.model_providers.len() > 1
+                                    && parse_stated_reset_ms(&e).is_some()
+                                {
+                                    self.cool_down_rate_limited_provider(entry, served_model, &e);
+                                }
                                 final_cause_provider = Some(entry.candidate_name().to_string());
                                 break;
                             }
@@ -4132,18 +4992,24 @@ impl ModelProvider for ReliableModelProvider {
             failures,
             rejected_attempt_usage,
             final_cause_is_semantic_empty,
+            final_refusal,
         ))
     }
 
     fn supports_streaming(&self) -> bool {
+        // A streaming-capable fallback may serve a turn whose selected
+        // primary disclaims streaming, but effort routing narrows that set.
+        // Capability discovery and dispatch must inspect the same candidates.
         self.model_providers
             .iter()
+            .filter(|entry| Self::provider_allowed_for_turn(entry))
             .any(|entry| entry.provider().supports_streaming())
     }
 
     fn supports_streaming_tool_events(&self) -> bool {
         self.model_providers
             .iter()
+            .filter(|entry| Self::provider_allowed_for_turn(entry))
             .any(|entry| entry.provider().supports_streaming_tool_events())
     }
 
@@ -4154,10 +5020,32 @@ impl ModelProvider for ReliableModelProvider {
         temperature: Option<f64>,
         options: StreamOptions,
     ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+        self.stream_chat_with_tool_round_policy(
+            request,
+            model,
+            temperature,
+            options,
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+        )
+    }
+
+    fn stream_chat_with_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        options: StreamOptions,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
         mark_current_dispatch_composite();
+        commit_safeguard_fallback(None);
         let needs_tool_events = request.tools.is_some_and(|tools| !tools.is_empty());
 
         for (entry_index, entry) in self.model_providers.iter().enumerate() {
+            if !Self::provider_allowed_for_turn(entry) {
+                Self::log_provider_policy_skip(entry);
+                continue;
+            }
             let provider_name = entry.display_name.as_str();
             let model_provider = entry.provider();
             if !model_provider.supports_streaming() || !options.enabled {
@@ -4180,6 +5068,7 @@ impl ModelProvider for ReliableModelProvider {
                 .unwrap_or(model)
                 .to_string();
             let served_model = entry.served_model(&current_model).to_string();
+            let streamed_candidate = entry.candidate_name().to_string();
             let fallback_record = ProviderFallbackRecord::new_if_true_fallback(
                 self.model_providers
                     .first()
@@ -4203,13 +5092,23 @@ impl ModelProvider for ReliableModelProvider {
             let stream = stream_with_exact_dispatch_route(
                 entry.cooldown_key.clone(),
                 served_model.clone(),
-                ProviderDispatch::from_ref(model_provider).stream_chat(
+                ProviderDispatch::from_ref(model_provider).stream_chat_with_tool_round_policy(
                     req,
-                    &current_model,
+                    &served_model,
                     temperature,
                     options,
+                    policy,
                 ),
             );
+            let stream = stream
+                .map(move |mut event| {
+                    if let Err(StreamError::ModelRefusal(ref mut refusal)) = event {
+                        refusal.attempted_candidate = Some(streamed_candidate.clone());
+                        refusal.attempted_candidate_index = Some(entry_index);
+                    }
+                    event
+                })
+                .boxed();
             let stream = stream_with_recovery_identity(stream, 0, entry_index, self.max_retries);
             let stream = stream_with_terminal_metadata(
                 stream,
@@ -4259,6 +5158,10 @@ impl ModelProvider for ReliableModelProvider {
         // Try each model_provider/model combination for streaming
         // For streaming, we use the first model_provider that supports it and has streaming enabled
         for (provider_index, entry) in self.model_providers.iter().enumerate() {
+            if !Self::provider_allowed_for_turn(entry) {
+                Self::log_provider_policy_skip(entry);
+                continue;
+            }
             let provider_name = entry.display_name.as_str();
             let model_provider = entry.provider();
             if !model_provider.supports_streaming() || !options.enabled {
@@ -4301,7 +5204,7 @@ impl ModelProvider for ReliableModelProvider {
                 ProviderDispatch::from_ref(model_provider).stream_chat_with_system(
                     system_prompt,
                     message,
-                    &current_model,
+                    &served_model,
                     temperature,
                     options,
                 ),
@@ -4351,6 +5254,10 @@ impl ModelProvider for ReliableModelProvider {
         // Mirrors stream_chat_with_system but delegates to the underlying
         // model_provider's stream_chat_with_history, preserving the full conversation.
         for (provider_index, entry) in self.model_providers.iter().enumerate() {
+            if !Self::provider_allowed_for_turn(entry) {
+                Self::log_provider_policy_skip(entry);
+                continue;
+            }
             let provider_name = entry.display_name.as_str();
             let model_provider = entry.provider();
             if !model_provider.supports_streaming() || !options.enabled {
@@ -4388,7 +5295,7 @@ impl ModelProvider for ReliableModelProvider {
                 served_model.clone(),
                 ProviderDispatch::from_ref(model_provider).stream_chat_with_history(
                     messages,
-                    &current_model,
+                    &served_model,
                     temperature,
                     options,
                 ),
@@ -4454,6 +5361,156 @@ mod tests {
     use futures_util::StreamExt;
     use std::sync::Arc;
     use zeroclaw_api::tool::ToolSpec;
+
+    struct PolicyProbeProvider {
+        fail: bool,
+        stream_calls: Arc<AtomicUsize>,
+        chat_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for PolicyProbeProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.chat_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail {
+                anyhow::bail!("provider unavailable");
+            }
+            Ok("cloud response".into())
+        }
+
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        fn stream_chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+            _options: StreamOptions,
+        ) -> stream::BoxStream<'static, StreamResult<StreamChunk>> {
+            self.stream_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail {
+                stream::once(async { Err(StreamError::ModelProvider("stream unavailable".into())) })
+                    .boxed()
+            } else {
+                stream::iter(vec![Ok(StreamChunk::final_chunk())]).boxed()
+            }
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for PolicyProbeProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "PolicyProbeProvider"
+        }
+    }
+
+    fn effort_policy_probe_provider() -> (
+        ReliableModelProvider,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+    ) {
+        let local_stream = Arc::new(AtomicUsize::new(0));
+        let local_chat = Arc::new(AtomicUsize::new(0));
+        let cloud_stream = Arc::new(AtomicUsize::new(0));
+        let cloud_chat = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new(
+            "effort",
+            vec![
+                (
+                    "ollama.local".into(),
+                    Box::new(PolicyProbeProvider {
+                        fail: true,
+                        stream_calls: Arc::clone(&local_stream),
+                        chat_calls: Arc::clone(&local_chat),
+                    }),
+                ),
+                (
+                    "openai.backup".into(),
+                    Box::new(PolicyProbeProvider {
+                        fail: false,
+                        stream_calls: Arc::clone(&cloud_stream),
+                        chat_calls: Arc::clone(&cloud_chat),
+                    }),
+                ),
+            ],
+            0,
+            1,
+        );
+        (provider, local_stream, local_chat, cloud_stream, cloud_chat)
+    }
+
+    #[tokio::test]
+    async fn effort_policy_blocks_cloud_fallback_and_stream_recovery() {
+        let (provider, local_stream, local_chat, cloud_stream, cloud_chat) =
+            effort_policy_probe_provider();
+        let allowed = Arc::new(HashSet::from(["ollama.local".to_string()]));
+        let messages = vec![ChatMessage::user("private prompt")];
+
+        scope_provider_attempt_allowlist(Some(allowed), async {
+            let mut stream = provider.stream_chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                },
+                "local-model",
+                None,
+                StreamOptions::new(true),
+            );
+            assert!(stream.next().await.unwrap().is_err());
+            assert!(
+                provider
+                    .chat(
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None,
+                        },
+                        "local-model",
+                        None,
+                    )
+                    .await
+                    .is_err()
+            );
+        })
+        .await;
+
+        assert_eq!(local_stream.load(Ordering::SeqCst), 1);
+        assert_eq!(local_chat.load(Ordering::SeqCst), 1);
+        assert_eq!(cloud_stream.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            cloud_chat.load(Ordering::SeqCst),
+            0,
+            "a local decision must not disclose the prompt through fallback"
+        );
+
+        assert_eq!(
+            provider
+                .chat_with_system(None, "ordinary prompt", "local-model", None)
+                .await
+                .expect("unrestricted reliability still reaches fallback"),
+            "cloud response"
+        );
+        assert_eq!(cloud_chat.load(Ordering::SeqCst), 1);
+    }
 
     fn drain_captured_events(
         rx: &mut tokio::sync::broadcast::Receiver<serde_json::Value>,
@@ -4546,6 +5603,458 @@ mod tests {
         fn alias(&self) -> &str {
             "MockModelProvider"
         }
+    }
+
+    struct MarkerErrorProvider {
+        calls: Arc<AtomicUsize>,
+        error: &'static str,
+    }
+
+    impl MarkerErrorProvider {
+        fn failure(&self) -> anyhow::Error {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            anyhow::Error::new(crate::traits::NonRetryableProviderError::new(self.error))
+        }
+    }
+
+    enum RefusalThenFailureMode {
+        Refusal,
+        Failure,
+    }
+
+    struct RefusalThenFailureStub {
+        mode: RefusalThenFailureMode,
+    }
+
+    impl RefusalThenFailureStub {
+        fn outcome(&self, model: &str) -> anyhow::Result<ChatResponse> {
+            match self.mode {
+                RefusalThenFailureMode::Refusal => Err(anyhow::Error::new(AnthropicRefusalError {
+                    requested_model: model.to_string(),
+                    category: Some("test-category".to_string()),
+                    usage: Some(Box::new(TokenUsage {
+                        input_tokens: Some(7),
+                        output_tokens: Some(3),
+                        cached_input_tokens: None,
+                        cache_creation_input_tokens: None,
+                    })),
+                    attempted_candidate: None,
+                    attempted_candidate_index: None,
+                })),
+                RefusalThenFailureMode::Failure => {
+                    anyhow::bail!("500 later provider failure")
+                }
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for MarkerErrorProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Err(self.failure())
+        }
+
+        async fn chat_with_history(
+            &self,
+            _messages: &[ChatMessage],
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Err(self.failure())
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for MarkerErrorProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "MarkerErrorProvider"
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for RefusalThenFailureStub {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.outcome(model)
+                .map(|response| response.text.unwrap_or_default())
+        }
+
+        async fn chat_with_history(
+            &self,
+            _messages: &[ChatMessage],
+            model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.outcome(model)
+                .map(|response| response.text.unwrap_or_default())
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            self.outcome(model)
+        }
+
+        async fn chat_with_tools(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &[serde_json::Value],
+            model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            self.outcome(model)
+        }
+
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for RefusalThenFailureStub {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "RefusalThenFailureStub"
+        }
+    }
+
+    fn refusal_then_failure_reliable() -> ReliableModelProvider {
+        ReliableModelProvider::new_with_entries(
+            "test",
+            vec![
+                ReliableModelProviderEntry::new_pinned(
+                    "anthropic",
+                    "anthropic.primary",
+                    "anthropic-primary",
+                    "claude-primary",
+                    Box::new(RefusalThenFailureStub {
+                        mode: RefusalThenFailureMode::Refusal,
+                    }),
+                ),
+                ReliableModelProviderEntry::new_pinned(
+                    "other",
+                    "other.fallback",
+                    "other-fallback",
+                    "fallback-model",
+                    Box::new(RefusalThenFailureStub {
+                        mode: RefusalThenFailureMode::Failure,
+                    }),
+                ),
+            ],
+            0,
+            1,
+        )
+    }
+
+    fn assert_later_failure_keeps_refusal_usage(error: &anyhow::Error) {
+        let terminal = terminal_provider_failure(error).expect("exhaustion must be typed");
+        assert_eq!(terminal.actual_model(), "fallback-model");
+        assert!(below_terminal_record(error).contains("All model providers/models failed"));
+        assert!(
+            !error
+                .chain()
+                .any(|cause| cause.is::<AnthropicRefusalError>()),
+            "the earlier refusal must not replace the later terminal cause: {error:#}"
+        );
+        let usage = crate::rejected_attempt_usage_from_error(error)
+            .expect("the earlier refusal's billed usage must survive");
+        assert_eq!(usage.input_tokens, Some(7));
+        assert_eq!(usage.output_tokens, Some(3));
+    }
+
+    #[tokio::test]
+    async fn later_provider_failure_supersedes_refusal_across_all_call_forms() {
+        let messages = vec![ChatMessage::user("hello")];
+        let tools = vec![serde_json::json!({"name": "noop"})];
+
+        let error = refusal_then_failure_reliable()
+            .chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                },
+                "claude-primary",
+                Some(0.0),
+            )
+            .await
+            .expect_err("chat must report the later failure");
+        assert_later_failure_keeps_refusal_usage(&error);
+
+        let error = refusal_then_failure_reliable()
+            .chat_with_tools(&messages, &tools, "claude-primary", Some(0.0))
+            .await
+            .expect_err("chat_with_tools must report the later failure");
+        assert_later_failure_keeps_refusal_usage(&error);
+
+        let error = refusal_then_failure_reliable()
+            .chat_with_history(&messages, "claude-primary", Some(0.0))
+            .await
+            .expect_err("chat_with_history must report the later failure");
+        assert_later_failure_keeps_refusal_usage(&error);
+
+        let error = refusal_then_failure_reliable()
+            .chat_with_system(None, "hello", "claude-primary", Some(0.0))
+            .await
+            .expect_err("chat_with_system must report the later failure");
+        assert_later_failure_keeps_refusal_usage(&error);
+    }
+
+    #[tokio::test]
+    async fn transient_error_hint_finds_refusal_beneath_reliable_envelopes() {
+        let exhausted_refusal = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![ReliableModelProviderEntry::new_pinned(
+                "anthropic",
+                "anthropic.primary",
+                "anthropic-primary",
+                "claude-primary",
+                Box::new(RefusalThenFailureStub {
+                    mode: RefusalThenFailureMode::Refusal,
+                }),
+            )],
+            0,
+            1,
+        );
+        let error = exhausted_refusal
+            .chat_with_system(None, "hello", "claude-primary", Some(0.0))
+            .await
+            .expect_err("a single refusing candidate exhausts the chain");
+        assert!(
+            error.downcast_ref::<AnthropicRefusalError>().is_none(),
+            "the refusal must sit beneath the rejected-usage envelope: {error:#}"
+        );
+        assert!(crate::model_refusal_from_error(&error).is_some());
+        assert!(
+            transient_error_hint(&error).is_some_and(|hint| hint.contains("safety system")),
+            "an exhausted refusal must select the safety-specific hint"
+        );
+
+        let error = refusal_then_failure_reliable()
+            .chat_with_system(None, "hello", "claude-primary", Some(0.0))
+            .await
+            .expect_err("the later failure is terminal");
+        assert!(crate::model_refusal_from_error(&error).is_none());
+        assert!(
+            transient_error_hint(&error).is_none_or(|hint| !hint.contains("safety system")),
+            "a later non-refusal failure keeps the generic guidance"
+        );
+    }
+
+    /// Leaf stub for an ordinary transport failure that precedes a fallback.
+    struct UnavailableStub;
+
+    #[async_trait]
+    impl ModelProvider for UnavailableStub {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("503 service unavailable")
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            anyhow::bail!("503 service unavailable")
+        }
+    }
+    impl ::zeroclaw_api::attribution::Attributable for UnavailableStub {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "UnavailableStub"
+        }
+    }
+
+    /// Leaf stub whose accepted attempt was served by its own server-side
+    /// fallback, recorded the way the native Anthropic client records it.
+    struct ServerFallbackStub {
+        served_model: &'static str,
+    }
+
+    impl ServerFallbackStub {
+        fn serve(&self, requested_model: &str) -> String {
+            commit_safeguard_fallback(Some(SafeguardFallbackNotice {
+                kind: SafeguardFallbackKind::ServerSide,
+                requested_model: requested_model.to_string(),
+                served_model: self.served_model.to_string(),
+                category: None,
+            }));
+            "served by fallback".to_string()
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for ServerFallbackStub {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok(self.serve(model))
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            Ok(ChatResponse {
+                text: Some(self.serve(model)),
+                tool_calls: Vec::new(),
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+    }
+    impl ::zeroclaw_api::attribution::Attributable for ServerFallbackStub {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "ServerFallbackStub"
+        }
+    }
+
+    /// Primary model A on a pinned entry, a separate pinned client fallback
+    /// entry using model B, and B's request served by its server fallback C.
+    fn pinned_server_fallback_reliable(primary: Box<dyn ModelProvider>) -> ReliableModelProvider {
+        ReliableModelProvider::new_with_entries(
+            "test",
+            vec![
+                ReliableModelProviderEntry::new_pinned(
+                    "anthropic",
+                    "anthropic.primary",
+                    "anthropic-primary",
+                    "model-a",
+                    primary,
+                ),
+                ReliableModelProviderEntry::new_pinned(
+                    "anthropic",
+                    "anthropic.fallback",
+                    "anthropic-fallback",
+                    "model-b",
+                    Box::new(ServerFallbackStub {
+                        served_model: "model-c",
+                    }),
+                ),
+            ],
+            0,
+            1,
+        )
+    }
+
+    async fn accepted_route_records(
+        provider: &ReliableModelProvider,
+    ) -> (
+        anyhow::Result<String>,
+        Option<ProviderFallbackInfo>,
+        Option<SafeguardFallbackNotice>,
+    ) {
+        crate::scope_safeguard_fallback(scope_provider_fallback(async {
+            let response = provider
+                .chat_with_system(None, "hello", "model-a", Some(0.0))
+                .await;
+            (
+                response,
+                take_last_provider_fallback(),
+                take_last_safeguard_fallback(),
+            )
+        }))
+        .await
+    }
+
+    #[tokio::test]
+    async fn ordinary_failure_then_pinned_server_fallback_keeps_both_route_legs() {
+        let provider = pinned_server_fallback_reliable(Box::new(UnavailableStub));
+        let (response, fallback, notice) = accepted_route_records(&provider).await;
+
+        assert_eq!(response.unwrap(), "served by fallback");
+        let fallback = fallback.expect("the ordinary A to B recovery is recorded");
+        assert_eq!(fallback.requested_model, "model-a");
+        assert_eq!(fallback.actual_model, "model-b");
+        let notice = notice.expect("the server-side B to C switch is recorded");
+        assert_eq!(
+            notice.kind,
+            SafeguardFallbackKind::ServerSide,
+            "an ordinary failure must not be described as a refusal-triggered client recovery"
+        );
+        assert_eq!(notice.requested_model, "model-b");
+        assert_eq!(notice.served_model, "model-c");
+
+        let visible = crate::visible_provider_fallback(Some(&fallback), Some(&notice))
+            .expect("the A to B leg is the only record naming the original request");
+        assert_eq!(visible.requested_model, "model-a");
+        assert_eq!(visible.actual_model, "model-b");
+    }
+
+    #[tokio::test]
+    async fn refusal_then_pinned_server_fallback_composes_one_client_and_server_notice() {
+        let provider = pinned_server_fallback_reliable(Box::new(RefusalThenFailureStub {
+            mode: RefusalThenFailureMode::Refusal,
+        }));
+        let (response, fallback, notice) = accepted_route_records(&provider).await;
+
+        assert_eq!(response.unwrap(), "served by fallback");
+        let fallback = fallback.expect("the client recovery is still recorded");
+        assert_eq!(fallback.requested_model, "model-a");
+        let notice = notice.expect("refusal recovery composes the accepted route");
+        assert_eq!(notice.kind, SafeguardFallbackKind::ClientAndServer);
+        assert_eq!(notice.requested_model, "model-a");
+        assert_eq!(notice.served_model, "model-c");
+        assert_eq!(notice.category.as_deref(), Some("test-category"));
+        assert!(
+            crate::visible_provider_fallback(Some(&fallback), Some(&notice)).is_none(),
+            "the composed notice already names the original request"
+        );
     }
 
     /// Mock that records which model was used for each call.
@@ -5184,6 +6693,7 @@ mod tests {
                 input_tokens: Some(10),
                 output_tokens: Some(5),
                 cached_input_tokens: None,
+                cache_creation_input_tokens: None,
             },
             FailureEvents::default(),
             anyhow::Error::new(TerminalProviderTypedError),
@@ -5250,6 +6760,7 @@ mod tests {
                     input_tokens: Some(10),
                     output_tokens: Some(5),
                     cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
                 }),
                 reasoning_content: None,
             })
@@ -5270,6 +6781,7 @@ mod tests {
                     input_tokens: Some(10),
                     output_tokens: Some(5),
                     cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
                 }),
                 reasoning_content: None,
             })
@@ -5316,6 +6828,7 @@ mod tests {
                     input_tokens: Some(10),
                     output_tokens: Some(5),
                     cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
                 }),
                 reasoning_content: None,
             })
@@ -5336,6 +6849,7 @@ mod tests {
                     input_tokens: Some(10),
                     output_tokens: Some(5),
                     cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
                 }),
                 reasoning_content: None,
             })
@@ -7727,6 +9241,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exhaustion_after_an_auth_failure_keeps_the_typed_auth_record() {
+        let model_provider = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "p1".into(),
+                Box::new(MockModelProvider {
+                    calls: Arc::new(AtomicUsize::new(0)),
+                    fail_until_attempt: usize::MAX,
+                    response: "never",
+                    error: "401 Unauthorized: invalid api key",
+                }),
+            )],
+            0,
+            1,
+        );
+
+        let err = model_provider
+            .simple_chat("hello", "test", Some(0.0))
+            .await
+            .expect_err("the only model_provider fails");
+        let terminal = terminal_provider_failure(&err).expect("exhaustion must be typed");
+        assert_eq!(terminal.diagnostic().kind(), "auth");
+        assert!(is_auth_error(&err), "typed auth must reach is_auth_error");
+        let aggregate = below_terminal_record(&err);
+        assert!(
+            aggregate.contains("All model providers/models failed"),
+            "got: {aggregate}"
+        );
+        assert!(
+            !format!("{err:#}").contains("invalid api key"),
+            "got: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn exhaustion_without_a_typed_record_carries_the_turn_stop() {
+        let err = ReliableModelProvider::new("test", vec![], 0, 1)
+            .simple_chat("hello", "test", Some(0.0))
+            .await
+            .expect_err("no candidate can serve the call");
+        assert!(terminal_provider_failure(&err).is_none());
+        assert_eq!(
+            turn_stop(&err).expect("exhaustion must be typed").code,
+            TurnStopCode::ProviderUnavailable
+        );
+    }
+
+    #[test]
+    fn a_typed_context_overflow_classifies_without_its_message() {
+        let err = zeroclaw_api::turn_stop::tag(
+            anyhow::Error::msg("upstream said something unhelpful"),
+            TurnStop::fatal(TurnStopCode::ContextOverflow, "context overflow"),
+        );
+        assert!(is_context_window_exceeded(&err));
+        assert!(!is_non_retryable(&err), "overflow stays retryable");
+    }
+
+    #[test]
+    fn an_untyped_string_error_still_classifies_through_the_fallback() {
+        let err = anyhow::Error::msg("prompt is too long for this model");
+        assert!(turn_stop(&err).is_none(), "external errors stay untyped");
+        assert!(is_context_window_exceeded(&err));
+        assert!(!is_non_retryable(&err));
+        assert!(is_auth_error(&anyhow::Error::msg("401 Unauthorized")));
+    }
+
+    #[tokio::test]
     async fn excessive_failure_events_are_bounded_without_provider_details() {
         const PROVIDER_COUNT: usize = 64;
         let providers: Vec<(String, Box<dyn ModelProvider>)> = (0..PROVIDER_COUNT)
@@ -7769,6 +9350,21 @@ mod tests {
     }
 
     #[test]
+    fn an_unsigned_thinking_rejection_is_not_retried() {
+        // The same history fails the same way on every attempt, streamed or not.
+        let message = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.3.content.0.thinking.signature: Field required"}}"#;
+        assert!(is_non_retryable(&anyhow::Error::msg(format!(
+            "Anthropic API error (400 Bad Request): {message}"
+        ))));
+        assert!(is_non_retryable(&anyhow::Error::new(
+            StreamError::HttpStatus {
+                status: 400,
+                message: message.to_string(),
+            }
+        )));
+    }
+
+    #[test]
     fn non_retryable_detects_common_patterns() {
         assert!(is_non_retryable(&anyhow::Error::msg("400 Bad Request")));
         assert!(is_non_retryable(&anyhow::Error::msg("401 Unauthorized")));
@@ -7805,6 +9401,331 @@ mod tests {
         assert!(!is_non_retryable(&anyhow::Error::msg(
             "OpenAI Codex stream error: Your input exceeds the context window of this model."
         )));
+    }
+
+    #[test]
+    fn typed_non_retryable_marker_takes_precedence_over_retryable_heuristics() {
+        let error = anyhow::Error::new(crate::traits::NonRetryableProviderError::new(
+            "provider explicitly rejected retry",
+        ))
+        .context("429 Too Many Requests");
+        assert!(is_non_retryable(&error));
+    }
+
+    #[test]
+    fn terminal_provider_failure_outranks_overload_wording() {
+        // A typed provider decision is definitive even when its message
+        // says "overloaded".
+        let typed = anyhow::Error::new(crate::traits::NonRetryableProviderError::new(
+            "backend overloaded, refusing further work",
+        ));
+        assert!(is_terminal_provider_failure(&typed));
+        // A business-quota 429 that mentions overload keeps the rate-limit
+        // policy, not the overload floor.
+        assert!(is_terminal_provider_failure(&anyhow::Error::msg(
+            "429 Too Many Requests: insufficient_quota, servers overloaded"
+        )));
+        // An auth failure with incidental 529 digits is not overloaded (a
+        // parsed client status outranks wording), so the heuristic
+        // non-retryable classification stands.
+        assert!(is_terminal_provider_failure(&anyhow::Error::msg(
+            "401 Unauthorized: request req_a529b"
+        )));
+        // An outer auth status stays terminal when the upstream body
+        // quotes an overload status: the marker layer reads the
+        // outermost status, and only status-shaped tokens count, so a
+        // nested "529" (or a queue-depth "52931") never clears it.
+        assert!(is_terminal_provider_failure(&anyhow::Error::msg(
+            "Gemini CLI OAuth refresh failed (HTTP 401 Unauthorized): {\"error_description\":\"upstream API error (529 <unknown status code>)\"}"
+        )));
+        assert!(is_terminal_provider_failure(&anyhow::Error::msg(
+            "Gemini CLI OAuth refresh failed (HTTP 401 Unauthorized): {\"error_description\":\"upstream API error (52931 queued requests)\"}"
+        )));
+        // A typed refusal is terminal (constructed offline, no live
+        // response needed).
+        let refusal = anyhow::Error::new(AnthropicRefusalError {
+            requested_model: "test-model".to_string(),
+            category: None,
+            usage: None,
+            attempted_candidate: None,
+            attempted_candidate_index: None,
+        });
+        assert!(is_terminal_provider_failure(&refusal));
+        // Overload wording alone is a transient shed: never terminal.
+        assert!(!is_terminal_provider_failure(&anyhow::Error::msg(
+            "Anthropic API error (529 <unknown status code>): overloaded"
+        )));
+        assert!(!is_terminal_provider_failure(&anyhow::Error::msg(
+            "ModelProvider error: overloaded_error: Overloaded"
+        )));
+        assert!(!is_terminal_provider_failure(&anyhow::Error::msg(
+            "503 Service Unavailable: OVERLOADED"
+        )));
+    }
+
+    #[tokio::test]
+    async fn reliable_provider_does_not_retry_a_typed_marker_with_retryable_text() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "primary".into(),
+                Box::new(MarkerErrorProvider {
+                    calls: Arc::clone(&calls),
+                    error: "429 Too Many Requests",
+                }),
+            )],
+            3,
+            1,
+        );
+
+        provider
+            .simple_chat("hello", "test", Some(0.0))
+            .await
+            .expect_err("typed provider failure should be terminal");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Overload wording inside a typed provider decision must not buy
+    /// retries: the marker is definitive, so `chat` fires exactly once and
+    /// the failure events record `non_retryable`.
+    #[tokio::test(start_paused = true)]
+    async fn chat_does_not_retry_typed_marker_with_overload_wording() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "primary".into(),
+                Box::new(MarkerErrorProvider {
+                    calls: Arc::clone(&calls),
+                    error: "backend overloaded, refusing further work",
+                }),
+            )],
+            2,
+            1,
+        );
+        let messages = vec![ChatMessage::user("hello")];
+        let err = provider
+            .chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                },
+                "test",
+                None,
+            )
+            .await
+            .expect_err("typed provider failure is terminal despite overload wording");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            below_terminal_record(&err).contains(": non_retryable;"),
+            "failure events must record non_retryable: {err}"
+        );
+    }
+
+    /// An auth failure whose message carries incidental 529 digits must not
+    /// be reclassified as overload: one attempt, `non_retryable` reason.
+    #[tokio::test]
+    async fn chat_with_system_does_not_retry_auth_failure_with_incidental_529_digits() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "primary".into(),
+                Box::new(MockModelProvider {
+                    calls: Arc::clone(&calls),
+                    fail_until_attempt: usize::MAX,
+                    response: "",
+                    error: "401 Unauthorized: request req_a529b",
+                }),
+            )],
+            2,
+            1,
+        );
+        let err = provider
+            .chat_with_system(None, "hello", "test", None)
+            .await
+            .expect_err("auth failure with incidental 529 digits must stay terminal");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            below_terminal_record(&err).contains(": non_retryable;"),
+            "failure events must record non_retryable: {err}"
+        );
+    }
+
+    /// An outer auth status with an overload status quoted from the
+    /// upstream body is terminal: the marker layer reads the outermost
+    /// status, so the `chat_with_tools` arm fails fast instead of
+    /// retrying the authentication failure against the same candidate.
+    #[tokio::test(start_paused = true)]
+    async fn chat_with_tools_does_not_retry_outer_auth_status_with_nested_529() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "primary".into(),
+                Box::new(MockModelProvider {
+                    calls: Arc::clone(&calls),
+                    fail_until_attempt: usize::MAX,
+                    response: "",
+                    error: "Gemini CLI OAuth refresh failed (HTTP 401 Unauthorized): {\"error_description\":\"upstream API error (529 <unknown status code>)\"}",
+                }),
+            )],
+            2,
+            1,
+        );
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {"name": "noop", "parameters": {}}
+        })];
+        let err = provider
+            .chat_with_tools(&[], &tools, "test", None)
+            .await
+            .expect_err("outer auth status with nested 529 must stay terminal");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            below_terminal_record(&err).contains(": non_retryable;"),
+            "failure events must record non_retryable: {err}"
+        );
+    }
+
+    /// A mixed quota/overload message is a business quota: one attempt on
+    /// the first candidate, then failover. The rate-limit policy, not the
+    /// overload floor, governs the message.
+    #[tokio::test]
+    async fn chat_mixed_quota_overload_message_advances_after_one_attempt() {
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let second_calls = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new(
+            "test",
+            vec![
+                (
+                    "first".into(),
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&first_calls),
+                        fail_until_attempt: usize::MAX,
+                        response: "",
+                        error: "429 Too Many Requests: insufficient_quota, servers overloaded",
+                    }),
+                ),
+                (
+                    "second".into(),
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&second_calls),
+                        fail_until_attempt: 0,
+                        response: "recovered",
+                        error: "",
+                    }),
+                ),
+            ],
+            2,
+            1,
+        );
+        let messages = vec![ChatMessage::user("hello")];
+        let resp = provider
+            .chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                },
+                "test",
+                None,
+            )
+            .await
+            .expect("second candidate recovers after the quota failure");
+        assert_eq!(resp.text.as_deref(), Some("recovered"));
+        assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Single-candidate pin for the mixed quota/overload message: with no
+    /// second candidate the rate-limit cooldown failover branch is
+    /// unreachable, so a classification that let overload wording clear
+    /// the business-quota decision would retry here (three calls under
+    /// `max_retries = 2`) instead of failing fast with the rate-limit
+    /// terminal reason.
+    #[tokio::test(start_paused = true)]
+    async fn chat_mixed_quota_overload_message_is_terminal_on_single_candidate() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "only".into(),
+                Box::new(MockModelProvider {
+                    calls: Arc::clone(&calls),
+                    fail_until_attempt: usize::MAX,
+                    response: "",
+                    error: "429 Too Many Requests: insufficient_quota, servers overloaded",
+                }),
+            )],
+            2,
+            1,
+        );
+        let messages = vec![ChatMessage::user("hello")];
+        let err = provider
+            .chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                },
+                "test",
+                None,
+            )
+            .await
+            .expect_err("mixed quota/overload message is terminal on a single candidate");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            below_terminal_record(&err).contains(": rate_limited_non_retryable;"),
+            "failure events must record rate_limited_non_retryable: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn typed_context_marker_skips_other_pins_on_the_same_provider() {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let primary: Arc<dyn ModelProvider> = Arc::new(MarkerErrorProvider {
+            calls: Arc::clone(&primary_calls),
+            error: "Your input exceeds the context window of this model",
+        });
+        let entries = vec![
+            ReliableModelProviderEntry::new_pinned(
+                "primary",
+                "primary.physical",
+                "primary",
+                "primary-model",
+                Box::new(Arc::clone(&primary)),
+            ),
+            ReliableModelProviderEntry::new_pinned(
+                "primary",
+                "primary.physical",
+                "primary",
+                "fallback-model-on-primary",
+                Box::new(Arc::clone(&primary)),
+            ),
+            ReliableModelProviderEntry::new(
+                "fallback",
+                "fallback.physical",
+                Box::new(MockModelProvider {
+                    calls: Arc::clone(&fallback_calls),
+                    fail_until_attempt: 0,
+                    response: "fallback success",
+                    error: "unused",
+                }),
+            ),
+        ];
+        let provider = ReliableModelProvider::new_with_entries("test", entries, 3, 1);
+
+        let response = provider
+            .simple_chat("hello", "requested-model", Some(0.0))
+            .await
+            .expect("typed rejection should skip sibling pins and reach a distinct provider");
+        assert_eq!(response, "fallback success");
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -7917,6 +9838,7 @@ mod tests {
                 FailureEvents::default(),
                 None,
                 false,
+                None,
             );
             (stream_failure, terminal)
         })
@@ -8456,6 +10378,15 @@ mod tests {
                 "credentials",
             ),
             (
+                // The outer adapter status classifies the diagnostic; a
+                // 529 quoted from the upstream body is payload, not the
+                // response status.
+                "Gemini CLI OAuth refresh failed (HTTP 401 Unauthorized): {\"error_description\":\"upstream API error (529 <unknown status code>)\"}",
+                "auth",
+                "http_response",
+                "credentials",
+            ),
+            (
                 "429 Too Many Requests",
                 "rate_limited",
                 "http_response",
@@ -8691,6 +10622,7 @@ mod tests {
                 input_tokens: Some(10),
                 output_tokens: Some(5),
                 cached_input_tokens: None,
+                cache_creation_input_tokens: None,
             }),
             false,
             Some(anyhow::Error::msg(
@@ -9188,6 +11120,149 @@ mod tests {
     }
 
     #[test]
+    fn is_overloaded_matches_status_and_message_signals() {
+        // Typed reqwest error carrying a 529 status (built offline).
+        let response = reqwest::Response::from(
+            axum::http::Response::builder()
+                .status(529)
+                .body("overloaded")
+                .expect("static test response"),
+        );
+        let typed = anyhow::Error::new(response.error_for_status().expect_err("529 is an error"));
+        assert!(is_overloaded(&typed), "reqwest 529 must match");
+
+        // Anthropic SSE error type carried in the message.
+        assert!(is_overloaded(&anyhow::Error::msg(
+            "ModelProvider error: overloaded_error: Overloaded"
+        )));
+        // Recognised `ModelProvider error:` prefix yields the status
+        // (gateway style).
+        assert!(is_overloaded(&anyhow::Error::msg(
+            "ModelProvider error: 529 <unknown status code>: Overloaded"
+        )));
+        // Marker layer: the crate's `api error (` marker yields the status
+        // even when the payload wording alone would carry it.
+        assert!(is_overloaded(&anyhow::Error::msg(
+            "Anthropic API error (529 <unknown status code>): {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}"
+        )));
+        // Case-insensitive: a 503 body that says "OVERLOADED" is an overload
+        // signal too (same provider_server classification, plus the floor).
+        assert!(is_overloaded(&anyhow::Error::msg(
+            "503 Service Unavailable: OVERLOADED"
+        )));
+        assert!(is_overloaded(&anyhow::Error::msg(
+            "Anthropic API error (503 Service Unavailable): overloaded_error"
+        )));
+        assert!(is_overloaded(&anyhow::Error::msg(
+            "ModelProvider error: 502 Bad Gateway: upstream overloaded"
+        )));
+        assert!(!is_overloaded(&anyhow::Error::msg(
+            "Anthropic API error (400 Bad Request): prompt has 529 tokens"
+        )));
+        // The marker layer reads the outermost status and only
+        // status-shaped tokens: an adapter's own HTTP status wins over a
+        // status quoted from the upstream body, and "52931 queued
+        // requests" is a queue depth, not a 529.
+        assert!(!is_overloaded(&anyhow::Error::msg(
+            "Gemini CLI OAuth refresh failed (HTTP 401 Unauthorized): {\"error_description\":\"upstream API error (529 <unknown status code>)\"}"
+        )));
+        assert!(!is_overloaded(&anyhow::Error::msg(
+            "Gemini CLI OAuth refresh failed (HTTP 401 Unauthorized): {\"error_description\":\"upstream API error (52931 queued requests)\"}"
+        )));
+        assert!(!is_overloaded(&anyhow::Error::msg(
+            "Anthropic API error (52931 queued requests)"
+        )));
+        // The outer status is the real one: an outer 529 with a quoted
+        // 401 in the body is an overload, not an auth failure.
+        assert!(is_overloaded(&anyhow::Error::msg(
+            "Gemini CLI OAuth refresh failed (HTTP 529 overloaded): {\"error\":\"upstream API error (401 Unauthorized)\"}"
+        )));
+
+        // The predicate classifies the shared provider_server kind, matching
+        // any other 5xx.
+        let diagnostic = provider_error_diagnostic(&anyhow::Error::msg(
+            "ModelProvider error: overloaded_error: Overloaded",
+        ));
+        assert_eq!(diagnostic.kind, "provider_server");
+
+        // Negatives: other failure classes never match, and the singular
+        // word "overload" is prose, not the provider's overload signal — a
+        // plain 503 keeps the ordinary server-error policy (base backoff, no
+        // floor). The status half matches status-shaped runs only, so "529"
+        // inside a larger number (token counts below) is not an overload
+        // signal: this predicate overrides non-retryable classification in
+        // the retry loop, and a 400 whose body merely mentions a token count
+        // must not be retried. The predicate only ever sees error values, so
+        // response text containing "Overloaded" cannot reach it.
+        assert!(!is_overloaded(&anyhow::Error::msg("429 Too Many Requests")));
+        assert!(!is_overloaded(&anyhow::Error::msg(
+            "401 Unauthorized: bad key"
+        )));
+        assert!(!is_overloaded(&anyhow::Error::msg(
+            "503 Service Unavailable: overload"
+        )));
+        assert!(!is_overloaded(&anyhow::Error::msg(
+            "maximum context length exceeded"
+        )));
+        assert!(!is_overloaded(&anyhow::Error::msg(
+            "400 Bad Request: prompt is 15290 tokens, limit 8192"
+        )));
+        assert!(!is_overloaded(&anyhow::Error::msg(
+            "400 Bad Request: input has 52931 tokens"
+        )));
+        // Shape rule, shared with `embedded_client_status`: a status is a
+        // run of exactly three digits with non-alphanumeric neighbours, so
+        // digits glued to letters ("req_a529b", "model529b",
+        // "chatcmpl-529abc") or to more digits ("0529") are never a status,
+        // and a leading-zero run is four digits, not a three-digit status.
+        assert!(!is_overloaded(&anyhow::Error::msg(
+            "401 Unauthorized: request req_a529b"
+        )));
+        assert!(!is_overloaded(&anyhow::Error::msg(
+            "unknown model model529b for this key"
+        )));
+        assert!(!is_overloaded(&anyhow::Error::msg(
+            "no such completion chatcmpl-529abc"
+        )));
+        assert!(!is_overloaded(&anyhow::Error::msg(
+            "gateway reported 0529 queued requests"
+        )));
+        // A parsed client status outranks overload wording: a bad request
+        // and a rate limit are client decisions, not a server shed.
+        assert!(!is_overloaded(&anyhow::Error::msg(
+            "400 Bad Request: prompt has 529 tokens"
+        )));
+        assert!(!is_overloaded(&anyhow::Error::msg(
+            "429 Too Many Requests: insufficient_quota, servers overloaded"
+        )));
+    }
+
+    #[test]
+    fn embedded_status_code_admits_by_acceptor() {
+        // A non-client acceptor: the overload probe looking for a bare 529.
+        // A status-shaped 529 between spaces is found.
+        assert_eq!(
+            embedded_status_code("shed 529 retry later", |code| code == 529),
+            Some(529)
+        );
+        // Digits glued to letters on either side are not a status.
+        assert_eq!(
+            embedded_status_code("request req_a529b failed", |code| code == 529),
+            None
+        );
+        // A leading-zero run is four digits, not a three-digit status.
+        assert_eq!(
+            embedded_status_code("queue depth 0529", |code| code == 529),
+            None
+        );
+        // The first accepted code wins when two are present.
+        assert_eq!(
+            embedded_status_code("saw 530 then 529", |code| matches!(code, 529 | 530)),
+            Some(530)
+        );
+    }
+
+    #[test]
     fn compute_backoff_rate_limit_keeps_a_larger_base() {
         // The cooldown is a floor, not a cap: exponential growth still applies.
         let model_provider = ReliableModelProvider::new("test", vec![], 0, 500);
@@ -9213,6 +11288,78 @@ mod tests {
             let err = anyhow::Error::msg(text);
             assert_eq!(model_provider.compute_backoff(500, &err), 500, "{text}");
         }
+    }
+
+    #[test]
+    fn http_status_from_error_text_prefers_outer_status_and_status_shaped_tokens() {
+        // Inputs are lowercase: both callers pass a lowercased message.
+        // The outer adapter status wins over a status quoted from the
+        // upstream body (the Gemini CLI OAuth refresh adapter wraps its
+        // own response status around the body it received).
+        assert_eq!(
+            http_status_from_error_text(
+                "gemini cli oauth refresh failed (http 401 unauthorized): {\"error_description\":\"upstream api error (529 <unknown status code>)\"}"
+            ),
+            Some(401)
+        );
+        // A marker-adjacent run of more than three digits is not a
+        // status: "52931 queued requests" is a queue depth, not a 529.
+        assert_eq!(
+            http_status_from_error_text(
+                "gemini cli oauth refresh failed (http 401 unauthorized): {\"error_description\":\"upstream api error (52931 queued requests)\"}"
+            ),
+            Some(401)
+        );
+        assert_eq!(
+            http_status_from_error_text("anthropic api error (52931 queued requests)"),
+            None
+        );
+        assert_eq!(http_status_from_error_text("http 52931"), None);
+        // The outer status is the real one: an outer 529 with a quoted
+        // 401 in the body is an overload, not an auth failure.
+        assert_eq!(
+            http_status_from_error_text(
+                "gemini cli oauth refresh failed (http 529 overloaded): {\"error\":\"upstream api error (401 unauthorized)\"}"
+            ),
+            Some(529)
+        );
+        // Unchanged positives: a lone marker status, and the
+        // `modelprovider error:` prefix path.
+        assert_eq!(
+            http_status_from_error_text(
+                "anthropic api error (529 <unknown status code>): overloaded"
+            ),
+            Some(529)
+        );
+        assert_eq!(
+            http_status_from_error_text(
+                "modelprovider error: 529 <unknown status code>: overloaded"
+            ),
+            Some(529)
+        );
+        // A marker whose token is not status-shaped is skipped; the next
+        // valid marker counts.
+        assert_eq!(
+            http_status_from_error_text("anthropic api error (unknown): http 401"),
+            Some(401)
+        );
+    }
+
+    #[test]
+    fn compute_backoff_overload_floors_at_2s_without_retry_after() {
+        let model_provider = ReliableModelProvider::new("test", vec![], 0, 500);
+        let err = anyhow::Error::msg("ModelProvider error: overloaded_error: Overloaded");
+        // Base below the floor: the floor binds.
+        assert_eq!(model_provider.compute_backoff(500, &err), 2_000);
+        // Base above the floor: the base wins.
+        assert_eq!(model_provider.compute_backoff(4_000, &err), 4_000);
+    }
+
+    #[test]
+    fn compute_backoff_overload_honors_retry_after() {
+        let model_provider = ReliableModelProvider::new("test", vec![], 0, 500);
+        let err = anyhow::Error::msg("overloaded_error: Overloaded (Retry-After: 1)");
+        assert_eq!(model_provider.compute_backoff(500, &err), 1_000);
     }
 
     // ── §2.1 API auth error (401/403) tests ──────────────────
@@ -9278,6 +11425,51 @@ mod tests {
             !is_non_retryable(&err),
             "502 must NOT be treated as non-retryable"
         );
+    }
+
+    #[test]
+    fn non_retryable_ignores_stream_idle_timeout_messages() {
+        let err = anyhow::Error::msg(
+            "no data from provider for 480s (stream idle timeout; raise timeout_secs above 480s to wait longer): error sending request for url (http://gateway.example/v1/chat/completions): operation timed out",
+        );
+        assert!(
+            !is_non_retryable(&err),
+            "a stream idle timeout must stay retryable so the user's turn is preserved"
+        );
+        let err = anyhow::Error::msg(
+            "no data from provider for 3600s (stream idle timeout; raise timeout_secs above 3600s to wait longer): error sending request for url (http://gateway.example/v1/chat/completions): operation timed out",
+        );
+        assert!(
+            !is_non_retryable(&err),
+            "an hour-long idle bound is still not a client error"
+        );
+        let err = anyhow::Error::msg(
+            "no data from provider for 480s (stream idle timeout): error sending request for url (http://gateway.example/v1/chat/completions): operation timed out",
+        );
+        assert!(
+            !is_non_retryable(&err),
+            "the fixed-bound idle rendering must also stay retryable"
+        );
+    }
+
+    #[test]
+    fn non_retryable_detects_status_shaped_numbers_only() {
+        assert!(is_non_retryable(&anyhow::Error::msg("HTTP 401")));
+        assert!(is_non_retryable(&anyhow::Error::msg(
+            "upstream rejected the call: \"code\":404, model missing"
+        )));
+        assert!(is_non_retryable(&anyhow::Error::msg(
+            "status=403 forbidden"
+        )));
+        assert!(!is_non_retryable(&anyhow::Error::msg(
+            "waited 480s for first byte"
+        )));
+        assert!(!is_non_retryable(&anyhow::Error::msg(
+            "code 0409 from gateway"
+        )));
+        assert!(!is_non_retryable(&anyhow::Error::msg(
+            "spent 4800 ms connecting"
+        )));
     }
 
     // ── §2.2 Rate limit Retry-After edge cases ───────────────
@@ -9405,6 +11597,157 @@ mod tests {
             !model_provider.provider_cooldown_active("primary"),
             "zero-length cooldown should expire and be removed on read"
         );
+    }
+
+    /// The 429 body OpenAI Codex returns when a subscription seat's rolling
+    /// window is used up, as the shared `api_error` renders it.
+    const CODEX_USAGE_LIMIT_429: &str = "OpenAI Codex API error (429 Too Many Requests): {\"error\":{\"type\":\"usage_limit_reached\",\"message\":\"The usage limit has been reached\",\"plan_type\":\"team\",\"limit_window_minutes\":300,\"resets_in_seconds\":7144}}";
+
+    #[test]
+    fn stated_reset_is_read_from_the_quota_body() {
+        let codex = anyhow::Error::msg(CODEX_USAGE_LIMIT_429);
+        assert_eq!(parse_stated_reset_ms(&codex), Some(7_144_000));
+
+        let in_ten_minutes = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 600;
+        let at = anyhow::Error::msg(format!(
+            "429 Too Many Requests: {{\"error\":{{\"resets_at\":{in_ten_minutes}}}}}"
+        ));
+        let ms = parse_stated_reset_ms(&at).unwrap();
+        assert!((595_000..=600_000).contains(&ms), "{ms}");
+
+        let plain = anyhow::Error::msg("429 Too Many Requests, Retry-After: 30");
+        assert_eq!(parse_stated_reset_ms(&plain), None);
+
+        let due_now = anyhow::Error::msg("429: {\"resets_in_seconds\":0}");
+        assert_eq!(parse_stated_reset_ms(&due_now), None);
+        let in_the_past = anyhow::Error::msg("429: {\"resets_at\":1000}");
+        assert_eq!(parse_stated_reset_ms(&in_the_past), None);
+    }
+
+    #[test]
+    fn a_stated_reset_sets_a_bounded_cooldown() {
+        let model_provider = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "primary".into(),
+                Box::new(MockModelProvider {
+                    calls: Arc::new(AtomicUsize::new(0)),
+                    fail_until_attempt: 0,
+                    response: "ok",
+                    error: "boom",
+                }),
+            )],
+            0,
+            1,
+        );
+
+        let codex = anyhow::Error::msg(CODEX_USAGE_LIMIT_429);
+        assert_eq!(
+            model_provider.set_rate_limit_cooldown("primary", &codex),
+            ReliableModelProvider::STATED_RESET_COOLDOWN_CAP
+        );
+
+        let days = anyhow::Error::msg("429: {\"resets_in_seconds\":999999}");
+        assert_eq!(
+            model_provider.set_rate_limit_cooldown("primary", &days),
+            ReliableModelProvider::STATED_RESET_COOLDOWN_CAP
+        );
+
+        // A reset already in the past leaves Retry-After in charge.
+        let stale = anyhow::Error::msg("429: {\"resets_at\":1000}, Retry-After: 30");
+        assert_eq!(
+            model_provider.set_rate_limit_cooldown("primary", &stale),
+            Duration::from_secs(30)
+        );
+
+        // Retry-After keeps its own, shorter cap.
+        let retry_after = anyhow::Error::msg("429 Too Many Requests, Retry-After: 600");
+        assert_eq!(
+            model_provider.set_rate_limit_cooldown("primary", &retry_after),
+            Duration::from_secs(60)
+        );
+    }
+
+    /// Two calls through a primary that keeps refusing with `error` and a
+    /// working fallback; returns how often the primary was tried.
+    async fn primary_calls_over_two_turns(error: &'static str) -> (usize, bool) {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let model_provider = ReliableModelProvider::new(
+            "test",
+            vec![
+                (
+                    "primary".into(),
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&primary_calls),
+                        fail_until_attempt: usize::MAX,
+                        response: "never",
+                        error,
+                    }),
+                ),
+                (
+                    "fallback".into(),
+                    Box::new(MockModelProvider {
+                        calls: Arc::new(AtomicUsize::new(0)),
+                        fail_until_attempt: 0,
+                        response: "from fallback",
+                        error: "fallback down",
+                    }),
+                ),
+            ],
+            2,
+            1,
+        );
+        for _ in 0..2 {
+            let reply = model_provider
+                .simple_chat("hello", "test", Some(0.0))
+                .await
+                .unwrap();
+            assert_eq!(reply, "from fallback");
+        }
+        (
+            primary_calls.load(Ordering::SeqCst),
+            model_provider.provider_cooldown_active("primary"),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_seat_is_skipped_until_its_stated_reset() {
+        // Retryable classification (the type string alone): the cooldown now
+        // lasts until the stated reset instead of ten seconds, so the second
+        // turn goes straight to the fallback.
+        let (calls, cooling) = primary_calls_over_two_turns(CODEX_USAGE_LIMIT_429).await;
+        assert_eq!(
+            calls, 1,
+            "the second turn must not re-try the exhausted seat"
+        );
+        assert!(cooling);
+    }
+
+    #[tokio::test]
+    async fn a_business_quota_refusal_with_a_stated_reset_is_skipped_until_then() {
+        // Non-retryable classification (business-quota wording): it already
+        // moved on at once; with a stated reset it now also stays out.
+        let (calls, cooling) = primary_calls_over_two_turns(
+            "API error (429 Too Many Requests): {\"error\":{\"type\":\"insufficient_quota\",\"resets_in_seconds\":600}}",
+        )
+        .await;
+        assert_eq!(calls, 1);
+        assert!(cooling);
+    }
+
+    #[tokio::test]
+    async fn a_business_quota_refusal_without_a_reset_is_still_tried_each_turn() {
+        // Unchanged: no stated reset, no cooldown; one attempt per turn.
+        let (calls, cooling) = primary_calls_over_two_turns(
+            "API error (429 Too Many Requests): {\"error\":{\"type\":\"insufficient_quota\"}}",
+        )
+        .await;
+        assert_eq!(calls, 2);
+        assert!(!cooling);
     }
 
     #[tokio::test]
@@ -9966,7 +12309,7 @@ mod tests {
         );
     }
 
-    // ── Gap 2-4: Parity tests for chat() ────────────────────────
+    // ── Parity tests for chat() ────────────────────────
 
     #[test]
     fn homogeneous_chains_do_not_report_mixed_native_tool_support() {
@@ -10308,6 +12651,20 @@ mod tests {
     }
 
     #[test]
+    fn is_context_window_exceeded_detects_snake_case_error_code() {
+        // The reply arrives nested under the fallback wrapper, so the detector
+        // must look through the cause chain; a spaced-prose-only list misses it
+        // and the turn fails instead of trimming the oldest turns and retrying.
+        let err = anyhow::Error::msg(
+            "Custom API error (400 Bad Request): {\"error\":{\"message\":\"context_length_exceeded: prompt is 32866 tokens, over the configured 32768-token prompt-plus-reply window.\",\"code\":\"context_length_exceeded\"}}",
+        )
+        .context("All model providers/models failed after 1 failure event(s)");
+
+        assert!(!err.to_string().contains("context_length_exceeded"));
+        assert!(is_context_window_exceeded(&err));
+    }
+
+    #[test]
     fn is_context_window_exceeded_detects_nested_provider_cause() {
         let err = anyhow::Error::msg("maximum context length exceeded")
             .context("provider request failed after retry recovery");
@@ -10491,11 +12848,71 @@ mod tests {
 
     struct StreamingRecordMock {
         stream_calls: Arc<AtomicUsize>,
+        observed_models: Option<Arc<Mutex<Vec<String>>>>,
         supports: bool,
         mode: StreamingRecordMode,
     }
 
     struct StreamErrorNoChatReplayMock {
+        stream_calls: Arc<AtomicUsize>,
+        chat_calls: Arc<AtomicUsize>,
+    }
+
+    /// The stream errors the connect-failed recovery tests drive, each
+    /// matching the exact shape its adapter emits.
+    #[derive(Clone, Copy)]
+    enum ConfiguredStreamError {
+        /// A transport connect failure at the send site, tagged by the
+        /// adapter as `StreamError::ConnectFailed` (the observed
+        /// connect-timeout chain).
+        ConnectFailed,
+        /// B1's counterexample: an accepted HTTP 200 stream whose SSE error
+        /// frame says `failed to resolve backend`, forwarded as a plain
+        /// provider-side error.
+        AcceptedResolveBackend,
+        /// The observed connect-timeout text carried without the transport's
+        /// typed verdict.
+        UntaggedConnectTimeoutText,
+    }
+
+    impl ConfiguredStreamError {
+        fn emit(self) -> crate::traits::StreamError {
+            match self {
+                Self::ConnectFailed => crate::traits::StreamError::ConnectFailed(
+                    "error sending request for url (https://gateway.example.test/v1/messages): \
+                     client error (Connect): operation timed out"
+                        .to_string(),
+                ),
+                Self::AcceptedResolveBackend => crate::traits::StreamError::ModelProvider(
+                    "api_error: failed to resolve backend".to_string(),
+                ),
+                Self::UntaggedConnectTimeoutText => crate::traits::StreamError::Http(
+                    "error sending request for url (https://gateway.example.test/v1/messages): \
+                     client error (Connect): operation timed out"
+                        .to_string(),
+                ),
+            }
+        }
+    }
+
+    /// Wrap a stream error the way the runtime's stream consumer hands it to
+    /// `record_stream_recovery_failure`: an outer message with the stream
+    /// error reachable as a chain cause.
+    fn runtime_stream_error_wrap(stream_error: crate::traits::StreamError) -> anyhow::Error {
+        anyhow::Error::new(stream_error).context("model_provider stream error")
+    }
+
+    /// Stream emits the configured error as its first item; non-streaming
+    /// chat counts calls, failing with an overload for the first
+    /// `chat_overload_failures` calls and then succeeding.
+    struct ConfiguredStreamErrorChatMock {
+        stream_calls: Arc<AtomicUsize>,
+        chat_calls: Arc<AtomicUsize>,
+        stream_error_kind: ConfiguredStreamError,
+        chat_overload_failures: usize,
+    }
+
+    struct StreamRefusalNoChatReplayMock {
         stream_calls: Arc<AtomicUsize>,
         chat_calls: Arc<AtomicUsize>,
     }
@@ -10569,6 +12986,7 @@ mod tests {
         fn success(stream_calls: Arc<AtomicUsize>) -> Self {
             Self {
                 stream_calls,
+                observed_models: None,
                 supports: true,
                 mode: StreamingRecordMode::Success,
             }
@@ -10577,6 +12995,7 @@ mod tests {
         fn unsupported(stream_calls: Arc<AtomicUsize>) -> Self {
             Self {
                 stream_calls,
+                observed_models: None,
                 supports: false,
                 mode: StreamingRecordMode::Success,
             }
@@ -10585,6 +13004,7 @@ mod tests {
         fn error(stream_calls: Arc<AtomicUsize>) -> Self {
             Self {
                 stream_calls,
+                observed_models: None,
                 supports: true,
                 mode: StreamingRecordMode::Error,
             }
@@ -10593,13 +13013,37 @@ mod tests {
         fn usage_then_error(stream_calls: Arc<AtomicUsize>) -> Self {
             Self {
                 stream_calls,
+                observed_models: None,
                 supports: true,
                 mode: StreamingRecordMode::UsageThenError,
             }
         }
 
+        /// Creates a failing stream that records the model received from ProviderDispatch.
+        fn observed_error(
+            stream_calls: Arc<AtomicUsize>,
+            observed_models: Arc<Mutex<Vec<String>>>,
+        ) -> Self {
+            Self {
+                stream_calls,
+                observed_models: Some(observed_models),
+                supports: true,
+                mode: StreamingRecordMode::Error,
+            }
+        }
+
         fn stream_error() -> crate::traits::StreamError {
             crate::traits::StreamError::ModelProvider("stream failed".to_string())
+        }
+
+        /// Records the model argument before the mock emits its configured stream result.
+        fn record_model(&self, model: &str) {
+            if let Some(observed_models) = &self.observed_models {
+                observed_models
+                    .lock()
+                    .expect("observed model lock must remain available")
+                    .push(model.to_string());
+            }
         }
     }
 
@@ -10614,6 +13058,20 @@ mod tests {
 
         fn alias(&self) -> &str {
             "StreamErrorNoChatReplayMock"
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for StreamRefusalNoChatReplayMock {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "StreamRefusalNoChatReplayMock"
         }
     }
 
@@ -10654,11 +13112,12 @@ mod tests {
         fn stream_chat(
             &self,
             _request: ChatRequest<'_>,
-            _model: &str,
+            model: &str,
             _temperature: Option<f64>,
             _options: StreamOptions,
         ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
             self.stream_calls.fetch_add(1, Ordering::SeqCst);
+            self.record_model(model);
             match self.mode {
                 StreamingRecordMode::Success => stream::iter(vec![
                     Ok(StreamEvent::TextDelta(StreamChunk::delta("streamed"))),
@@ -10671,6 +13130,7 @@ mod tests {
                         input_tokens: Some(10),
                         output_tokens: Some(5),
                         cached_input_tokens: None,
+                        cache_creation_input_tokens: None,
                     })),
                     Err(Self::stream_error()),
                 ])
@@ -10682,11 +13142,12 @@ mod tests {
             &self,
             _system_prompt: Option<&str>,
             _message: &str,
-            _model: &str,
+            model: &str,
             _temperature: Option<f64>,
             _options: StreamOptions,
         ) -> stream::BoxStream<'static, StreamResult<StreamChunk>> {
             self.stream_calls.fetch_add(1, Ordering::SeqCst);
+            self.record_model(model);
             match self.mode {
                 StreamingRecordMode::Success => stream::iter(vec![
                     Ok(StreamChunk::delta("streamed")),
@@ -10703,11 +13164,12 @@ mod tests {
         fn stream_chat_with_history(
             &self,
             _messages: &[ChatMessage],
-            _model: &str,
+            model: &str,
             _temperature: Option<f64>,
             _options: StreamOptions,
         ) -> stream::BoxStream<'static, StreamResult<StreamChunk>> {
             self.stream_calls.fetch_add(1, Ordering::SeqCst);
+            self.record_model(model);
             match self.mode {
                 StreamingRecordMode::Success => stream::iter(vec![
                     Ok(StreamChunk::delta("streamed")),
@@ -10766,6 +13228,204 @@ mod tests {
         ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
             self.stream_calls.fetch_add(1, Ordering::SeqCst);
             stream::iter(vec![Err(StreamingRecordMock::stream_error())]).boxed()
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for ConfiguredStreamErrorChatMock {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "ConfiguredStreamErrorChatMock"
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for ConfiguredStreamErrorChatMock {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            let call = self.chat_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call <= self.chat_overload_failures {
+                anyhow::bail!("ModelProvider error: overloaded_error: Overloaded");
+            }
+            Ok("must not replay".to_string())
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            let call = self.chat_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call <= self.chat_overload_failures {
+                anyhow::bail!("ModelProvider error: overloaded_error: Overloaded");
+            }
+            Ok(ChatResponse {
+                text: Some("must not replay".to_string()),
+                tool_calls: Vec::new(),
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        fn supports_streaming_tool_events(&self) -> bool {
+            true
+        }
+
+        fn stream_chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+            _options: StreamOptions,
+        ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+            self.stream_calls.fetch_add(1, Ordering::SeqCst);
+            stream::iter(vec![Err(self.stream_error_kind.emit())]).boxed()
+        }
+    }
+
+    /// Stream fails pre-output; non-streaming calls fail with an overload
+    /// error for the first `chat_overload_failures` calls, then succeed.
+    struct StreamErrorThenOverloadedChatMock {
+        stream_calls: Arc<AtomicUsize>,
+        chat_calls: Arc<AtomicUsize>,
+        chat_overload_failures: usize,
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for StreamErrorThenOverloadedChatMock {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "StreamErrorThenOverloadedChatMock"
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for StreamErrorThenOverloadedChatMock {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("must not replay".to_string())
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            let call = self.chat_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call <= self.chat_overload_failures {
+                anyhow::bail!("ModelProvider error: overloaded_error: Overloaded");
+            }
+            Ok(ChatResponse {
+                text: Some("recovered after overload".to_string()),
+                tool_calls: Vec::new(),
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        fn supports_streaming_tool_events(&self) -> bool {
+            true
+        }
+
+        fn stream_chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+            _options: StreamOptions,
+        ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+            self.stream_calls.fetch_add(1, Ordering::SeqCst);
+            stream::iter(vec![Err(StreamingRecordMock::stream_error())]).boxed()
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for StreamRefusalNoChatReplayMock {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.chat_calls.fetch_add(1, Ordering::SeqCst);
+            Ok("must not replay".to_string())
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            self.chat_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ChatResponse {
+                text: Some("must not replay".to_string()),
+                tool_calls: Vec::new(),
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        fn stream_chat(
+            &self,
+            _request: ChatRequest<'_>,
+            model: &str,
+            _temperature: Option<f64>,
+            _options: StreamOptions,
+        ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+            self.stream_calls.fetch_add(1, Ordering::SeqCst);
+            stream::iter(vec![Err(StreamError::ModelRefusal(Box::new(
+                AnthropicRefusalError {
+                    requested_model: model.to_string(),
+                    category: Some("private-safety-category".to_string()),
+                    usage: Some(Box::new(TokenUsage {
+                        input_tokens: Some(7),
+                        output_tokens: Some(3),
+                        cached_input_tokens: Some(1),
+                        cache_creation_input_tokens: None,
+                    })),
+                    attempted_candidate: None,
+                    attempted_candidate_index: None,
+                },
+            )))])
+            .boxed()
         }
     }
 
@@ -10856,6 +13516,32 @@ mod tests {
                     "fallback",
                     "fallback.key",
                     "fallback-alias",
+                    "model-served",
+                    Box::new(fallback) as Box<dyn ModelProvider>,
+                ),
+            ],
+            0,
+            1,
+        )
+    }
+
+    /// Builds a pinned fallback whose inner mock sees Reliable's dispatch model unchanged.
+    fn reliable_with_dispatch_observed_pinned_fallback(
+        primary_calls: Arc<AtomicUsize>,
+        fallback: StreamingRecordMock,
+    ) -> ReliableModelProvider {
+        ReliableModelProvider::new_with_entries(
+            "test",
+            vec![
+                ReliableModelProviderEntry::new(
+                    "primary",
+                    "primary.key",
+                    Box::new(StreamingRecordMock::unsupported(primary_calls))
+                        as Box<dyn ModelProvider>,
+                ),
+                ReliableModelProviderEntry::new_dispatch_observed_pinned(
+                    "fallback",
+                    "fallback.key",
                     "model-served",
                     Box::new(fallback) as Box<dyn ModelProvider>,
                 ),
@@ -11085,6 +13771,56 @@ mod tests {
         );
     }
 
+    /// Protects the Reliable-to-dispatch model handoff for all three stream entry points.
+    #[tokio::test]
+    async fn pinned_stream_failures_dispatch_the_served_model_for_every_entry_point() {
+        let observed_models = Arc::new(Mutex::new(Vec::new()));
+        let model_provider = reliable_with_dispatch_observed_pinned_fallback(
+            Arc::new(AtomicUsize::new(0)),
+            StreamingRecordMock::observed_error(
+                Arc::new(AtomicUsize::new(0)),
+                Arc::clone(&observed_models),
+            ),
+        );
+        let messages = vec![ChatMessage::user("hello")];
+
+        let mut structured = model_provider.stream_chat(
+            ChatRequest {
+                messages: &messages,
+                tools: None,
+                thinking: None,
+            },
+            "model-requested",
+            Some(0.0),
+            StreamOptions::new(true),
+        );
+        assert!(structured.next().await.unwrap().is_err());
+
+        let mut system = model_provider.stream_chat_with_system(
+            Some("system"),
+            "hello",
+            "model-requested",
+            Some(0.0),
+            StreamOptions::new(true),
+        );
+        assert!(system.next().await.unwrap().is_err());
+
+        let mut history = model_provider.stream_chat_with_history(
+            &messages,
+            "model-requested",
+            Some(0.0),
+            StreamOptions::new(true),
+        );
+        assert!(history.next().await.unwrap().is_err());
+
+        assert_eq!(
+            *observed_models
+                .lock()
+                .expect("observed model lock must remain available"),
+            vec!["model-served"; 3],
+        );
+    }
+
     #[tokio::test]
     async fn stream_recovery_continues_after_the_selected_entry_without_replay() {
         let backup_calls = Arc::new(AtomicUsize::new(0));
@@ -11138,6 +13874,287 @@ mod tests {
         .await;
 
         assert_eq!(response.unwrap().text.as_deref(), Some("backup response"));
+        assert_eq!(backup_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// A stream failure carrying the transport's own connect-failed verdict
+    /// must hand the exact failed entry its non-streaming recovery attempt
+    /// before any other candidate is tried. The recorded error is the
+    /// stream error the mock actually emitted, wrapped the way the runtime
+    /// wraps it.
+    #[tokio::test]
+    async fn connect_failed_stream_recovery_retries_the_failed_entry_before_other_candidates() {
+        let primary_chat_calls = Arc::new(AtomicUsize::new(0));
+        let backup_calls = Arc::new(AtomicUsize::new(0));
+        let model_provider = ReliableModelProvider::new(
+            "test",
+            vec![
+                (
+                    "stream-failure".into(),
+                    Box::new(ConfiguredStreamErrorChatMock {
+                        stream_calls: Arc::new(AtomicUsize::new(0)),
+                        chat_calls: Arc::clone(&primary_chat_calls),
+                        stream_error_kind: ConfiguredStreamError::ConnectFailed,
+                        chat_overload_failures: 0,
+                    }) as Box<dyn ModelProvider>,
+                ),
+                (
+                    "backup".into(),
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&backup_calls),
+                        fail_until_attempt: 0,
+                        response: "backup response",
+                        error: "unused",
+                    }) as Box<dyn ModelProvider>,
+                ),
+            ],
+            2,
+            1,
+        );
+        let messages = vec![ChatMessage::user("hello")];
+
+        let (response, _) = scope_reliable_call_accounting(async {
+            let mut stream = model_provider.stream_chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                },
+                "test",
+                Some(0.0),
+                StreamOptions::new(true),
+            );
+            let Err(stream_error) = stream.next().await.unwrap() else {
+                panic!("the mock stream must fail before any event");
+            };
+            record_stream_recovery_failure(&runtime_stream_error_wrap(stream_error));
+            model_provider
+                .chat(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                    },
+                    "test",
+                    Some(0.0),
+                )
+                .await
+        })
+        .await;
+
+        // The transport reported the connect failure, so the primary gets
+        // the non-streaming attempt and the backup is never called.
+        assert_eq!(response.unwrap().text.as_deref(), Some("must not replay"));
+        assert_eq!(primary_chat_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backup_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// The connect-failed grant carries the configured retry budget: the
+    /// failed entry sees exactly `max_retries + 1` non-streaming attempts
+    /// before the backup is reached, and the backup keeps its own ordinary
+    /// budget.
+    #[tokio::test(start_paused = true)]
+    async fn connect_failed_stream_recovery_exhausts_the_failed_entry_budget_before_the_backup() {
+        let primary_chat_calls = Arc::new(AtomicUsize::new(0));
+        let backup_calls = Arc::new(AtomicUsize::new(0));
+        let model_provider = ReliableModelProvider::new(
+            "test",
+            vec![
+                (
+                    "stream-failure".into(),
+                    Box::new(ConfiguredStreamErrorChatMock {
+                        stream_calls: Arc::new(AtomicUsize::new(0)),
+                        chat_calls: Arc::clone(&primary_chat_calls),
+                        stream_error_kind: ConfiguredStreamError::ConnectFailed,
+                        chat_overload_failures: usize::MAX,
+                    }) as Box<dyn ModelProvider>,
+                ),
+                (
+                    "backup".into(),
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&backup_calls),
+                        fail_until_attempt: 0,
+                        response: "backup response",
+                        error: "unused",
+                    }) as Box<dyn ModelProvider>,
+                ),
+            ],
+            2,
+            2_000,
+        );
+        let messages = vec![ChatMessage::user("hello")];
+
+        let (response, _) = scope_reliable_call_accounting(async {
+            let mut stream = model_provider.stream_chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                },
+                "test",
+                Some(0.0),
+                StreamOptions::new(true),
+            );
+            let Err(stream_error) = stream.next().await.unwrap() else {
+                panic!("the mock stream must fail before any event");
+            };
+            record_stream_recovery_failure(&runtime_stream_error_wrap(stream_error));
+            model_provider
+                .chat(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                    },
+                    "test",
+                    Some(0.0),
+                )
+                .await
+        })
+        .await;
+
+        assert_eq!(response.unwrap().text.as_deref(), Some("backup response"));
+        assert_eq!(primary_chat_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(backup_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// An accepted stream cannot buy the connect-failed grant: an SSE error
+    /// on a 200 response (B1's counterexample, `api_error: failed to
+    /// resolve backend`) is a provider-side error type, so the failed entry
+    /// keeps the multi-candidate skip and the backup serves instead.
+    #[tokio::test]
+    async fn stream_recovery_skips_accepted_stream_error_frame_text() {
+        let primary_chat_calls = Arc::new(AtomicUsize::new(0));
+        let backup_calls = Arc::new(AtomicUsize::new(0));
+        let model_provider = ReliableModelProvider::new(
+            "test",
+            vec![
+                (
+                    "stream-failure".into(),
+                    Box::new(ConfiguredStreamErrorChatMock {
+                        stream_calls: Arc::new(AtomicUsize::new(0)),
+                        chat_calls: Arc::clone(&primary_chat_calls),
+                        stream_error_kind: ConfiguredStreamError::AcceptedResolveBackend,
+                        chat_overload_failures: 0,
+                    }) as Box<dyn ModelProvider>,
+                ),
+                (
+                    "backup".into(),
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&backup_calls),
+                        fail_until_attempt: 0,
+                        response: "backup response",
+                        error: "unused",
+                    }) as Box<dyn ModelProvider>,
+                ),
+            ],
+            2,
+            1,
+        );
+        let messages = vec![ChatMessage::user("hello")];
+
+        let (response, _) = scope_reliable_call_accounting(async {
+            let mut stream = model_provider.stream_chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                },
+                "test",
+                Some(0.0),
+                StreamOptions::new(true),
+            );
+            let Err(stream_error) = stream.next().await.unwrap() else {
+                panic!("the mock stream must fail before any event");
+            };
+            record_stream_recovery_failure(&runtime_stream_error_wrap(stream_error));
+            model_provider
+                .chat(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                    },
+                    "test",
+                    Some(0.0),
+                )
+                .await
+        })
+        .await;
+
+        // The frame's `resolve` wording still classifies as a DNS
+        // diagnostic for presentation, but the recorded type is a
+        // provider-side stream error, so the primary is never retried.
+        assert_eq!(response.unwrap().text.as_deref(), Some("backup response"));
+        assert_eq!(primary_chat_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(backup_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Connect-timeout text alone no longer grants the exception: the
+    /// observed connect-timeout message, recorded without the transport's
+    /// typed connect-failed verdict, keeps the multi-candidate skip.
+    #[tokio::test]
+    async fn stream_recovery_skips_connect_timeout_text_without_typed_verdict() {
+        let primary_chat_calls = Arc::new(AtomicUsize::new(0));
+        let backup_calls = Arc::new(AtomicUsize::new(0));
+        let model_provider = ReliableModelProvider::new(
+            "test",
+            vec![
+                (
+                    "stream-failure".into(),
+                    Box::new(ConfiguredStreamErrorChatMock {
+                        stream_calls: Arc::new(AtomicUsize::new(0)),
+                        chat_calls: Arc::clone(&primary_chat_calls),
+                        stream_error_kind: ConfiguredStreamError::UntaggedConnectTimeoutText,
+                        chat_overload_failures: 0,
+                    }) as Box<dyn ModelProvider>,
+                ),
+                (
+                    "backup".into(),
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&backup_calls),
+                        fail_until_attempt: 0,
+                        response: "backup response",
+                        error: "unused",
+                    }) as Box<dyn ModelProvider>,
+                ),
+            ],
+            2,
+            1,
+        );
+        let messages = vec![ChatMessage::user("hello")];
+
+        let (response, _) = scope_reliable_call_accounting(async {
+            let mut stream = model_provider.stream_chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                },
+                "test",
+                Some(0.0),
+                StreamOptions::new(true),
+            );
+            let Err(stream_error) = stream.next().await.unwrap() else {
+                panic!("the mock stream must fail before any event");
+            };
+            record_stream_recovery_failure(&runtime_stream_error_wrap(stream_error));
+            model_provider
+                .chat(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                    },
+                    "test",
+                    Some(0.0),
+                )
+                .await
+        })
+        .await;
+
+        assert_eq!(response.unwrap().text.as_deref(), Some("backup response"));
+        assert_eq!(primary_chat_calls.load(Ordering::SeqCst), 0);
         assert_eq!(backup_calls.load(Ordering::SeqCst), 1);
     }
 
@@ -11212,7 +14229,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn same_candidate_reliable_recovery_skip_creates_no_second_leaf() {
+    async fn single_entry_stream_recovery_retries_same_candidate() {
         let chat_calls = Arc::new(AtomicUsize::new(0));
         let provider = ReliableModelProvider::new(
             "test",
@@ -11241,27 +14258,551 @@ mod tests {
                     StreamOptions::new(true),
                 );
                 assert!(stream.next().await.expect("stream error event").is_err());
-                assert!(
-                    ProviderDispatch::from_ref(&provider)
-                        .chat(
+                let resp = ProviderDispatch::from_ref(&provider)
+                    .chat(
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None,
+                        },
+                        "served-model",
+                        None,
+                    )
+                    .await
+                    .expect("chat should succeed after stream recovery");
+                assert_eq!(resp.text.as_deref(), Some("must not replay"));
+            })
+            .await;
+
+        let report = scope.take();
+        assert_eq!(chat_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(report.attempts().len(), 2);
+        assert_eq!(report.attempts()[0].provider_ref(), "physical");
+        assert_eq!(report.attempts()[1].provider_ref(), "physical");
+    }
+
+    #[test]
+    fn single_candidate_recovery_decision_boundaries() {
+        // Non-failed entries always admit the configured budget.
+        assert_eq!(
+            ReliableModelProvider::stream_recovery_decision(0, false, false, false, false, true),
+            RetryDecision::Admit(0)
+        );
+        assert_eq!(
+            ReliableModelProvider::stream_recovery_decision(2, false, false, false, false, false),
+            RetryDecision::Admit(2)
+        );
+        // Semantic-empty wins with budget; without budget it stays skipped
+        // when another candidate exists.
+        assert_eq!(
+            ReliableModelProvider::stream_recovery_decision(2, true, false, true, false, true),
+            RetryDecision::Admit(0)
+        );
+        assert_eq!(
+            ReliableModelProvider::stream_recovery_decision(0, true, false, true, false, true),
+            RetryDecision::Skip
+        );
+        // Single-candidate stream failure: recovery is not replay, so the
+        // entry is admitted with the configured budget (exactly one attempt
+        // when that budget is zero). Merges with semantic-empty into the
+        // same single attempt when both grants apply at a zero budget.
+        assert_eq!(
+            ReliableModelProvider::stream_recovery_decision(0, true, false, false, false, false),
+            RetryDecision::Admit(0)
+        );
+        assert_eq!(
+            ReliableModelProvider::stream_recovery_decision(0, true, false, false, true, false),
+            RetryDecision::Admit(0)
+        );
+        assert_eq!(
+            ReliableModelProvider::stream_recovery_decision(2, true, false, false, false, false),
+            RetryDecision::Admit(2)
+        );
+        assert_eq!(
+            ReliableModelProvider::stream_recovery_decision(2, true, false, false, true, false),
+            RetryDecision::Admit(0)
+        );
+        // Multi-candidate without permission: skip the failed entry.
+        assert_eq!(
+            ReliableModelProvider::stream_recovery_decision(0, true, false, false, false, true),
+            RetryDecision::Skip
+        );
+    }
+
+    #[test]
+    fn connect_failed_stream_recovery_decision_boundaries() {
+        // A connect failure admits the configured budget even when another
+        // candidate exists, exactly as the single-candidate case does (a
+        // zero budget still means exactly one attempt).
+        assert_eq!(
+            ReliableModelProvider::stream_recovery_decision(0, true, true, false, false, true),
+            RetryDecision::Admit(0)
+        );
+        assert_eq!(
+            ReliableModelProvider::stream_recovery_decision(2, true, true, false, false, true),
+            RetryDecision::Admit(2)
+        );
+        assert_eq!(
+            ReliableModelProvider::stream_recovery_decision(2, true, true, false, false, false),
+            RetryDecision::Admit(2)
+        );
+        // A failure that reached the upstream keeps the multi-candidate
+        // skip when no other exception applies.
+        assert_eq!(
+            ReliableModelProvider::stream_recovery_decision(2, true, false, false, false, true),
+            RetryDecision::Skip
+        );
+        // Explicit one-attempt grants win over connect-failed and retain
+        // their single attempt.
+        assert_eq!(
+            ReliableModelProvider::stream_recovery_decision(2, true, true, true, false, true),
+            RetryDecision::Admit(0)
+        );
+        assert_eq!(
+            ReliableModelProvider::stream_recovery_decision(2, true, true, false, true, true),
+            RetryDecision::Admit(0)
+        );
+    }
+
+    /// A pre-output stream failure on a single candidate must hand the
+    /// recovery attempt the configured retry budget with overload backoff:
+    /// two overloaded non-streaming responses, then success on the third.
+    #[tokio::test(start_paused = true)]
+    async fn single_candidate_stream_recovery_uses_configured_budget_on_overload() {
+        let chat_calls = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "physical".into(),
+                Box::new(StreamErrorThenOverloadedChatMock {
+                    stream_calls: Arc::new(AtomicUsize::new(0)),
+                    chat_calls: Arc::clone(&chat_calls),
+                    chat_overload_failures: 2,
+                }) as Box<dyn ModelProvider>,
+            )],
+            2,
+            2_000,
+        );
+        let messages = vec![ChatMessage::user("hello")];
+        let started = tokio::time::Instant::now();
+        let scope = crate::dispatch::AccountedChatScope::new();
+        scope
+            .scope(async {
+                let mut stream = ProviderDispatch::from_ref(&provider).stream_chat(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                    },
+                    "served-model",
+                    None,
+                    StreamOptions::new(true),
+                );
+                assert!(stream.next().await.expect("stream error event").is_err());
+                let resp = ProviderDispatch::from_ref(&provider)
+                    .chat(
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None,
+                        },
+                        "served-model",
+                        None,
+                    )
+                    .await
+                    .expect("chat succeeds after overloaded recovery attempts");
+                assert_eq!(resp.text.as_deref(), Some("recovered after overload"));
+            })
+            .await;
+
+        // Budget 2 → up to 3 non-streaming attempts; the first two overload.
+        assert_eq!(chat_calls.load(Ordering::SeqCst), 3);
+        // Paused-clock waits: at base 2000 the floor is inert — the
+        // 2000 + 4000 schedule is the loop's doubling alone, so deleting
+        // the floor would not fail this test. The below-floor case is
+        // pinned by `compute_backoff_overload_floors_at_2s_without_retry_after`.
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(6_000),
+            "overload backoff waits missing: {elapsed:?}"
+        );
+    }
+
+    /// A zero budget stays exactly one attempt even when that attempt hits
+    /// an overload (the single-candidate grant is recovery, not extra budget).
+    #[tokio::test]
+    async fn single_candidate_stream_recovery_zero_budget_stays_one_attempt_on_overload() {
+        let chat_calls = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "physical".into(),
+                Box::new(StreamErrorThenOverloadedChatMock {
+                    stream_calls: Arc::new(AtomicUsize::new(0)),
+                    chat_calls: Arc::clone(&chat_calls),
+                    chat_overload_failures: usize::MAX,
+                }) as Box<dyn ModelProvider>,
+            )],
+            0,
+            1,
+        );
+        let messages = vec![ChatMessage::user("hello")];
+        let scope = crate::dispatch::AccountedChatScope::new();
+        scope
+            .scope(async {
+                let mut stream = ProviderDispatch::from_ref(&provider).stream_chat(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                    },
+                    "served-model",
+                    None,
+                    StreamOptions::new(true),
+                );
+                assert!(stream.next().await.expect("stream error event").is_err());
+                let err = ProviderDispatch::from_ref(&provider)
+                    .chat(
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None,
+                        },
+                        "served-model",
+                        None,
+                    )
+                    .await
+                    .expect_err("zero-budget overload recovery must terminate");
+                assert_eq!(
+                    terminal_provider_failure(&err)
+                        .expect("exhaustion must be typed")
+                        .diagnostic()
+                        .kind(),
+                    "provider_server",
+                    "unexpected error: {err:?}"
+                );
+            })
+            .await;
+
+        assert_eq!(chat_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// With another candidate available, the stream-failed entry is skipped
+    /// unless the adapter recorded a transport connect failure; the
+    /// recovery request goes to the next entry instead.
+    #[tokio::test]
+    async fn multi_candidate_stream_failure_skips_failed_entry() {
+        let first_chat_calls = Arc::new(AtomicUsize::new(0));
+        let second_chat_calls = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new(
+            "test",
+            vec![
+                (
+                    "first".into(),
+                    Box::new(StreamErrorNoChatReplayMock {
+                        stream_calls: Arc::new(AtomicUsize::new(0)),
+                        chat_calls: Arc::clone(&first_chat_calls),
+                    }) as Box<dyn ModelProvider>,
+                ),
+                (
+                    "second".into(),
+                    Box::new(StreamErrorNoChatReplayMock {
+                        stream_calls: Arc::new(AtomicUsize::new(0)),
+                        chat_calls: Arc::clone(&second_chat_calls),
+                    }) as Box<dyn ModelProvider>,
+                ),
+            ],
+            0,
+            1,
+        );
+        let messages = vec![ChatMessage::user("hello")];
+        let scope = crate::dispatch::AccountedChatScope::new();
+        scope
+            .scope(async {
+                let mut stream = ProviderDispatch::from_ref(&provider).stream_chat(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                    },
+                    "served-model",
+                    None,
+                    StreamOptions::new(true),
+                );
+                assert!(stream.next().await.expect("stream error event").is_err());
+                let resp = ProviderDispatch::from_ref(&provider)
+                    .chat(
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None,
+                        },
+                        "served-model",
+                        None,
+                    )
+                    .await
+                    .expect("second candidate recovers");
+                assert_eq!(resp.text.as_deref(), Some("must not replay"));
+            })
+            .await;
+
+        assert_eq!(
+            first_chat_calls.load(Ordering::SeqCst),
+            0,
+            "failed entry must not be replayed when another candidate exists"
+        );
+        assert_eq!(second_chat_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn single_entry_stream_recovery_failure_errors_after_one_attempt() {
+        let provider = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "physical".into(),
+                Box::new(StreamThenChatErrorMock) as Box<dyn ModelProvider>,
+            )],
+            0,
+            1,
+        );
+        let messages = vec![ChatMessage::user("hello")];
+        let scope = crate::dispatch::AccountedChatScope::new();
+        scope
+            .scope(async {
+                let mut stream = ProviderDispatch::from_ref(&provider).stream_chat(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                    },
+                    "served-model",
+                    None,
+                    StreamOptions::new(true),
+                );
+                assert!(stream.next().await.expect("stream error event").is_err());
+                let err = ProviderDispatch::from_ref(&provider)
+                    .chat(
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None,
+                        },
+                        "served-model",
+                        None,
+                    )
+                    .await
+                    .expect_err("failed recovery must surface, not loop");
+                assert_eq!(
+                    terminal_provider_failure(&err)
+                        .expect("exhaustion must be typed")
+                        .diagnostic()
+                        .kind(),
+                    "provider_error",
+                    "unexpected error: {err:?}"
+                );
+            })
+            .await;
+
+        // Stream + exactly one recovery attempt are both ledger-visible.
+        let report = scope.take();
+        assert_eq!(report.attempts().len(), 2);
+        assert_eq!(report.attempts()[0].provider_ref(), "physical");
+        assert_eq!(report.attempts()[1].provider_ref(), "physical");
+    }
+
+    #[tokio::test]
+    async fn streamed_refusal_skips_exact_candidate_and_bills_usage_once() {
+        let stream_calls = Arc::new(AtomicUsize::new(0));
+        let refused_chat_calls = Arc::new(AtomicUsize::new(0));
+        let rescue_chat_calls = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![
+                ReliableModelProviderEntry::new(
+                    "refusing",
+                    "refusing.key",
+                    Box::new(StreamRefusalNoChatReplayMock {
+                        stream_calls: Arc::clone(&stream_calls),
+                        chat_calls: Arc::clone(&refused_chat_calls),
+                    }) as Box<dyn ModelProvider>,
+                ),
+                ReliableModelProviderEntry::new_pinned(
+                    "rescue",
+                    "rescue.key",
+                    "rescue-alias",
+                    "rescue-model",
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&rescue_chat_calls),
+                        fail_until_attempt: 0,
+                        response: "rescued",
+                        error: "unused",
+                    }) as Box<dyn ModelProvider>,
+                ),
+            ],
+            0,
+            1,
+        );
+        let messages = vec![ChatMessage::user("hello")];
+        let scope = crate::dispatch::AccountedChatScope::new();
+
+        let (response, notice) = crate::scope_safeguard_fallback(async {
+            let response = scope
+                .scope(async {
+                    let dispatcher = ProviderDispatch::from_ref(&provider);
+                    let mut stream = dispatcher.stream_chat(
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None,
+                        },
+                        "requested-model",
+                        None,
+                        StreamOptions::new(true),
+                    );
+                    let refusal = match stream.next().await.expect("refusal event") {
+                        Err(StreamError::ModelRefusal(refusal)) => *refusal,
+                        other => panic!("expected typed refusal, got {other:?}"),
+                    };
+                    assert_eq!(refusal.attempted_candidate.as_deref(), Some("refusing"));
+                    assert_eq!(refusal.attempted_candidate_index, Some(0));
+                    scope.record_stream_interruption_usage(
+                        refusal.usage.as_deref().expect("refusal usage").clone(),
+                    );
+
+                    dispatcher
+                        .chat_after_stream_refusal(
                             ChatRequest {
                                 messages: &messages,
                                 tools: None,
                                 thinking: None,
                             },
-                            "served-model",
+                            "requested-model",
                             None,
+                            refusal,
                         )
                         .await
-                        .is_err()
+                })
+                .await;
+            (response, take_last_safeguard_fallback())
+        })
+        .await;
+
+        assert_eq!(response.unwrap().text.as_deref(), Some("rescued"));
+        assert_eq!(stream_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(refused_chat_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(rescue_chat_calls.load(Ordering::SeqCst), 1);
+
+        let report = scope.take();
+        assert_eq!(report.attempts().len(), 2);
+        assert_eq!(report.attempts()[0].provider_ref(), "refusing.key");
+        assert_eq!(report.attempts()[1].provider_ref(), "rescue.key");
+        assert!(matches!(
+            report.attempts()[0].outcome(),
+            crate::dispatch::AttemptUsageOutcome::OutcomeUnknown {
+                observed: Some(TokenUsage {
+                    input_tokens: Some(7),
+                    output_tokens: Some(3),
+                    cached_input_tokens: Some(1),
+                    cache_creation_input_tokens: None,
+                })
+            }
+        ));
+        assert!(matches!(
+            report.attempts()[1].outcome(),
+            crate::dispatch::AttemptUsageOutcome::Missing
+        ));
+
+        let notice = notice.expect("successful refusal recovery notice");
+        assert_eq!(notice.kind, SafeguardFallbackKind::ClientSide);
+        assert_eq!(notice.requested_model, "requested-model");
+        assert_eq!(notice.served_model, "rescue-model");
+        assert_eq!(notice.category.as_deref(), Some("private-safety-category"));
+    }
+
+    #[tokio::test]
+    async fn single_candidate_streamed_refusal_retains_typed_cause_and_usage() {
+        let stream_calls = Arc::new(AtomicUsize::new(0));
+        let chat_calls = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![ReliableModelProviderEntry::new(
+                "refusing",
+                "refusing.key",
+                Box::new(StreamRefusalNoChatReplayMock {
+                    stream_calls: Arc::clone(&stream_calls),
+                    chat_calls: Arc::clone(&chat_calls),
+                }) as Box<dyn ModelProvider>,
+            )],
+            0,
+            1,
+        );
+        let messages = vec![ChatMessage::user("hello")];
+        let scope = crate::dispatch::AccountedChatScope::new();
+
+        let error = scope
+            .scope(async {
+                let dispatcher = ProviderDispatch::from_ref(&provider);
+                let mut stream = dispatcher.stream_chat(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                    },
+                    "requested-model",
+                    None,
+                    StreamOptions::new(true),
                 );
+                let refusal = match stream.next().await.expect("refusal event") {
+                    Err(StreamError::ModelRefusal(refusal)) => *refusal,
+                    other => panic!("expected typed refusal, got {other:?}"),
+                };
+                scope.record_stream_interruption_usage(
+                    refusal.usage.as_deref().expect("refusal usage").clone(),
+                );
+                dispatcher
+                    .chat_after_stream_refusal(
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None,
+                        },
+                        "requested-model",
+                        None,
+                        refusal,
+                    )
+                    .await
+                    .expect_err("the only physical candidate already refused")
             })
             .await;
 
-        let report = scope.take();
-        assert_eq!(chat_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(report.attempts().len(), 1);
-        assert_eq!(report.attempts()[0].provider_ref(), "physical");
+        assert_eq!(stream_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            chat_calls.load(Ordering::SeqCst),
+            0,
+            "refusal must not replay"
+        );
+        let refusal = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<AnthropicRefusalError>())
+            .expect("streamed refusal must remain the typed terminal cause");
+        assert_eq!(refusal.requested_model, "requested-model");
+        assert_eq!(refusal.category.as_deref(), Some("private-safety-category"));
+        assert!(matches!(
+            refusal.usage.as_deref(),
+            Some(TokenUsage {
+                input_tokens: Some(7),
+                output_tokens: Some(3),
+                cached_input_tokens: Some(1),
+                cache_creation_input_tokens: None,
+            })
+        ));
+        let rejected = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<ReliableRejectedCompletionUsage>())
+            .expect("refusal usage must survive the Reliable error boundary");
+        assert_eq!(rejected.usage.input_tokens, Some(7));
+        assert_eq!(rejected.usage.output_tokens, Some(3));
+        assert_eq!(rejected.usage.cached_input_tokens, Some(1));
     }
 
     #[tokio::test]
@@ -11401,6 +14942,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn single_candidate_recovery_is_not_granted_to_a_delegate_streaming_entry() {
+        struct DelegateStreamingMock;
+
+        #[async_trait]
+        impl ModelProvider for DelegateStreamingMock {
+            async fn chat_with_system(
+                &self,
+                _system_prompt: Option<&str>,
+                _message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                Ok(String::new())
+            }
+
+            fn delegate_turns_should_stream(&self) -> bool {
+                true
+            }
+        }
+        impl ::zeroclaw_api::attribution::Attributable for DelegateStreamingMock {
+            fn role(&self) -> ::zeroclaw_api::attribution::Role {
+                ::zeroclaw_api::attribution::Role::Provider(
+                    ::zeroclaw_api::attribution::ProviderKind::Model(
+                        ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                    ),
+                )
+            }
+            fn alias(&self) -> &str {
+                "DelegateStreamingMock"
+            }
+        }
+
+        let provider = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "primary".into(),
+                Box::new(DelegateStreamingMock) as Box<dyn ModelProvider>,
+            )],
+            2,
+            1,
+        );
+        scope_reliable_call_accounting(async {
+            activate_stream_recovery_after_first_poll(0, 0, 2);
+            assert_eq!(provider.effective_retry_limit(0, 0, false), None);
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn semantic_stream_recovery_permission_is_one_shot_and_exact() {
         let provider = ReliableModelProvider::new("test", Vec::new(), 2, 1);
         let zero_budget = ReliableModelProvider::new("test", Vec::new(), 0, 1);
@@ -11409,17 +14999,78 @@ mod tests {
             activate_stream_recovery_after_first_poll(3, 4, 2);
             mark_stream_recovery_semantic_empty();
 
-            assert_eq!(provider.effective_retry_limit(3, 3), Some(2));
-            assert_eq!(provider.effective_retry_limit(2, 4), Some(2));
-            assert_eq!(provider.effective_retry_limit(3, 4), Some(0));
-            assert_eq!(provider.effective_retry_limit(3, 4), None);
+            assert_eq!(provider.effective_retry_limit(3, 3, true), Some(2));
+            assert_eq!(provider.effective_retry_limit(2, 4, true), Some(2));
+            assert_eq!(provider.effective_retry_limit(3, 4, true), Some(0));
+            assert_eq!(provider.effective_retry_limit(3, 4, true), None);
 
             activate_stream_recovery_after_first_poll(5, 6, 0);
             mark_stream_recovery_semantic_empty();
-            assert_eq!(zero_budget.effective_retry_limit(5, 6), None);
+            assert_eq!(zero_budget.effective_retry_limit(5, 6, true), None);
             assert!(stream_recovery_was_semantic_empty());
+
+            // Single-candidate stream failure grants one non-stream recovery
+            // attempt even with zero budget; the marker is consumed one-shot.
+            // Uses a budgeted provider so consumption is observable: granted
+            // once as Some(0), then normal budget Some(2) afterwards.
+            activate_stream_recovery_after_first_poll(7, 8, 2);
+            assert_eq!(provider.effective_retry_limit(7, 8, false), Some(0));
+            assert_eq!(provider.effective_retry_limit(7, 8, false), Some(2));
+
+            // Single-candidate + semantic-empty on the same entry merges into
+            // one single attempt (semantic-empty wins): granted once, then
+            // normal budget — never two recovery attempts.
+            activate_stream_recovery_after_first_poll(9, 10, 2);
+            mark_stream_recovery_semantic_empty();
+            assert_eq!(provider.effective_retry_limit(9, 10, false), Some(0));
+            assert_eq!(provider.effective_retry_limit(9, 10, false), Some(2));
+            // Both grants are consumed: re-arming the same marker without a
+            // fresh permission must skip when another candidate exists.
+            activate_stream_recovery_after_first_poll(9, 10, 2);
+            assert_eq!(provider.effective_retry_limit(9, 10, true), None);
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn image_stream_recovery_permissions_merge_into_one_exact_attempt() {
+        for max_retries in [0, 2] {
+            for has_other_candidate in [false, true] {
+                let provider = ReliableModelProvider::new("test", Vec::new(), max_retries, 1);
+                scope_reliable_call_accounting(async {
+                    activate_stream_recovery_after_first_poll(3, 4, max_retries);
+                    mark_stream_recovery_semantic_empty();
+                    permit_exact_image_recovery();
+
+                    // Other entries keep their normal budget and cannot consume
+                    // the recovery permissions belonging to the failed entry.
+                    assert_eq!(
+                        provider.effective_retry_limit(3, 3, true),
+                        Some(max_retries)
+                    );
+                    assert_eq!(
+                        provider.effective_retry_limit(2, 4, true),
+                        Some(max_retries)
+                    );
+                    assert_eq!(
+                        provider.effective_retry_limit(3, 4, has_other_candidate),
+                        Some(0)
+                    );
+                    assert_eq!(
+                        provider.effective_retry_limit(3, 4, has_other_candidate),
+                        if has_other_candidate {
+                            None
+                        } else {
+                            Some(max_retries)
+                        }
+                    );
+                    // Re-arming an identity must not resurrect either grant.
+                    activate_stream_recovery_after_first_poll(3, 4, max_retries);
+                    assert_eq!(provider.effective_retry_limit(3, 4, true), None);
+                })
+                .await;
+            }
+        }
     }
 
     #[tokio::test]
@@ -12592,6 +16243,97 @@ mod tests {
             "a non-supporting primary must not inherit the capability from a fallback"
         );
         assert!(!provider.delegate_turns_should_stream());
+    }
+
+    #[tokio::test]
+    async fn capabilities_ignore_candidates_excluded_by_turn_policy() {
+        struct CapabilityMock {
+            vision: bool,
+            native_tools: bool,
+            streaming: bool,
+            streaming_tool_events: bool,
+        }
+
+        #[async_trait]
+        impl ModelProvider for CapabilityMock {
+            async fn chat_with_system(
+                &self,
+                _system_prompt: Option<&str>,
+                _message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                Ok(String::new())
+            }
+
+            fn supports_vision(&self) -> bool {
+                self.vision
+            }
+
+            fn supports_native_tools(&self) -> bool {
+                self.native_tools
+            }
+
+            fn supports_streaming(&self) -> bool {
+                self.streaming
+            }
+
+            fn supports_streaming_tool_events(&self) -> bool {
+                self.streaming_tool_events
+            }
+        }
+
+        impl ::zeroclaw_api::attribution::Attributable for CapabilityMock {
+            fn role(&self) -> ::zeroclaw_api::attribution::Role {
+                ::zeroclaw_api::attribution::Role::Provider(
+                    ::zeroclaw_api::attribution::ProviderKind::Model(
+                        ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                    ),
+                )
+            }
+
+            fn alias(&self) -> &str {
+                "CapabilityMock"
+            }
+        }
+
+        let provider = ReliableModelProvider::new(
+            "test",
+            vec![
+                (
+                    "custom.local".into(),
+                    Box::new(CapabilityMock {
+                        vision: true,
+                        native_tools: true,
+                        streaming: false,
+                        streaming_tool_events: false,
+                    }) as Box<dyn ModelProvider>,
+                ),
+                (
+                    "custom.cloud".into(),
+                    Box::new(CapabilityMock {
+                        vision: false,
+                        native_tools: false,
+                        streaming: true,
+                        streaming_tool_events: true,
+                    }) as Box<dyn ModelProvider>,
+                ),
+            ],
+            0,
+            0,
+        );
+
+        let allowed = Arc::new(HashSet::from(["custom.local".to_string()]));
+        scope_provider_attempt_allowlist(Some(allowed), async {
+            assert!(provider.supports_vision());
+            assert!(provider.supports_native_tools());
+            assert!(!provider.supports_streaming());
+            assert!(!provider.supports_streaming_tool_events());
+            assert!(provider.capabilities_for_model("model").vision);
+            assert!(provider.capabilities_for_model("model").native_tool_calling);
+            assert_eq!(provider.vision_limited_by("model"), None);
+        })
+        .await;
     }
 
     // `vision_limited_by` names the entry an error site should blame for a

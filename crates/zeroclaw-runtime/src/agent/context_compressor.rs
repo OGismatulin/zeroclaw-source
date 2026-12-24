@@ -726,10 +726,16 @@ impl ContextCompressor {
             model_provider: model_access.model_provider,
             provider_name: model_access.provider_name,
             model: summary_model,
+            dispatch_model: self
+                .config
+                .summary_model
+                .as_deref()
+                .unwrap_or(model_access.dispatch_model),
             temperature: model_access.temperature,
         };
 
-        let call_fut = summary_access.run_model_query(summary_request);
+        let mut settled_attempts = Vec::new();
+        let call_fut = summary_access.run_model_query(summary_request, &mut settled_attempts);
         let call_result = if let Some(token) = cancellation_token {
             tokio::select! {
                 biased;
@@ -1346,7 +1352,7 @@ mod tests {
             );
         }
         assert!(
-            transcript.contains("[media attachment]"),
+            transcript.contains("(media attachment omitted)"),
             "non-vision transcript should contain placeholder: {transcript}"
         );
         assert!(transcript.contains("Take a look at"));
@@ -1375,7 +1381,7 @@ mod tests {
             "non-vision transcript should not leak local path fragments: {transcript}"
         );
         assert!(
-            transcript.contains("[media attachment]"),
+            transcript.contains("(media attachment omitted)"),
             "non-vision transcript should preserve an attachment placeholder: {transcript}"
         );
     }

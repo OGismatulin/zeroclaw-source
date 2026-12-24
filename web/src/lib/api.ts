@@ -6,16 +6,36 @@ import type {
   Integration,
   DiagResult,
   MemoryEntry,
+  CostBudget,
   CostSummary,
+  OpenRouterCredits,
   CliTool,
   HealthSnapshot,
   Session,
   ChannelDetail,
   SessionMessagesResponse,
+  SessionStateResponse,
   TuiEntry,
 } from "../types/api";
 import type { components } from "./api-generated";
-import { clearToken, getToken, setToken } from "./auth";
+import {
+  AUTH_EVENTS,
+  authHeaders,
+  clearToken,
+  getAuthMode,
+  getOidcSession,
+  getToken,
+  setToken,
+  type AuthMode,
+} from "./auth";
+import {
+  failureReason,
+  fetchThroughRestart,
+  NOT_AVAILABLE_REASONS,
+  refreshOidcSession,
+  routeSessionRefusal,
+  type AuthFailureReason,
+} from "./authSession";
 import { apiOrigin, basePath } from "./basePath";
 
 // ---------------------------------------------------------------------------
@@ -26,6 +46,29 @@ export class UnauthorizedError extends Error {
   constructor() {
     super("Unauthorized");
     this.name = "UnauthorizedError";
+  }
+}
+
+/**
+ * A 401 `session_expired` for a signed-in dashboard session. The page stays
+ * and the re-auth prompt opens; nothing is signed out.
+ */
+export class SessionExpiredError extends UnauthorizedError {
+  constructor() {
+    super();
+    this.name = "SessionExpiredError";
+  }
+}
+
+/**
+ * A 403 `operator_required`, `not_permitted` or `agent_not_allowed`: the
+ * signed-in account can't use this endpoint, operation or agent. Pages show
+ * "Not available for your account".
+ */
+export class OperatorRequiredError extends Error {
+  constructor(public readonly reason: AuthFailureReason = "operator_required") {
+    super("Not available for your account");
+    this.name = "OperatorRequiredError";
   }
 }
 
@@ -75,6 +118,9 @@ export class HttpError extends Error {
  * the behaviour that depends on the code.
  */
 export type ConfigApiCode = components["schemas"]["ConfigApiCode"];
+export type PluginCatalogEntry = components["schemas"]["PluginCatalogEntry"];
+export type PluginCatalogIssue = components["schemas"]["PluginCatalogIssue"];
+export type PluginsResponse = components["schemas"]["PluginsResponse"];
 export const ConfigApiCodes = {
   configChangedExternally: "config_changed_externally",
 } as const satisfies Record<string, ConfigApiCode>;
@@ -112,10 +158,52 @@ function invalidateInFlightGet(path: string): void {
   }
 }
 
+/**
+ * Route a 401. Pairing clears the token and signs out, as always. A signed-in
+ * session asks for re-authentication when it expired (keeping the page);
+ * otherwise the session is read again before anything signs out (see
+ * `routeSessionRefusal`). Returns only when this tab still holds a session of
+ * the same account, so the refusal was for one it has since replaced.
+ */
+async function routeUnauthorized(mode: AuthMode, body: string): Promise<void> {
+  if (mode === "oidc") {
+    const outcome = await routeSessionRefusal(body);
+    if (outcome === "resumed") return;
+    throw outcome === "reauth" ? new SessionExpiredError() : new UnauthorizedError();
+  }
+  clearToken();
+  window.dispatchEvent(new Event(AUTH_EVENTS.unauthorized));
+  throw new UnauthorizedError();
+}
+
+/**
+ * A CSRF refusal in OIDC mode means the session was replaced, e.g. by a
+ * sign-in in another tab. Re-read it; true when a retry may use the new one.
+ */
+async function recoverFromCsrfRefusal(): Promise<boolean> {
+  const outcome = await refreshOidcSession();
+  if (outcome === "expired") {
+    window.dispatchEvent(new Event(AUTH_EVENTS.reauth));
+  } else if (outcome === "signed-out") {
+    window.dispatchEvent(new Event(AUTH_EVENTS.unauthorized));
+  }
+  return outcome === "resumed";
+}
+
 export async function apiFetch<T = unknown>(
   path: string,
   options: RequestInit = {},
 ): Promise<T> {
+  return apiFetchOnce<T>(path, options, false);
+}
+
+/** `retried`: this is the one retry a request gets, after a CSRF refusal or a stale 401. */
+async function apiFetchOnce<T>(
+  path: string,
+  options: RequestInit,
+  retried: boolean,
+): Promise<T> {
+  const mode = getAuthMode();
   const token = getToken();
   const url = `${apiOrigin}${basePath}${path}`;
   const method = (options.method ?? "GET").toUpperCase();
@@ -124,16 +212,16 @@ export async function apiFetch<T = unknown>(
   // AbortSignal — the cached entry closes over the FIRST caller's options, so a
   // later caller would silently get the wrong response and have its signal
   // ignored. Plain header-less, signal-less GETs still share one request.
+  // The key carries the credential: the pairing token, or the signed-in
+  // account (the page can't read its cookie), so one account never receives
+  // a response fetched for another.
   const coalesceKey =
     method === "GET" && !options.body && !options.headers && !options.signal
-      ? `${token ?? ""} ${url}`
+      ? `${mode === "oidc" ? `oidc:${getOidcSession()?.principal_id ?? ""}` : (token ?? "")} ${url}`
       : null;
 
   const doFetch = async (): Promise<RawResult> => {
-    const headers = new Headers(options.headers);
-    if (token) {
-      headers.set("Authorization", `Bearer ${token}`);
-    }
+    const headers = authHeaders(method, options.headers);
     if (
       options.body &&
       typeof options.body === "string" &&
@@ -141,7 +229,7 @@ export async function apiFetch<T = unknown>(
     ) {
       headers.set("Content-Type", "application/json");
     }
-    const response = await fetch(url, { ...options, headers });
+    const response = await fetchThroughRestart(url, { ...options, headers });
     const text =
       response.status === 204 ? "" : await response.text().catch(() => "");
     return {
@@ -171,9 +259,24 @@ export async function apiFetch<T = unknown>(
   }
 
   if (result.status === 401) {
-    clearToken();
-    window.dispatchEvent(new Event("zeroclaw-unauthorized"));
+    await routeUnauthorized(mode, result.text);
+    // Still signed in as the same account: the refusal was for a session this
+    // tab no longer holds. A read is sent once more on the current session;
+    // anything else fails as an action, without signing out.
+    if (method === "GET" && !retried) {
+      return apiFetchOnce<T>(path, options, true);
+    }
     throw new UnauthorizedError();
+  }
+
+  if (result.status === 403 && mode === "oidc") {
+    const reason = failureReason(result.text);
+    if (reason && NOT_AVAILABLE_REASONS.has(reason)) {
+      throw new OperatorRequiredError(reason);
+    }
+    if (reason === "csrf" && !retried && (await recoverFromCsrfRefusal())) {
+      return apiFetchOnce<T>(path, options, true);
+    }
   }
 
   if (!result.ok) {
@@ -264,7 +367,7 @@ export async function pair(code: string): Promise<{ token: string }> {
   // device in the device_registry so it shows up in the paired-devices list and
   // can be revoked. /pair only persists the bearer token, leaving the device
   // invisible/unmanageable in the UI. Both are unauthenticated (code-gated).
-  const response = await fetch(`${basePath}/api/pair`, {
+  const response = await fetchThroughRestart(`${basePath}/api/pair`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -290,9 +393,12 @@ export async function getAdminPairCode(): Promise<{
   pairing_code: string | null;
   pairing_required: boolean;
 }> {
-  // Use the public /pair/code endpoint which works in Docker and remote environments
-  // (no localhost restriction). Falls back to the admin endpoint for backward compat.
-  const publicResp = await fetch(`${basePath}/pair/code`);
+  // /pair/code reports whether pairing is required but never returns the code:
+  // no HTTP caller can prove it is on the gateway host. The operator reads the
+  // code from the gateway log or `zeroclaw gateway get-paircode` and types it in.
+  // Keep the legacy admin probe under the same path prefix when the public
+  // route is unavailable; current gateways still refuse it without the admin token.
+  const publicResp = await fetchThroughRestart(`${basePath}/pair/code`);
   if (publicResp.ok) {
     return publicResp.json() as Promise<{
       pairing_code: string | null;
@@ -300,7 +406,7 @@ export async function getAdminPairCode(): Promise<{
     }>;
   }
 
-  const response = await fetch("/admin/paircode");
+  const response = await fetchThroughRestart(`${basePath}/admin/paircode`);
   if (!response.ok) {
     throw new Error(`Failed to fetch pairing code (${response.status})`);
   }
@@ -308,46 +414,6 @@ export async function getAdminPairCode(): Promise<{
     pairing_code: string | null;
     pairing_required: boolean;
   }>;
-}
-
-/** Thrown when the localhost-only mint endpoint rejects a non-loopback caller. */
-export class PairCodeForbiddenError extends Error {
-  constructor() {
-    super('forbidden');
-    this.name = 'PairCodeForbiddenError';
-  }
-}
-
-/**
- * Mint a fresh pairing code on demand against the localhost-only
- * `POST /admin/paircode/new` endpoint (the "add another client" path — it does
- * not revoke existing tokens). This is the in-band recovery for #5266: an
- * already-paired gateway never mints a code on restart, so a new browser/device
- * (e.g. on an alternate port) would otherwise face the pairing prompt with no
- * code anywhere.
- *
- * The endpoint is restricted to loopback peers, so a remote/Docker dashboard
- * gets a 403 — surfaced as {@link PairCodeForbiddenError} so the caller can fall
- * back to showing the equivalent CLI command instead of a raw error.
- */
-export async function generatePairCode(): Promise<{
-  pairing_code: string | null;
-  pairing_required: boolean;
-  message?: string;
-}> {
-  const response = await fetch(`${basePath}/admin/paircode/new`, { method: 'POST' });
-  if (response.status === 403) {
-    throw new PairCodeForbiddenError();
-  }
-  const data = (await response.json().catch(() => null)) as {
-    pairing_code: string | null;
-    pairing_required: boolean;
-    message?: string;
-  } | null;
-  if (!response.ok || !data) {
-    throw new Error(data?.message || `Failed to generate pairing code (${response.status})`);
-  }
-  return data;
 }
 
 // ---------------------------------------------------------------------------
@@ -358,7 +424,7 @@ export async function getPublicHealth(): Promise<{
   require_pairing: boolean;
   paired: boolean;
 }> {
-  const response = await fetch(`${basePath}/health`);
+  const response = await fetchThroughRestart(`${basePath}/health`);
   if (!response.ok) {
     throw new Error(`Health check failed (${response.status})`);
   }
@@ -463,7 +529,7 @@ export function getTuis(): Promise<TuiEntry[]> {
 }
 
 // ---------------------------------------------------------------------------
-// Config — per-property CRUD (issue #6175). Whole-file getConfig/putConfig
+// Config — per-property CRUD. Whole-file getConfig/putConfig
 // removed; the gateway no longer exposes those endpoints.
 // ---------------------------------------------------------------------------
 
@@ -512,9 +578,9 @@ export interface ListResponseEntry {
   enum_variants?: string[];
   /**
    * Alias namespace for `kind === 'alias-ref'` fields (drives the resolved
-   * picker). Emitted by the schema-driven `PropKind::AliasRef` backend from
-   * zeroclaw-labs/zeroclaw#7594; absent on backends that predate it, in which
-   * case FieldForm falls back to its per-section alias maps.
+   * picker). Optional on the wire: when it is absent, FieldForm derives the
+   * namespace from a recognized `<Type>Ref` type_hint, and falls back to its
+   * per-section alias maps when neither names one.
    */
   alias_source?: string;
   section?: string;
@@ -754,10 +820,9 @@ export async function putPersonalityFile(
   agent?: string,
 ): Promise<PersonalityPutResult> {
   const url = `/api/personality/${encodeURIComponent(filename)}${agentQuery(agent)}`;
-  const token = getToken();
-  const headers = new Headers({ "Content-Type": "application/json" });
-  if (token) headers.set("Authorization", `Bearer ${token}`);
-  const response = await fetch(`${apiOrigin}${basePath}${url}`, {
+  const mode = getAuthMode();
+  const headers = authHeaders("PUT", { "Content-Type": "application/json" });
+  const response = await fetchThroughRestart(`${apiOrigin}${basePath}${url}`, {
     method: "PUT",
     headers,
     body: JSON.stringify({
@@ -766,8 +831,7 @@ export async function putPersonalityFile(
     }),
   });
   if (response.status === 401) {
-    clearToken();
-    window.dispatchEvent(new Event("zeroclaw-unauthorized"));
+    await routeUnauthorized(mode, await response.text().catch(() => ""));
     throw new UnauthorizedError();
   }
   if (response.status === 409) {
@@ -823,9 +887,9 @@ export interface SkillFrontmatter {
   version?: string | null;
   category?: string | null;
   /** Free-form skill tags. The `slash` tag opts the skill into Discord slash
-   *  commands (zeroclaw-labs/zeroclaw#7490); `open-skills` is loader-managed. */
+   *  commands; `open-skills` is loader-managed. */
   tags?: string[];
-  /** Typed slash-command options (zeroclaw-labs/zeroclaw#8021). Only meaningful
+  /** Typed slash-command options. Only meaningful
    *  with the `slash` tag; edited by the bespoke editor in SkillsBundleEditor.
    *  Omitted by the backend when empty. */
   slash_options?: SkillSlashOption[];
@@ -853,7 +917,12 @@ export interface SkillDocument {
 }
 
 /** Where a skill in an agent's effective set was loaded from. */
-export type AgentSkillOrigin = "workspace" | "open-skills" | "plugin" | "bundle";
+export type AgentSkillOrigin =
+  | "built-in"
+  | "workspace"
+  | "open-skills"
+  | "plugin"
+  | "bundle";
 
 /**
  * A lower-precedence same-name skill that a winning skill shadowed (it did
@@ -939,7 +1008,8 @@ export function listSkillsInBundle(
 
 /**
  * The agent's EFFECTIVE skill set — every skill the runtime actually loads
- * for `alias`, across workspace / open-skills / plugin / bundle origins.
+ * for `alias`, across built-in / workspace / open-skills / plugin / bundle
+ * origins.
  * Unlike {@link listSkillsInBundle} (which only sees configured bundles),
  * this reflects what the agent can really use.
  */
@@ -1244,7 +1314,7 @@ export function descriptionForPath(
     : null;
 }
 
-// ── Templates + map-key creation (issue #6175) ───────────────────────
+// ── Templates + map-key creation ─────────────────────────────────────
 
 /**
  * One addable shape — a HashMap<String, T> (Map) or Vec<T> (List) section
@@ -1274,6 +1344,35 @@ export interface MapKeyResponse {
   key: string;
   /** false for idempotent re-add on Map kinds; true on first creation. */
   created: boolean;
+}
+
+export interface PluginTlsCredential {
+  instance: string;
+  property: string;
+  configured: boolean;
+  profiles: Record<string, string[]>;
+}
+
+const pluginTlsCredentialsPath = "/api/config/plugin-tls-credentials";
+
+export function listPluginTlsCredentials() {
+  return apiFetch<{ encryption_enabled: boolean; credentials: PluginTlsCredential[] }>(
+    pluginTlsCredentialsPath,
+  );
+}
+
+export function changePluginTlsCredential(
+  credential: Pick<PluginTlsCredential, "instance" | "property">,
+  mutation: { operation: "create" | "replace"; value: string } | { operation: "delete" },
+) {
+  return apiFetch<{ configured: boolean }>(pluginTlsCredentialsPath, {
+    method: "POST",
+    body: JSON.stringify({
+      instance: credential.instance,
+      property: credential.property,
+      ...mutation,
+    }),
+  });
 }
 
 // ── Shared workspace browse ────────────────────────────────────────
@@ -1447,6 +1546,19 @@ export function getCatalogModels(provider: string, alias?: string): Promise<Mode
 
 // ── Config sections + picker (mirrors the TUI flow) ─────────────────
 
+export function previewCatalogModels(
+  provider: string,
+  alias: string,
+  uri: string,
+  signal: AbortSignal,
+): Promise<ModelsResponse> {
+  return apiFetch<ModelsResponse>("/api/config/catalog/models", {
+    method: "POST",
+    body: JSON.stringify({ model_provider: provider, alias: alias || undefined, uri }),
+    signal,
+  });
+}
+
 export interface SectionInfo {
   /** Stable section key — matches `Section::as_path_prefix` in zeroclaw-runtime. */
   key: string;
@@ -1541,11 +1653,12 @@ export interface ResolveAliasSourceResponse {
 }
 
 /**
- * Resolve the live alias values for a schema-declared `alias_source`
- * namespace. Backs the generic `kind === 'alias-ref'` picker introduced by
- * zeroclaw-labs/zeroclaw#7594. The endpoint only exists on backends that
- * declare `PropKind::AliasRef`; callers must gate on `entry.alias_source`
- * being present so this is never hit on older daemons.
+ * Resolve the live alias values for an alias namespace (`model_providers`,
+ * `risk_profiles`, ...). Backs the generic `kind === 'alias-ref'` picker and
+ * the chat model picker. The endpoint only exists on backends that declare
+ * `PropKind::AliasRef`: FieldForm only calls it for alias-ref fields whose
+ * namespace it can name, and the model picker falls back to a config scan
+ * when the call fails.
  */
 export function resolveAliasSource(
   source: string,
@@ -1732,6 +1845,7 @@ export interface QuickstartFieldsRequest {
 
 export interface QuickstartFieldsResult {
   fields: QuickstartFieldDescriptor[];
+  supports_catalog_uri?: boolean;
 }
 
 export function quickstartFields(
@@ -2037,6 +2151,11 @@ export function getIntegrations(): Promise<Integration[]> {
   });
 }
 
+/** Read-only plugin packages from installed and cached-registry sources. */
+export function getPlugins(): Promise<PluginsResponse> {
+  return apiFetch<PluginsResponse>("/api/plugins");
+}
+
 // ---------------------------------------------------------------------------
 // Doctor / Diagnostics
 // ---------------------------------------------------------------------------
@@ -2096,14 +2215,28 @@ export function deleteMemory(key: string, agent?: string): Promise<void> {
 // Cost
 // ---------------------------------------------------------------------------
 
-export function getCost(from?: Date, to?: Date): Promise<CostSummary> {
+function costUrl(from?: Date, to?: Date): string {
   const params = new URLSearchParams();
   if (from) params.set("from", from.toISOString());
   if (to) params.set("to", to.toISOString());
   const qs = params.toString();
-  const url = qs ? `/api/cost?${qs}` : "/api/cost";
-  return apiFetch<CostSummary | { cost: CostSummary }>(url).then((data) =>
+  return qs ? `/api/cost?${qs}` : "/api/cost";
+}
+
+export function getCost(from?: Date, to?: Date): Promise<CostSummary> {
+  return apiFetch<CostSummary | { cost: CostSummary }>(costUrl(from, to)).then((data) =>
     unwrapField(data, "cost"),
+  );
+}
+
+/** {@link getCost} plus the spending limits the dashboard's cost bars are
+ * drawn against; `budget` is null when the gateway doesn't report them. */
+export function getCostOverview(
+  from?: Date,
+  to?: Date,
+): Promise<{ cost: CostSummary; budget: CostBudget | null }> {
+  return apiFetch<{ cost: CostSummary; budget?: CostBudget }>(costUrl(from, to)).then(
+    (data) => ({ cost: data.cost, budget: data.budget ?? null }),
   );
 }
 
@@ -2113,6 +2246,14 @@ export function getCostForAgent(alias: string): Promise<CostSummary> {
   const url = `/api/cost?agent=${encodeURIComponent(alias)}`;
   return apiFetch<CostSummary | { cost: CostSummary }>(url).then((data) =>
     unwrapField(data, "cost"),
+  );
+}
+
+/** Account-level OpenRouter credits. Returns null when the integration is not
+ * active, lacks a management key, or cannot currently reach the credits API. */
+export function getOpenRouterCredits(): Promise<OpenRouterCredits | null> {
+  return apiFetch<OpenRouterCredits | undefined>("/api/openrouter/credits").then(
+    (credits) => credits ?? null,
   );
 }
 
@@ -2139,6 +2280,21 @@ export function getSessionMessages(
 ): Promise<SessionMessagesResponse> {
   return apiFetch<SessionMessagesResponse>(
     `/api/sessions/${encodeURIComponent(id)}/messages`,
+  );
+}
+
+/**
+ * Whether a persisted session's turn is still running on the gateway. The
+ * signal lets a caller that stops watching cancel the request rather than
+ * leave it to finish unobserved.
+ */
+export function getSessionState(
+  id: string,
+  signal?: AbortSignal,
+): Promise<SessionStateResponse> {
+  return apiFetch<SessionStateResponse>(
+    `/api/sessions/${encodeURIComponent(id)}/state`,
+    signal ? { signal } : {},
   );
 }
 
@@ -2186,6 +2342,34 @@ export function abortSession(id: string): Promise<{ status: string }> {
   return apiFetch<{ status: string }>(
     `/api/sessions/${encodeURIComponent(id)}/abort`,
     { method: "POST" },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Agents a signed-in account may chat with
+// ---------------------------------------------------------------------------
+
+export interface AvailableAgent {
+  alias: string;
+  enabled: boolean;
+}
+
+/**
+ * `GET /api/agents/available`: the agents this account may chat with, narrowed
+ * to its grants. The agent pages of an account without the operator dashboard
+ * use this instead of the config-based agent list.
+ */
+export function getAvailableAgents(): Promise<AvailableAgent[]> {
+  return apiFetch<{ agents?: unknown }>("/api/agents/available").then((body) =>
+    Array.isArray(body.agents)
+      ? body.agents.flatMap((entry: unknown): AvailableAgent[] => {
+          if (!entry || typeof entry !== "object") return [];
+          const { alias, enabled } = entry as { alias?: unknown; enabled?: unknown };
+          return typeof alias === "string" && alias
+            ? [{ alias, enabled: enabled !== false }]
+            : [];
+        })
+      : [],
   );
 }
 
@@ -2243,7 +2427,7 @@ export interface LogEvent {
   service?: { name: string; version: string };
   trace_id?: string | null;
   span_id?: string | null;
-  zeroclaw: Record<string, string> & { duration_ms?: number };
+  zeroclaw: Record<string, string | number | undefined> & { duration_ms?: number };
   message?: string;
   attributes?: Record<string, unknown>;
   schema_version?: number;
@@ -2263,7 +2447,26 @@ export interface LogsResponse {
    *  walk older pages deterministically regardless of id ordering.
    *  `null` when the page is empty. */
   next_cursor_line_offset: number | null;
+  /** Segment-aware cursor for the oldest event on the current page. Treat
+   *  it as an OPAQUE token: it identifies a segment and a byte offset within
+   *  it, and for the active file also carries an anchor event id so the
+   *  cursor survives a rotation. Its shape may change. Pass the returned
+   *  string back verbatim as [`LogsQueryParams::until_segment_cursor`] —
+   *  never construct or parse one, since a hand-built cursor loses whatever
+   *  the daemon encoded to keep it stable.
+   *  Supersedes `next_cursor_line_offset` for `rotating`-mode deployments:
+   *  when the oldest event on a page lives in an archive rather than the
+   *  active file, `next_cursor_line_offset` is `null` and only this cursor
+   *  can advance. `null` when the page is empty, or omitted entirely by
+   *  daemons predating multi-segment reads. */
+  next_segment_cursor?: string | null;
   at_end: boolean;
+  persistence_enabled: boolean;
+  /** True when a retained segment could not be read and was left out of this
+   *  page. `at_end` then only means "no older events among the segments that
+   *  could be read", so the UI must not present the buffer as the complete
+   *  history. Omitted (treat as `false`) by daemons predating the field. */
+  incomplete?: boolean;
   daemon_started_at: string;
   /** Canonical attribution-field names the daemon currently emits. Sourced
    *  from `ATTRIBUTION_FIELDS` + `COMPOSITE_PREFIXES` in zeroclaw-log so
@@ -2282,6 +2485,11 @@ export interface LogsQueryParams {
    *  this offset so the follow-up page only sees lines strictly older
    *  than the previous one. Independent of id ordering. */
   until_line_offset?: number;
+  /** Segment-aware cursor passed back from the previous page's
+   *  `next_segment_cursor`. Identifies both the segment file and the byte
+   *  offset within it, so pagination continues across rotated archives.
+   *  Takes precedence over `until_line_offset` when both are set. */
+  until_segment_cursor?: string;
   action?: string;
   category?: string;
   outcome?: string;

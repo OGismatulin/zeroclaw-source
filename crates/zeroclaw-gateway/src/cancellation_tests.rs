@@ -97,6 +97,8 @@ async fn cancellation_webhook(
             provider: None,
             on_busy: None,
             user_text: None,
+            stream: false,
+            continue_on_disconnect: false,
         })),
     )
     .await
@@ -122,8 +124,7 @@ async fn assert_webhook_supersession(commands: &[&str], parallel: bool) {
             "import os,sys,time\nfrom pathlib import Path\nname=sys.argv[1]\nPath(name+'.pid').write_text(str(os.getpid()))\nPath(name+'.start').write_text('начало')\nif name.startswith('blocked'):\n while not Path('release').exists(): time.sleep(0.01)\nPath(name+'.end').write_text('конец')\nprint(name+'-done')\n").unwrap();
     let provider = Arc::new(CancellationFixtureProvider::new(commands, false));
     let state = make_test_state(provider.clone(), Arc::new(MockMemory));
-    {
-        let mut config = state.config.write();
+    state.publish_test_config(|config| {
         let profile = config.risk_profiles.get_mut("default").unwrap();
         profile.level = zeroclaw_config::autonomy::AutonomyLevel::Full;
         profile.allowed_commands = vec!["python3".into()];
@@ -139,7 +140,7 @@ async fn assert_webhook_supersession(commands: &[&str], parallel: bool) {
             },
         );
         config.agents.get_mut("default").unwrap().runtime_profile = "cancellation".into();
-    }
+    });
     let first_state = state.clone();
     let mut first = ::zeroclaw_spawn::spawn!(async move {
         cancellation_webhook(first_state, "first", "tg_cancel").await
@@ -231,7 +232,7 @@ async fn webhook_cancellation_drops_pending_pre_and_post_compression() {
             },
         )
         .await;
-        let handle = register_cancel_token(&state, "tg_cancel");
+        let handle = register_webhook_cancel_token(&state, "tg_cancel");
         let token = handle.1.clone();
         let future_state = state.clone();
         let future_provider = provider.clone();
@@ -291,7 +292,7 @@ async fn webhook_second_lock_timeout_preserves_third_registration() {
     let mut state = make_test_state(provider.clone(), Arc::new(MockMemory));
     state.webhook_lock_timeout_secs = 1;
     let guard = state.webhook_session.lock().await;
-    let first = register_cancel_token(&state, "tg_cancel");
+    let first = register_webhook_cancel_token(&state, "tg_cancel");
     let second_state = state.clone();
     let second = ::zeroclaw_spawn::spawn!(async move {
         cancellation_webhook(second_state, "second", "tg_cancel").await
@@ -322,8 +323,7 @@ async fn webhook_second_lock_timeout_preserves_third_registration() {
     assert!(first.1.is_cancelled());
     {
         let tokens = state.cancel_tokens.lock().unwrap();
-        let (id, token) = tokens.get("tg_cancel").unwrap();
-        assert_eq!(*id, 3);
+        let token = tokens.get("tg_cancel").unwrap();
         assert!(!token.is_cancelled(), "M2 timeout must preserve M3 token");
     }
     drop(guard);

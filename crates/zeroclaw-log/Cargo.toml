@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 description = "Unified log emission surface: structured event schema, JSONL persistence, broadcast hook, and the record! macro every other crate emits through."
 repository.workspace = true
+homepage.workspace = true
 publish = true
 
 [dependencies]
@@ -12,6 +13,7 @@ zeroclaw-api.workspace = true
 anyhow = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 log = "0.4"
+memchr = "2.7"
 parking_lot = "0.12"
 serde = { version = "1.0", default-features = false, features = ["derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
@@ -35,3 +37,5 @@ tokio = { version = "1.50", features = ["rt-multi-thread", "macros", "time"] }
 # pipeline, so the ban is lifted here and only here.
 [lints.clippy]
 disallowed_macros = "allow"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"

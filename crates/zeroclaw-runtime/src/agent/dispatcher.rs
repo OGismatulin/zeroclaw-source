@@ -1,7 +1,8 @@
-use super::history::canonicalize_tool_result_media_markers_for;
 use crate::tools::{Tool, ToolSpec};
 use serde_json::Value;
 use std::fmt::Write;
+use zeroclaw_api::media::RenderedMarker;
+use zeroclaw_api::tool_carrier::{render_native_attachments, render_prompt_tool_carrier};
 use zeroclaw_providers::{ChatMessage, ChatResponse, ConversationMessage, ToolResultMessage};
 
 #[derive(Debug, Clone)]
@@ -108,16 +109,21 @@ impl ToolDispatcher for XmlToolDispatcher {
 
     fn format_results(&self, results: &[ToolExecutionResult]) -> ConversationMessage {
         let mut content = String::new();
+        // Attachments are declared where the tool ran, not here: this typed
+        // replay path carries no declarations, so the carrier declares zero.
+        let attachments: Vec<RenderedMarker> = Vec::new();
         for result in results {
             let status = if result.success { "ok" } else { "error" };
-            let output = canonicalize_tool_result_media_markers_for(&result.name, &result.output);
             let _ = writeln!(
                 content,
                 "<tool_result name=\"{}\" status=\"{}\">\n{}\n</tool_result>",
-                result.name, status, output
+                result.name, status, result.output
             );
         }
-        ConversationMessage::Chat(ChatMessage::user(format!("[Tool results]\n{content}")))
+        ConversationMessage::Chat(ChatMessage::user(render_prompt_tool_carrier(
+            &content,
+            &attachments,
+        )))
     }
 
     fn prompt_instructions(&self, tools: &[Box<dyn Tool>]) -> String {
@@ -147,18 +153,22 @@ impl ToolDispatcher for XmlToolDispatcher {
                 }
                 ConversationMessage::ToolResults(results) => {
                     let mut content = String::new();
+                    // Typed replay carries no declarations; a bare image path
+                    // in stored tool text stays text under the
+                    // attachment-identity boundary: nothing in tool text is
+                    // promoted unless the tool declared it.
+                    let attachments: Vec<RenderedMarker> = Vec::new();
                     for result in results {
-                        let output = canonicalize_tool_result_media_markers_for(
-                            &result.tool_name,
-                            &result.content,
-                        );
                         let _ = writeln!(
                             content,
                             "<tool_result id=\"{}\">\n{}\n</tool_result>",
-                            result.tool_call_id, output
+                            result.tool_call_id, result.content
                         );
                     }
-                    vec![ChatMessage::user(format!("[Tool results]\n{content}"))]
+                    vec![ChatMessage::user(render_prompt_tool_carrier(
+                        &content,
+                        &attachments,
+                    ))]
                 }
             })
             .collect()
@@ -197,13 +207,14 @@ impl ToolDispatcher for NativeToolDispatcher {
                     .tool_call_id
                     .clone()
                     .unwrap_or_else(|| "unknown".to_string()),
-                // Retain the producing tool name so the read path
-                // (`to_provider_messages`) can re-canonicalize provenance-aware
-                // instead of blindly re-promoting a search/listing path back
-                // into an `[IMAGE:...]` marker
+                // Retain the producing tool name as replay metadata. It is
+                // no longer read for promotion: attachments come only from
+                // the producing tool's own declarations.
                 tool_name: result.name.clone(),
-                // Provenance-gated see the XML dispatcher above.
-                content: canonicalize_tool_result_media_markers_for(&result.name, &result.output),
+                // The verbatim output. The body is never rewritten into
+                // marker syntax, and this typed shape carries no attachment
+                // declarations (a known, disclosed replay limitation).
+                content: result.output.clone(),
             })
             .collect();
         ConversationMessage::ToolResults(messages)
@@ -235,13 +246,15 @@ impl ToolDispatcher for NativeToolDispatcher {
                 ConversationMessage::ToolResults(results) => results
                     .iter()
                     .map(|result| {
+                        // Typed replay writes the declared shape (array key
+                        // always present) with no inferred attachments: a
+                        // bare image path in stored tool text stays text.
+                        let attachments: Vec<RenderedMarker> = Vec::new();
                         ChatMessage::tool(
                             serde_json::json!({
                                 "tool_call_id": result.tool_call_id,
-                                "content": canonicalize_tool_result_media_markers_for(
-                                    &result.tool_name,
-                                    &result.content,
-                                ),
+                                "content": result.content,
+                                "attachments": render_native_attachments(&attachments),
                             })
                             .to_string(),
                         )
@@ -380,22 +393,6 @@ mod tests {
         }
     }
 
-    // ═══════════════════════════════════════════════════════════════════════
-    // provenance-gated media-marker canonicalization (PR #7345)
-    // ═══════════════════════════════════════════════════════════════════════
-    // The dispatcher result-formatting path is reachable from `Agent::turn`
-    // / `Agent::turn_streamed` (ACP, gateway WebSocket + RPC). A search/listing
-    // tool that merely *lists* a local image path must NOT have that path
-    // rewritten into a routable `[IMAGE:...]` marker - otherwise it falsely
-    // triggers vision routing and a provider-capability error on a text-only
-    // provider. A genuine image-fetching tool (e.g. `file_download`) MUST still
-    // be canonicalized. `image_gen` is a deliberate exception: it produces an
-    // image but is denylisted, because routing its output to a vision provider
-    // mid-tool-loop detours the turn cross-provider and poisons the transcript
-    // (the agent delivers via send_file_telegram.py instead). Both dispatchers
-    // gate via the shared
-    // `canonicalize_tool_result_media_markers_for(tool_name, ...)` helper.
-
     /// Write a throwaway PNG and return its absolute path string. An existing
     /// local image path is required for canonicalization to fire at all.
     fn write_temp_image(dir: &std::path::Path, name: &str) -> String {
@@ -476,49 +473,8 @@ mod tests {
     }
 
     #[test]
-    fn format_results_still_promotes_image_producing_tool_paths() {
-        // Default-allow: a genuinely image-fetching tool (`file_download`) keeps
-        // canonicalization in BOTH dispatchers, so real tool-fetched images
-        // still route to a vision provider. (`image_gen` is denylisted - see
-        // format_results_denies_image_gen_promotion.)
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_temp_image(dir.path(), "generated.png");
-        let expected = format!("[IMAGE:{path}]");
-
-        let xml = XmlToolDispatcher;
-        let rendered = xml_format_results_text(
-            &xml,
-            ToolExecutionResult {
-                name: "file_download".into(),
-                output: format!("saved to {path}"),
-                success: true,
-                tool_call_id: None,
-            },
-        );
-        assert!(
-            rendered.contains(&expected),
-            "file_download output must be canonicalized into a marker (XML)"
-        );
-
-        let native = NativeToolDispatcher;
-        let content = native_format_results_content(
-            &native,
-            ToolExecutionResult {
-                name: "file_download".into(),
-                output: format!("saved to {path}"),
-                success: true,
-                tool_call_id: Some("tc1".into()),
-            },
-        );
-        assert!(
-            content.contains(&expected),
-            "file_download output must be canonicalized into a marker (native)"
-        );
-    }
-
-    #[test]
     fn format_results_denies_image_gen_promotion() {
-        // `image_gen` is denylisted: its output path must NOT be promoted to a
+        // `image_gen` is delivered explicitly: its output path must NOT be promoted to a
         // routable `[IMAGE:...]` marker in either dispatcher. Routing a
         // generated image to a vision provider mid-tool-loop detours the turn
         // cross-provider and poisons the transcript (foreign tool_call_id /
@@ -566,9 +522,62 @@ mod tests {
         );
     }
 
+    #[test]
+    fn format_results_does_not_promote_image_producing_tool_paths() {
+        // The attachment-identity boundary applies to every tool: even a
+        // genuinely image-producing tool's bare path in text is text. The
+        // attachment must come from the tool's own declaration, never from a
+        // read-side scan of the text.
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_temp_image(dir.path(), "generated.png");
+
+        let xml = XmlToolDispatcher;
+        let rendered = xml_format_results_text(
+            &xml,
+            ToolExecutionResult {
+                name: "image_gen".into(),
+                output: format!("saved to {path}"),
+                success: true,
+                tool_call_id: None,
+            },
+        );
+        assert!(
+            !rendered.contains("[IMAGE:"),
+            "a bare image path must not be promoted into a marker (XML): {rendered}"
+        );
+        assert!(
+            rendered.contains(&path),
+            "the literal path text must survive (XML)"
+        );
+        // The prompt carrier declares zero attachments for this round.
+        assert!(rendered.contains("[Tool attachments: 0]"));
+
+        let native = NativeToolDispatcher;
+        let content = native_format_results_content(
+            &native,
+            ToolExecutionResult {
+                name: "image_gen".into(),
+                output: format!("saved to {path}"),
+                success: true,
+                tool_call_id: Some("tc1".into()),
+            },
+        );
+        // The stored body stays verbatim; no attachment is inferred.
+        assert_eq!(
+            content,
+            format!("saved to {path}"),
+            "native format_results stores the verbatim output"
+        );
+    }
+
     fn native_tool_message_content(message: &ChatMessage) -> String {
         let payload: serde_json::Value = serde_json::from_str(&message.content).unwrap();
         payload["content"].as_str().unwrap().to_owned()
+    }
+
+    fn native_tool_message_attachments(message: &ChatMessage) -> serde_json::Value {
+        let payload: serde_json::Value = serde_json::from_str(&message.content).unwrap();
+        payload["attachments"].clone()
     }
 
     fn native_round_trip_tool_content(
@@ -610,32 +619,8 @@ mod tests {
     }
 
     #[test]
-    fn native_image_fetch_path_still_promotes_through_to_provider_messages() {
-        // Default-allow preserved across the round trip: a real fetched image
-        // (`file_download`) still becomes an `[IMAGE:...]` marker, so it routes
-        // to a vision provider as before.
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_temp_image(dir.path(), "fetched.png");
-        let native = NativeToolDispatcher;
-
-        let rendered = native_round_trip_tool_content(
-            &native,
-            ToolExecutionResult {
-                name: "file_download".into(),
-                output: format!("saved to {path}"),
-                success: true,
-                tool_call_id: Some("tc1".into()),
-            },
-        );
-        assert!(
-            rendered.contains(&format!("[IMAGE:{path}]")),
-            "file_download image must still canonicalize through the round trip"
-        );
-    }
-
-    #[test]
     fn native_image_gen_path_denied_through_to_provider_messages() {
-        // `image_gen` is denylisted across the round trip too: its output path
+        // `image_gen` stays text across the round trip too: its output path
         // must NOT re-promote to an `[IMAGE:...]` marker on the read side, so
         // the turn never detours cross-provider into a vision provider.
         let dir = tempfile::tempdir().unwrap();
@@ -662,10 +647,39 @@ mod tests {
     }
 
     #[test]
-    fn native_unknown_provenance_still_promotes_on_read() {
-        // contract preserved: a tool result stored WITHOUT provenance
-        // (empty `tool_name`, e.g. reconstructed from a provider-wire message)
-        // still has a genuine image path canonicalized on the read side.
+    fn native_image_gen_bare_path_yields_no_attachments() {
+        // The round trip keeps the boundary: typed replay declares no
+        // attachments, so a real generated image's bare path in stored text
+        // yields an empty array and a verbatim body.
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_temp_image(dir.path(), "generated.png");
+        let native = NativeToolDispatcher;
+
+        let stored = native.format_results(&[ToolExecutionResult {
+            name: "image_gen".into(),
+            output: format!("saved to {path}"),
+            success: true,
+            tool_call_id: Some("tc1".into()),
+        }]);
+        let messages = native.to_provider_messages(&[stored]);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            native_tool_message_content(&messages[0]),
+            format!("saved to {path}")
+        );
+        assert_eq!(
+            native_tool_message_attachments(&messages[0]),
+            serde_json::json!([]),
+            "no attachment may be inferred from a bare path in replayed text"
+        );
+    }
+
+    #[test]
+    fn native_unknown_provenance_bare_path_yields_no_attachments() {
+        // A tool result stored WITHOUT provenance (empty `tool_name`, e.g.
+        // reconstructed from a provider-wire message) still yields zero
+        // attachments: provenance was never a promotion license, and the
+        // stored text carries no declarations to read.
         let dir = tempfile::tempdir().unwrap();
         let path = write_temp_image(dir.path(), "history.png");
         let native = NativeToolDispatcher;
@@ -677,9 +691,15 @@ mod tests {
         }])];
         let messages = native.to_provider_messages(&history);
         assert_eq!(messages.len(), 1);
-        assert!(
-            native_tool_message_content(&messages[0]).contains(&format!("[IMAGE:{path}]")),
-            "unknown-provenance result must still promote a real image path"
+        assert_eq!(
+            native_tool_message_content(&messages[0]),
+            format!("Saved image to {path}"),
+            "the body must stay verbatim"
+        );
+        assert_eq!(
+            native_tool_message_attachments(&messages[0]),
+            serde_json::json!([]),
+            "unknown-provenance text must not be promoted on the read side"
         );
     }
 

@@ -11,7 +11,7 @@ pub struct WeComChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
 }
 
@@ -88,11 +88,7 @@ impl Channel for WeComChannel {
             .send()
             .await?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err = resp.text().await.unwrap_or_default();
-            anyhow::bail!("WeCom webhook send failed ({status}): {err}");
-        }
+        let resp = crate::util::ensure_success(resp, "WeCom webhook send").await?;
 
         // WeCom returns {"errcode":0,"errmsg":"ok"} on success.
         let result: serde_json::Value = resp.json().await?;

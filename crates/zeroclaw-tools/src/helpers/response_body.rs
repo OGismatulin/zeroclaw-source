@@ -46,17 +46,23 @@ pub async fn read_text(
     response: reqwest::Response,
     limit: Option<usize>,
 ) -> anyhow::Result<(String, bool)> {
-    let mut body = read_bounded(response, limit).await?;
+    Ok(into_text(read_bounded(response, limit).await?))
+}
+
+/// Finish a bounded body as text. A byte cap can land mid code point, so a
+/// truncated body drops its incomplete final one rather than ending in U+FFFD.
+/// Shared with `http_decode`, which fills the same body from a decompressor.
+pub(crate) fn into_text(mut body: BoundedBody) -> (String, bool) {
     if body.overflowed
         && let Err(error) = std::str::from_utf8(&body.bytes)
         && error.error_len().is_none()
     {
         body.bytes.truncate(error.valid_up_to());
     }
-    Ok((
+    (
         String::from_utf8_lossy(&body.bytes).into_owned(),
         body.overflowed,
-    ))
+    )
 }
 
 #[cfg(test)]
@@ -126,6 +132,26 @@ mod tests {
 
         assert_eq!(body.bytes, b"hello wo");
         assert!(!body.overflowed);
+    }
+
+    #[tokio::test]
+    async fn text_reader_reassembles_split_codepoints_before_applying_byte_caps() {
+        let original = "a🦀中e\u{301}";
+        let chunks: Vec<&[u8]> = original.as_bytes().chunks(1).collect();
+        for (limit, expected, expected_overflow) in [
+            (Some(0), "", true),
+            (Some(4), "a", true),
+            (Some(8), "a🦀中", true),
+            (Some(11), original, false),
+            (None, original, false),
+        ] {
+            let response = chunked_response(&chunks).await;
+            let (text, overflowed) = read_text(response, limit).await.unwrap();
+
+            assert_eq!(text, expected, "byte limit {limit:?}");
+            assert_eq!(overflowed, expected_overflow, "byte limit {limit:?}");
+            assert!(!text.contains('\u{fffd}'));
+        }
     }
 
     #[tokio::test]

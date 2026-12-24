@@ -5,8 +5,11 @@ use std::time::Duration;
 use anyhow::Result;
 use serde::Deserialize;
 
+use crate::compatible::{MAX_MODELS_RESPONSE_BYTES, read_body_capped};
+
 const NEARAI_CATALOG_URL: &str = "https://cloud-api.near.ai/v1/model/list";
 const ATLASCLOUD_CATALOG_URL: &str = "https://api.atlascloud.ai/v1/models";
+const OBSCURIFY_CATALOG_URL: &str = "https://obscurify.ai/v1/models";
 const FETCH_TIMEOUT_SECS: u64 = 10;
 
 /// `(models.dev key, openrouter.ai vendor prefix)` for a family name.
@@ -22,8 +25,8 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         "azure" => (Some("azure"), None),
         "bedrock" => (Some("amazon-bedrock"), None),
         "gemini" => (Some("google"), Some("google")),
-        "gemini_cli" => (Some("google"), Some("google")),
         "grok_cli" => (Some("xai"), Some("x-ai")),
+        "antigravity_cli" => (Some("google"), Some("google")),
         "openrouter" => (Some("openrouter"), Some("openrouter")),
         "copilot" => (Some("github-copilot"), None),
         "minimax" => (Some("minimax"), Some("minimax")),
@@ -69,21 +72,25 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         "nvidia" => (Some("nvidia"), Some("nvidia")),
         "vercel" => (Some("vercel"), None),
         "cloudflare" => (Some("cloudflare-ai-gateway"), None),
-        // Atlas Cloud exposes a no-auth OpenAI-compatible `/models` endpoint.
-        // `list_models_for_family` handles that path before using this tuple.
-        "atlascloud" => (None, None),
+        // These families publish their own OpenAI-compatible model catalogs.
+        "atlascloud" | "lowrefusal" => (None, None),
+        // Obscurify.ai also serves a no-auth OpenAI-compatible `/models`
+        // endpoint, handled in `list_models_for_family` like Atlas Cloud.
+        "obscurify" => (None, None),
         "synthetic" => (Some("synthetic"), None),
         "opencode" => (Some("opencode"), None),
         "atomic_chat" => (Some("atomic-chat"), None),
         "telnyx" => (None, None),
+        "crusoe" => (None, None),
         // Families with no public catalog: local-only servers (no public
         // /models index without a running server) or credential-required
         // APIs with no published catalog. Operator pastes a credential and
         // the provider's `/models` endpoint serves the list directly.
         "sambanova" | "hyperbolic" | "anyscale" | "nscale" | "lepton" | "yi" | "baichuan"
         | "avian" | "deepmyst" | "astrai" | "sglang" | "vllm" | "osaurus" | "litellm"
-        | "llamacpp" | "ollama" | "manifest" | "morph" | "github_models" | "upstage"
-        | "featherless" | "arcee" | "lambda_ai" | "inception" | "custom" => (None, None),
+        | "llamacpp" | "ollama" | "hailo_ollama" | "manifest" | "morph" | "github_models"
+        | "upstage" | "featherless" | "arcee" | "lambda_ai" | "inception" | "cheaperinference"
+        | "bf16" | "custom" => (None, None),
         _ => return None,
     };
     Some(pair)
@@ -181,16 +188,12 @@ async fn list_nearai_models() -> Result<Vec<String>> {
     parse_nearai_catalog(&bytes)
 }
 
-async fn list_atlascloud_models() -> Result<Vec<String>> {
+async fn list_public_openai_models(url: &str) -> Result<Vec<String>> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
         .build()?;
-    let response = client
-        .get(ATLASCLOUD_CATALOG_URL)
-        .send()
-        .await?
-        .error_for_status()?;
-    let bytes = response.bytes().await?;
+    let response = client.get(url).send().await?.error_for_status()?;
+    let bytes = read_body_capped(response, MAX_MODELS_RESPONSE_BYTES).await?;
     parse_openai_models_catalog(&bytes)
 }
 
@@ -202,7 +205,15 @@ pub async fn list_models_for_family(family: &str) -> Result<Vec<String>> {
         return list_nearai_models().await;
     }
     if family == "atlascloud" {
-        return list_atlascloud_models().await;
+        return list_public_openai_models(ATLASCLOUD_CATALOG_URL).await;
+    }
+    if family == "obscurify" {
+        return list_public_openai_models(OBSCURIFY_CATALOG_URL).await;
+    }
+
+    if family == "lowrefusal" {
+        let url = format!("{}/models", zeroclaw_config::schema::LOWREFUSAL_DEFAULT_URL);
+        return list_public_openai_models(&url).await;
     }
 
     let Some((md_key, or_prefix)) = catalog_source_for(family) else {
@@ -293,6 +304,137 @@ fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| haystack.contains(needle))
 }
 
+/// Resolve a live or static model catalog while preserving configured-profile errors.
+pub async fn model_catalog_with_config_result(
+    config: Option<&zeroclaw_config::schema::Config>,
+    model_provider: &str,
+) -> anyhow::Result<(
+    Vec<String>,
+    Option<std::collections::HashMap<String, zeroclaw_api::model_provider::ModelPricing>>,
+    bool,
+)> {
+    let resolved = config.and_then(|cfg| cfg.providers.models.find_by_name(model_provider));
+    let api_key = resolved
+        .as_ref()
+        .and_then(|(_family, _alias, base)| base.api_key.clone());
+    // Honor a configured custom endpoint so proxied / self-hosted OpenAI-compatible
+    // deployments list from their own `/models` rather than the family default.
+    let api_url = resolved.as_ref().and_then(|(_family, _alias, base)| {
+        base.uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(ToString::to_string)
+    });
+    // `create_model_provider` and the chat-catalog ranker expect a bare family
+    // name, not a dotted ref. Prefer the family `find_by_name` resolved; when it
+    // could not (no config / unknown alias) strip any `<family>.<alias>` suffix
+    // ourselves so a dotted selector still constructs.
+    let family: &str = resolved
+        .as_ref()
+        .map(|(family, _alias, _base)| *family)
+        .unwrap_or_else(|| {
+            model_provider
+                .split_once('.')
+                .map_or(model_provider, |(f, _)| f)
+        });
+
+    let configured_profile = resolved.is_some();
+    let has_dotted_profile_shape = model_provider
+        .split_once('.')
+        .is_some_and(|(family, _)| !family.contains(':'));
+    if has_dotted_profile_shape && !configured_profile {
+        anyhow::bail!(
+            "configured provider profile `{model_provider}` does not exist; expected `<type>.<alias>` from providers.models"
+        );
+    }
+
+    // A configured alias is the canonical source for provider construction:
+    // it owns its endpoint, credential, headers, and typed runtime options.
+    // Bare-family requests retain the public-catalog fallback below.
+    let handle = match (config, resolved.as_ref()) {
+        (Some(config), Some((resolved_family, resolved_alias, _))) => {
+            let canonical_ref = format!("{resolved_family}.{resolved_alias}");
+            crate::create_model_provider_from_ref(config, &canonical_ref)
+        }
+        _ => crate::create_model_provider_with_url(family, api_key.as_deref(), api_url.as_deref()),
+    };
+
+    let live_models = match handle {
+        Ok(handle) => match crate::ProviderDispatch::from_ref(&*handle)
+            .list_models_with_pricing()
+            .await
+        {
+            Ok(models) => Some(models),
+            Err(error) if configured_profile && model_listing_is_unsupported(&error) => None,
+            Err(error) if configured_profile => {
+                let error = crate::sanitize_api_error(&error.to_string());
+                return Err(anyhow::Error::msg(format!(
+                    "configured provider profile `{model_provider}` catalog failed: {error}"
+                )));
+            }
+            Err(_) => None,
+        },
+        Err(error) if configured_profile => {
+            let error = crate::sanitize_api_error(&error.to_string());
+            return Err(anyhow::Error::msg(format!(
+                "configured provider profile `{model_provider}` could not be constructed: {error}"
+            )));
+        }
+        Err(_) => None,
+    };
+
+    if let Some(models) = live_models {
+        if models.is_empty() && configured_profile {
+            return Ok((Vec::new(), None, true));
+        }
+        if !models.is_empty() {
+            let raw_pricing: std::collections::HashMap<
+                String,
+                zeroclaw_api::model_provider::ModelPricing,
+            > = models
+                .iter()
+                .filter_map(|m| m.pricing.as_ref().map(|p| (m.id.clone(), p.clone())))
+                .collect();
+            let ids = models.into_iter().map(|m| m.id).collect();
+            let Some(ids) = sort_model_catalog_for_chat(family, ids) else {
+                return Ok((Vec::new(), None, false));
+            };
+            let pricing: std::collections::HashMap<
+                String,
+                zeroclaw_api::model_provider::ModelPricing,
+            > = ids
+                .iter()
+                .filter_map(|id| raw_pricing.get(id).map(|p| (id.clone(), p.clone())))
+                .collect();
+            let pricing = if pricing.is_empty() {
+                None
+            } else {
+                Some(pricing)
+            };
+            return Ok((ids, pricing, true));
+        }
+    }
+
+    match list_models_for_family(family).await {
+        Ok(models) if !models.is_empty() => Ok((
+            sort_model_catalog_for_chat(family, models).unwrap_or_default(),
+            None,
+            true,
+        )),
+        _ => Ok((Vec::new(), None, false)),
+    }
+}
+
+#[must_use]
+pub fn model_listing_is_unsupported(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<zeroclaw_api::model_provider::ModelListingUnsupportedError>()
+            .is_some()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,6 +450,9 @@ mod tests {
             zeroclaw_config::for_each_model_provider_slot!(collect_family_names);
         let mut missing: Vec<&str> = Vec::new();
         for family in &families {
+            if crate::RETIRED_MODEL_PROVIDER_SLOTS.contains(family) {
+                continue;
+            }
             if catalog_source_for(family).is_none() {
                 missing.push(family);
             }
@@ -316,6 +461,16 @@ mod tests {
             missing.is_empty(),
             "catalog_source_for is missing entries for: {missing:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn configured_unknown_dotted_profile_fails_before_network() {
+        let config = zeroclaw_config::schema::Config::default();
+        let error = model_catalog_with_config_result(Some(&config), "hailo_ollama.typo")
+            .await
+            .expect_err("unknown dotted profile must fail closed");
+
+        assert!(error.to_string().contains("does not exist"));
     }
 
     #[test]
@@ -347,6 +502,13 @@ mod tests {
     #[test]
     fn nearai_family_uses_provider_catalog_source() {
         let (md, or) = catalog_source_for("nearai").expect("nearai is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn obscurify_family_uses_provider_catalog_source() {
+        let (md, or) = catalog_source_for("obscurify").expect("obscurify is canonical");
         assert_eq!(md, None);
         assert_eq!(or, None);
     }
