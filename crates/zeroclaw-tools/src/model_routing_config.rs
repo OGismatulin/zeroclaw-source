@@ -1902,6 +1902,108 @@ mod tests {
         assert!(prompt.contains(&format!("Parameters: `{parameters}`")));
     }
 
+    // Gemini parses `parameters` into its own Schema message and fails the whole
+    // request on any other field. Schema fields plus the combinators the API
+    // also accepts.
+    const GEMINI_SCHEMA_KEYS: &[&str] = &[
+        "type",
+        "format",
+        "title",
+        "description",
+        "nullable",
+        "enum",
+        "items",
+        "properties",
+        "required",
+        "propertyOrdering",
+        "default",
+        "example",
+        "minimum",
+        "maximum",
+        "minItems",
+        "maxItems",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "minProperties",
+        "maxProperties",
+        "anyOf",
+        "oneOf",
+        "allOf",
+        "not",
+    ];
+
+    fn assert_only_gemini_keys(schema: &Value, path: &str) {
+        match schema {
+            Value::Object(object) => {
+                for (key, value) in object {
+                    assert!(
+                        GEMINI_SCHEMA_KEYS.contains(&key.as_str()),
+                        "Gemini rejects `{key}` at {path}"
+                    );
+                    match key.as_str() {
+                        "properties" => {
+                            for (name, property) in value.as_object().unwrap() {
+                                assert_only_gemini_keys(property, &format!("{path}.{name}"));
+                            }
+                        }
+                        "enum" | "required" | "default" | "example" => {}
+                        _ => assert_only_gemini_keys(value, &format!("{path}/{key}")),
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    assert_only_gemini_keys(item, path);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn gemini_declaration_carries_only_gemini_schema_keys() {
+        use zeroclaw_api::model_provider::{ModelProvider, ToolsPayload};
+
+        let provider = zeroclaw_providers::gemini::GeminiModelProvider::builder("argon")
+            .api_key(Some("test-key"))
+            .native_tools(true)
+            .try_build()
+            .unwrap();
+        let tool = ModelRoutingConfigTool::new(Arc::new(Config::default()), test_security());
+        let spec = tool.spec();
+        assert!(spec.parameters.get("if").is_some() && spec.parameters.get("then").is_some());
+        let mut named_like_keywords = spec.clone();
+        named_like_keywords.parameters = Arc::new(json!({
+            "type": "object",
+            "properties": {"if": {"type": "string"}, "then": {"type": "string"}},
+            "required": ["if"]
+        }));
+
+        let ToolsPayload::Gemini {
+            function_declarations,
+        } = provider.convert_tools(&[spec, named_like_keywords])
+        else {
+            panic!("native mode must produce the Gemini payload");
+        };
+
+        for declaration in &function_declarations {
+            assert_only_gemini_keys(&declaration["parameters"], "parameters");
+        }
+        // The requirement the dropped condition carried stays readable.
+        for field in ["hint", "model_provider", "model"] {
+            let description =
+                function_declarations[0]["parameters"]["properties"][field]["description"]
+                    .as_str()
+                    .unwrap();
+            assert!(description.contains("Required and nonblank for upsert_scenario"));
+        }
+        assert_eq!(
+            function_declarations[1]["parameters"]["properties"],
+            json!({"if": {"type": "string"}, "then": {"type": "string"}})
+        );
+    }
+
     #[tokio::test]
     async fn invalid_scenario_reports_all_required_strings_without_mutation() {
         let tmp = TempDir::new().unwrap();
