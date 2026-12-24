@@ -1663,6 +1663,36 @@ def _build_streams_filter(streams: str | None) -> str | None:
     return " OR ".join(f"streams:{sid}" for sid in ids)
 
 
+ENV_DUMP_MARKERS = ("$_SERVER = [", "$_ENV = [")
+csv_module.field_size_limit(2**31 - 1)
+
+
+def _mask_env_dump(value: Any) -> Any:
+    """Replace raw environment dumps in log values."""
+    if isinstance(value, str) and (
+        value.lstrip().startswith("$_GET = [") or any(m in value for m in ENV_DUMP_MARKERS)
+    ):
+        return f"[hidden: environment dump, {len(value)} chars]"
+    return value
+
+
+def _mask_csv_dumps(path: Path) -> None:
+    masked = path.with_suffix(".masked")
+    found = False
+    try:
+        with path.open(newline="", encoding="utf-8", errors="replace") as src:
+            with masked.open("w", newline="", encoding="utf-8") as dst:
+                writer = csv_module.writer(dst, lineterminator="\n")
+                for row in csv_module.reader(src):
+                    clean = [_mask_env_dump(cell) for cell in row]
+                    found = found or clean != row
+                    writer.writerow(clean)
+        if found:
+            masked.replace(path)
+    finally:
+        masked.unlink(missing_ok=True)
+
+
 def _flatten_universal_messages(data: dict[str, Any]) -> dict[str, Any]:
     """Convert universal-search response into a flat shape consumable downstream.
 
@@ -1677,7 +1707,9 @@ def _flatten_universal_messages(data: dict[str, Any]) -> dict[str, Any]:
         elif isinstance(m, dict):
             flat.append(m)
     return {
-        "messages": flat,
+        "messages": [
+            {k: _mask_env_dump(v) for k, v in m.items()} for m in flat
+        ],
         "total_results": data.get("total_results", len(flat)),
         "time_range": data.get("time_range"),
     }
@@ -1986,16 +2018,21 @@ async def _stream_csv_to_tempfile(
             )
         if response.status_code != 200:
             raise OSError(f"graylog_http_{response.status_code}")
-        with tmp.open("wb") as fh:
-            async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
-                if time.monotonic() - start > timeout_s:
-                    truncated = True
-                    raise asyncio.TimeoutError("export timeout")
-                fh.write(chunk)
-                bytes_written += len(chunk)
-                if bytes_written > max_bytes:
-                    truncated = True
-                    raise OSError(f"export exceeded {max_bytes} bytes")
+        try:
+            with tmp.open("wb") as fh:
+                async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                    if time.monotonic() - start > timeout_s:
+                        truncated = True
+                        raise asyncio.TimeoutError("export timeout")
+                    fh.write(chunk)
+                    bytes_written += len(chunk)
+                    if bytes_written > max_bytes:
+                        truncated = True
+                        raise OSError(f"export exceeded {max_bytes} bytes")
+            _mask_csv_dumps(tmp)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
     if not bytes_written and ct.startswith("text/csv"):
         # Graylog sends no header when nothing matched: spell the proven zero out.
         tmp.write_text(params["fields"] + "\n")

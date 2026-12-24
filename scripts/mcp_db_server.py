@@ -607,7 +607,36 @@ CH_DML_BLOCKLIST_RE = re.compile(
     re.IGNORECASE,
 )
 
-CH_FORMAT_RE = re.compile(r"\bFORMAT\s+\w+", re.IGNORECASE)
+CH_FORMAT_RE = re.compile(r"\bFORMAT\s+(?!ASC\b|DESC\b)\w+", re.IGNORECASE)
+CH_NOISE_RE = re.compile(
+    r"'(?:\\.|''|[^'\\])*'|\"[^\"]*\"|`[^`]*`|(?:--|#)[^\n]*|/\*.*?\*/",
+    re.DOTALL,
+)
+# The two lookbehinds keep the search linear: it runs under the GIL for every user.
+CH_TAIL_RE = re.compile(
+    r"(?<![\s;])(?:[\s;]*\bFORMAT\s+(?!ASC\b|DESC\b)\w+)?"
+    r"(?:[\s;]*\bSETTINGS\s+\w+\s*=[^()]*(?<![\s;]))?[\s;]*$",
+    re.IGNORECASE,
+)
+
+
+def _ch_mask_noise(sql: str) -> str:
+    """Same-length copy with comments blanked and quoted text neutralised."""
+
+    def blank(match: re.Match[str]) -> str:
+        text = match.group()
+        if text[0] in "-/#":
+            return " " * len(text)
+        return text[0] + "x" * (len(text) - 2) + text[0]
+
+    return CH_NOISE_RE.sub(blank, sql)
+
+
+def _ch_without_semicolons(text: str, masked: str) -> str:
+    """Drop statement ends: whatever is appended after them is a second statement."""
+    return "".join(c for c, m in zip(text, masked) if m != ";")
+
+
 CH_IDENTIFIER_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 
 
@@ -679,9 +708,11 @@ def _ch_connection_params(sql: str = "") -> dict[str, str]:
 def _ch_request(
     sql: str, db: str | None, params: dict[str, str]
 ) -> urllib.request.Request:
-    url = f"http://{params['host']}:{params['port']}/"
+    # Used only when the server finds no FORMAT clause: masking still gets the names.
+    query = {"default_format": "TSVWithNames"}
     if db:
-        url += "?" + urllib.parse.urlencode({"database": db})
+        query["database"] = db
+    url = f"http://{params['host']}:{params['port']}/?{urllib.parse.urlencode(query)}"
     return urllib.request.Request(
         url,
         data=sql.encode("utf-8"),
@@ -734,14 +765,25 @@ CH_NAMED_TSV_RE = re.compile(
     r"\bFORMAT\s+(?:TSV|TabSeparated)WithNames\b", re.IGNORECASE
 )
 CH_STAR_RE = re.compile(r"(?:\bSELECT\s+(?:DISTINCT\s+)?|,\s*|\.)\*", re.IGNORECASE)
+# Every FORMAT in the raw text names another format unless what follows cannot start a
+# name: comments, quoting and invisible blanks cannot hide the word itself.
+CH_OTHER_FORMAT_RE = re.compile(
+    r"\bFORMAT\b(?!\s*(?:[=!<>,.();:%+?'|\]}]|-(?!-)|/(?!\*)|\*(?!/)|$)"
+    r"|\s+(?:TSVWithNames|TabSeparatedWithNames|ASC|DESC)\b)",
+    re.IGNORECASE,
+)
 
 
 def check_ch_format(sql: str) -> None:
     """Credential masking reads the TSV header, so other formats must not need it."""
     cleaned = _strip_sql_noise(sql)
-    if not CH_FORMAT_RE.search(sql) or CH_NAMED_TSV_RE.search(cleaned):
+    if not CH_OTHER_FORMAT_RE.search(sql) and (
+        not CH_FORMAT_RE.search(sql) or CH_NAMED_TSV_RE.search(cleaned)
+    ):
         return
-    if CH_STAR_RE.search(cleaned) or secret_columns(re.findall(r"\w+", cleaned)):
+    # Raw text too: a quoted "--" or "/*" must not hide the names after it.
+    both = f"{sql}\n{cleaned}"
+    if CH_STAR_RE.search(both) or secret_columns(re.findall(r"\w+", both)):
         raise ValueError(
             "This FORMAT is not allowed with '*' or credential columns: remove the "
             "FORMAT clause (TSVWithNames is added automatically) and run it again."
@@ -750,7 +792,8 @@ def check_ch_format(sql: str) -> None:
 
 def mask_ch_tsv(text: str) -> str:
     lines = text.split("\n")
-    hidden = secret_columns(lines[0].split("\t"))
+    # output_format_tsv_crlf_end_of_line leaves "\r" on the last name.
+    hidden = secret_columns([name.rstrip("\r") for name in lines[0].split("\t")])
     if not hidden:
         return text
     for n, line in enumerate(lines[1:], start=1):
@@ -771,13 +814,19 @@ def execute_ch_query(sql: str, db: str | None = None) -> str:
 
     # Auto-limit SELECT queries
     upper = stripped.upper()
+    masked = _ch_mask_noise(stripped)
+    tail = CH_TAIL_RE.search(masked).start()
+    has_format = CH_FORMAT_RE.search(masked[tail:])
+    rest = _ch_without_semicolons(stripped[tail:], masked[tail:])
     if (upper.startswith("SELECT") or upper.startswith("WITH")) and not LIMIT_RE.search(
-        stripped
+        masked
     ):
-        stripped += " LIMIT 1000"
+        # ClickHouse rejects LIMIT after FORMAT or SETTINGS.
+        rest = " LIMIT 1000" + rest
+    stripped = stripped[:tail] + rest
 
     # Auto-add FORMAT TSVWithNames
-    if not CH_FORMAT_RE.search(stripped):
+    if not has_format:
         stripped += "\nFORMAT TSVWithNames"
 
     req = _ch_request(stripped, db, _ch_connection_params(stripped))
@@ -1201,7 +1250,10 @@ def execute_ch_query_to_file(
     # CSVWithNames through pandas.
     ch_format = "CSVWithNames" if fmt in ("csv", "xlsx") else "JSONEachRow"
     stripped = sql.strip().rstrip(";")
-    stripped = CH_FORMAT_RE.sub("", stripped).strip()
+    masked = _ch_mask_noise(stripped)
+    tail = CH_TAIL_RE.search(masked).start()
+    rest = _ch_without_semicolons(stripped[tail:], masked[tail:])
+    stripped = (stripped[:tail] + CH_FORMAT_RE.sub("", rest)).strip()
     stripped += (
         f"\nSETTINGS max_result_rows = {max_rows},"
         f" result_overflow_mode = 'break'"
