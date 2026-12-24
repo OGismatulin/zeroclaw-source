@@ -193,19 +193,6 @@ api_key = ""
 provider_extra = { reasoning_effort = "max" }
 timeout_secs = 300
 
-# /model button alias for Muse Spark 1.3 Contributor (2026-09-29). The bot sends
-# provider = "opencode.muse_chat": a bare "opencode-go" override would use the chat
-# wire and answer 503 (this model is Responses-only). NO fallback: the alias
-# branch reads only a per-alias `fallback`.
-[providers.models.opencode.muse_chat]
-model = "muse-spark-1.3-contributor"
-uri = "https://opencode.ai/zen/go/v1"
-api_key = ""
-wire_api = "responses"
-vision = false
-provider_extra = { reasoning_effort = "high" }
-timeout_secs = 300
-
 [providers.models.opencode.argon]
 model = "gemini-4-argon"
 uri = "https://opencode.ai/inference/go/v1"
@@ -242,9 +229,8 @@ api_key = ""
 
 # GLM-5.3-Flash analyst slot on the Go router (2026-09-01). Replaced the
 # opencode.qwen slot (qwen3.8-max) this analyst used since 2026-08-21 — same
-# router, same subscription, different model. qwen3.8-max itself stays in the
-# bot catalog (model_fallbacks + model_windows), it is only no longer an
-# analyst. glm-5.3-flash entered the catalog 2026-08-27 (single + multi-turn
+# router, same subscription, different model. qwen3.8-max left the bot catalog
+# 2026-12-24. glm-5.3-flash entered the catalog 2026-08-27 (single + multi-turn
 # tool-loop PASS) and has a 200k window entry.
 # Probed against /zen/go/v1 on 2026-09-01 with reasoning_effort = "max" on a
 # healthy key: turn 1 -> HTTP 200 + native tool_calls (+ reasoning_content),
@@ -277,9 +263,8 @@ fallback_providers = ["opencode-go"]
 # Re-synced to the live catalog 2026-08-27: retired ids (GLM-5.1, Qwen3.5-397B-A17B,
 # gpt-5.5, gpt-5.4*, glm-5-turbo, glm-5.1, glm-5.2, minimax-m2.7, mimo-v2.5,
 # mimo-v2.5-pro (superseded by mimo-v2.6-pro 2026-09-23),
-# kimi-k2.7-code, ox-alpha-free, muse-spark-1.2-contributor) dropped;
-# glm-5.3-flash + longcat-2.0 added (single + multi-turn tool loop PASS, 2 probes
-# each). deepseek-v4.1-flash is the fallback target, so it is never a key.
+# kimi-k2.7-code, ox-alpha-free) dropped. deepseek-v4.1-flash is the fallback
+# target, so it is never a key.
 # Codex family
 "gpt-6.2-sol"        = ["deepseek-v4.1-flash"]
 "gpt-6.3-astra"      = ["deepseek-v4.1-flash"]
@@ -290,15 +275,11 @@ fallback_providers = ["opencode-go"]
 "kimi-k3.1-pro"      = ["deepseek-v4.1-flash"]
 "minimax-m3"         = ["deepseek-v4.1-flash"]
 "qwen3.7-plus"       = ["deepseek-v4.1-flash"]
-"qwen3.8-max"        = ["deepseek-v4.1-flash"]
-"hy3"                = ["deepseek-v4.1-flash"]
 "deepseek-v4-pro"    = ["deepseek-v4.1-flash"]
 "glm-5.3-flash"      = ["deepseek-v4.1-flash"]
-"longcat-2.0"        = ["deepseek-v4.1-flash"]
 # Catalog v7 (2026-08-31): new on the Go router, single + multi-turn tool
 # loop PASS x2 each on a healthy key.
 "qwen3.8-flash"      = ["deepseek-v4.1-flash"]
-"hy4-preview"        = ["deepseek-v4.1-flash"]
 # Catalog v8 (2026-09-11): new on the Go router, single + multi-turn tool
 # loop PASS on healthy key, 256k+ token capacity.
 # Catalog v9 (2026-09-23): new on the Go router, single + multi-turn tool
@@ -307,13 +288,19 @@ fallback_providers = ["opencode-go"]
 "mimo-v2.6-flash"    = ["deepseek-v4.1-flash"]
 # Catalog v10 (2026-09-29): new on the Go router, single + multi-turn tool
 # loop PASS on a healthy key. omen-alpha dropped (router: "has been deprecated").
-# muse-spark-1.3-contributor has NO key here on purpose: its button goes through
-# the dotted alias opencode.muse_chat, and the alias branch of the factory does
-# not read this table (zeroclaw-provider-factory).
 "minimax-m3.1-flash" = ["deepseek-v4.1-flash"]
-"step-5-preview"     = ["deepseek-v4.1-flash"]
-"beam-free"          = ["deepseek-v4.1-flash"]
 "iceman-contributor-free" = ["deepseek-v4.1-flash"]
+# Catalog v16 (2026-12-24): successors of removed and superseded models,
+# tool loop PASS on the router and a turn on the prod daemon.
+"glm-5.4" = ["deepseek-v4.1-flash"]
+"minimax-m4" = ["deepseek-v4.1-flash"]
+"qwen4-max" = ["deepseek-v4.1-flash"]
+"longcat-2.5" = ["deepseek-v4.1-flash"]
+"hy4" = ["deepseek-v4.1-flash"]
+"hy4-flash" = ["deepseek-v4.1-flash"]
+"step-5" = ["deepseek-v4.1-flash"]
+"beam-contributor" = ["deepseek-v4.1-flash"]
+"muse-ember-1.1" = ["deepseek-v4.1-flash"]
 
 # ── Memory ──────────────────────────────────────────────────────────────────
 [memory]
@@ -719,8 +706,6 @@ protect_last_n = 10
 # Conservative: the exact GLM-5.3 window is unpublished.
 "glm-5.3"                 = 200_000
 "kimi-k3.1-pro"           = 1_048_576
-"qwen3.8-max"             = 256_000
-"hy3"                     = 256_000
 # Codex-effective windows (NOT the 1.05M API / 400K published cap). The ChatGPT
 # Codex backend reserves ~128K output + ~5% CLI headroom, so real usable input is
 # ~258K (gpt-5.x) / ~353K (gpt-5.6). At 400K the 0.70 trigger (280K) sat ABOVE the
@@ -733,18 +718,12 @@ protect_last_n = 10
 "gpt-6.2-sol"             = 353_000
 "gpt-6.3-astra"           = 353_000
 "gpt-6-luna"            = 353_000
-# Catalog refresh 2026-08-27: ox-alpha-free / muse-spark-1.2-contributor dropped
-# (router answers 401 "Model is not supported" resp. 500 on every call, 3 probes
-# each; ox also had 40 prod failures). Windows of the two replacements are
-# unpublished and NOT probed -- conservative floors, a too-small window only
-# compacts earlier. glm-5.3-flash mirrors glm-5.3.
+# glm-5.3-flash window is unpublished and NOT probed -- conservative floor (a
+# too-small window only compacts earlier), mirrors glm-5.3.
 "glm-5.3-flash"           = 200_000
-"longcat-2.0"             = 128_000
-# Catalog v7 (2026-08-31): windows unpublished and NOT probed -- conservative
-# floors (a too-small window only compacts earlier). qwen3.8-flash mirrors
-# qwen3.8-max; hy4-preview gets the plain 128k floor until its cap is known.
+# Catalog v7 (2026-08-31): qwen3.8-flash window unpublished and NOT probed --
+# conservative 256k floor.
 "qwen3.8-flash"           = 256_000
-"hy4-preview"             = 128_000
 # Catalog v8 (2026-09-11): deepseek-v4.1-flash mirrors deepseek-v4-flash (800k);
 # deepseek-flash tested 256k+ (omen-alpha dropped 2026-09-29).
 "deepseek-v4.1-flash"     = 800_000
@@ -752,14 +731,21 @@ protect_last_n = 10
 # 256k floor (a too-small window only compacts earlier).
 "mimo-v2.6-pro"           = 256_000
 "mimo-v2.6-flash"         = 256_000
-"muse-spark-1.3-contributor" = 1_000_000
 "claude-haiku-5-5"         = 1_000_000
 "gemini-4-argon"           = 1_048_576
 "gpt-6.1-terra"            = 353_000
 "minimax-m3.1-flash"       = 1_000_000
-"step-5-preview"           = 1_000_000
-"beam-free"                = 1_048_576
 "iceman-contributor-free"  = 262_144
+# Catalog v16 (2026-12-24): published limit.context from models.dev.
+"glm-5.4"                  = 1_000_000
+"minimax-m4"               = 1_000_000
+"qwen4-max"                = 1_000_000
+"longcat-2.5"              = 1_000_000
+"hy4"                      = 1_048_576
+"hy4-flash"                = 1_048_576
+"step-5"                   = 1_000_000
+"beam-contributor"         = 1_048_576
+"muse-ember-1.1"           = 1_048_576
 
 [runtime_profiles.digest_cron]
 agentic = true
@@ -785,27 +771,30 @@ protect_last_n = 10
 "minimax-m3"              = 1_000_000
 "glm-5.3"                 = 200_000
 "kimi-k3.1-pro"           = 1_048_576
-"qwen3.8-max"             = 256_000
-"hy3"                     = 256_000
 "gpt-5.5"                 = 256_000
 "gpt-6.2-sol"             = 353_000
 "gpt-6.3-astra"           = 353_000
 "gpt-6-luna"            = 353_000
 "glm-5.3-flash"           = 200_000
-"longcat-2.0"             = 128_000
 "qwen3.8-flash"           = 256_000
-"hy4-preview"             = 128_000
 "deepseek-v4.1-flash"     = 800_000
 "mimo-v2.6-pro"           = 256_000
 "mimo-v2.6-flash"         = 256_000
-"muse-spark-1.3-contributor" = 1_000_000
 "claude-haiku-5-5"         = 1_000_000
 "gemini-4-argon"           = 1_048_576
 "gpt-6.1-terra"            = 353_000
 "minimax-m3.1-flash"       = 1_000_000
-"step-5-preview"           = 1_000_000
-"beam-free"                = 1_048_576
 "iceman-contributor-free"  = 262_144
+# Catalog v16 (2026-12-24): published limit.context from models.dev.
+"glm-5.4"                  = 1_000_000
+"minimax-m4"               = 1_000_000
+"qwen4-max"                = 1_000_000
+"longcat-2.5"              = 1_000_000
+"hy4"                      = 1_048_576
+"hy4-flash"                = 1_048_576
+"step-5"                   = 1_000_000
+"beam-contributor"         = 1_048_576
+"muse-ember-1.1"           = 1_048_576
 
 # Subagent runtime profile. Shares default's context_compression + model_windows
 # so cross-model windows still resolve. Subagents do real work inside cron
@@ -834,8 +823,6 @@ protect_last_n = 10
 # Conservative: the exact GLM-5.3 window is unpublished.
 "glm-5.3"                 = 200_000
 "kimi-k3.1-pro"           = 1_048_576
-"qwen3.8-max"             = 256_000
-"hy3"                     = 256_000
 # Codex-effective windows (NOT the 1.05M API / 400K published cap). The ChatGPT
 # Codex backend reserves ~128K output + ~5% CLI headroom, so real usable input is
 # ~258K (gpt-5.x) / ~353K (gpt-5.6). At 400K the 0.70 trigger (280K) sat ABOVE the
@@ -846,18 +833,12 @@ protect_last_n = 10
 "gpt-6.2-sol"             = 353_000
 "gpt-6.3-astra"           = 353_000
 "gpt-6-luna"            = 353_000
-# Catalog refresh 2026-08-27: ox-alpha-free / muse-spark-1.2-contributor dropped
-# (router answers 401 "Model is not supported" resp. 500 on every call, 3 probes
-# each; ox also had 40 prod failures). Windows of the two replacements are
-# unpublished and NOT probed -- conservative floors, a too-small window only
-# compacts earlier. glm-5.3-flash mirrors glm-5.3.
+# glm-5.3-flash window is unpublished and NOT probed -- conservative floor (a
+# too-small window only compacts earlier), mirrors glm-5.3.
 "glm-5.3-flash"           = 200_000
-"longcat-2.0"             = 128_000
-# Catalog v7 (2026-08-31): windows unpublished and NOT probed -- conservative
-# floors (a too-small window only compacts earlier). qwen3.8-flash mirrors
-# qwen3.8-max; hy4-preview gets the plain 128k floor until its cap is known.
+# Catalog v7 (2026-08-31): qwen3.8-flash window unpublished and NOT probed --
+# conservative 256k floor.
 "qwen3.8-flash"           = 256_000
-"hy4-preview"             = 128_000
 # Catalog v8 (2026-09-11): deepseek-v4.1-flash mirrors deepseek-v4-flash (800k);
 # deepseek-flash tested 256k+ (omen-alpha dropped 2026-09-29).
 "deepseek-v4.1-flash"     = 800_000
@@ -865,14 +846,21 @@ protect_last_n = 10
 # 256k floor (a too-small window only compacts earlier).
 "mimo-v2.6-pro"           = 256_000
 "mimo-v2.6-flash"         = 256_000
-"muse-spark-1.3-contributor" = 1_000_000
 "claude-haiku-5-5"         = 1_000_000
 "gemini-4-argon"           = 1_048_576
 "gpt-6.1-terra"            = 353_000
 "minimax-m3.1-flash"       = 1_000_000
-"step-5-preview"           = 1_000_000
-"beam-free"                = 1_048_576
 "iceman-contributor-free"  = 262_144
+# Catalog v16 (2026-12-24): published limit.context from models.dev.
+"glm-5.4"                  = 1_000_000
+"minimax-m4"               = 1_000_000
+"qwen4-max"                = 1_000_000
+"longcat-2.5"              = 1_000_000
+"hy4"                      = 1_048_576
+"hy4-flash"                = 1_048_576
+"step-5"                   = 1_000_000
+"beam-contributor"         = 1_048_576
+"muse-ember-1.1"           = 1_048_576
 
 # Jira package runs load a large immutable source manifest and invoke the full
 # tool surface.  The measured system floor is already above 205k tokens, so
@@ -909,8 +897,8 @@ protect_last_n = 10
 # Conservative: the exact GLM-5.3 window is unpublished.
 "glm-5.3"                 = 200_000
 "kimi-k3.1-pro"           = 1_048_576
-"qwen3.8-max"             = 256_000
-"hy3"                     = 256_000
+"qwen4-max"                = 1_000_000
+"hy4-flash"                = 1_048_576
 # Codex-effective windows (NOT the 1.05M API / 400K published cap). The ChatGPT
 # Codex backend reserves ~128K output + ~5% CLI headroom, so real usable input is
 # ~258K (gpt-5.x) / ~353K (gpt-5.6). At 400K the 0.70 trigger (280K) sat ABOVE the
@@ -949,8 +937,8 @@ protect_last_n = 10
 "minimax-m3"              = 1_000_000
 "glm-5.3"                 = 200_000
 "kimi-k3.1-pro"           = 1_048_576
-"qwen3.8-max"             = 256_000
-"hy3"                     = 256_000
+"qwen4-max"                = 1_000_000
+"hy4-flash"                = 1_048_576
 "gpt-5.5"                 = 256_000
 "gpt-6.2-sol"             = 353_000
 "gpt-6.1-terra"           = 353_000
@@ -983,8 +971,8 @@ protect_last_n = 10
 "minimax-m3"              = 1_000_000
 "glm-5.3"                 = 200_000
 "kimi-k3.1-pro"           = 1_048_576
-"qwen3.8-max"             = 256_000
-"hy3"                     = 256_000
+"qwen4-max"                = 1_000_000
+"hy4-flash"                = 1_048_576
 "gpt-5.5"                 = 256_000
 "gpt-6.2-sol"             = 353_000
 "gpt-6.1-terra"           = 353_000
