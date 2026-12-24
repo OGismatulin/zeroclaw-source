@@ -24,7 +24,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from http.cookies import SimpleCookie
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, AsyncIterator
 from urllib.parse import (
@@ -1664,6 +1664,8 @@ def _build_streams_filter(streams: str | None) -> str | None:
 
 
 ENV_DUMP_MARKERS = ("$_SERVER = [", "$_ENV = [")
+ENV_DUMP_BYTES = tuple(m.encode() for m in ("$_GET = [", *ENV_DUMP_MARKERS))
+ENV_DUMP_OVERLAP = max(map(len, ENV_DUMP_BYTES)) - 1
 csv_module.field_size_limit(2**31 - 1)
 
 
@@ -2002,6 +2004,7 @@ async def _stream_csv_to_tempfile(
     tmp = Path(tempfile.gettempdir()) / f"graylog_export_{uuid.uuid4().hex[:8]}.csv"
     bytes_written = 0
     truncated = False
+    has_dump, tail = False, b""
     start = time.monotonic()
     async with _call_graylog_stream(
         "GET", _SEARCH_UNIVERSAL_CSV, auth=auth, params=params,
@@ -2029,7 +2032,12 @@ async def _stream_csv_to_tempfile(
                     if bytes_written > max_bytes:
                         truncated = True
                         raise OSError(f"export exceeded {max_bytes} bytes")
-            _mask_csv_dumps(tmp)
+                    # Quotes are dropped so that CSV quoting cannot hide a marker.
+                    window = tail + chunk.replace(b'"', b"")
+                    has_dump = has_dump or any(m in window for m in ENV_DUMP_BYTES)
+                    tail = window[-ENV_DUMP_OVERLAP:]
+            if has_dump:
+                _mask_csv_dumps(tmp)
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
@@ -2528,9 +2536,14 @@ def _build_tools_list_response() -> dict[str, Any]:
     return {"tools": tools_list}
 
 
+# One export at a time: the temporary file lives in memory on the server.
+_EXPORT_LOCK = threading.Lock()
+
+
 def _dispatch_tool_sync(name: str, args: dict) -> str:
     fn, _schema, _desc = TOOLS[name]
-    return asyncio.run(fn(**args))
+    with _EXPORT_LOCK if name == "search_to_file" else contextlib.nullcontext():
+        return asyncio.run(fn(**args))
 
 
 # MCP protocol version we support (matches what zeroclaw-tools client sends)
@@ -2648,7 +2661,7 @@ class MCPHandler(BaseHTTPRequestHandler):
 def create_http_server(port: int = DEFAULT_PORT) -> HTTPServer:
     """Create (but don't start) HTTP server. Used by tests + main()."""
     GRAYLOG_STATE_DIR.mkdir(parents=True, exist_ok=True)
-    return HTTPServer(("0.0.0.0", port), MCPHandler)
+    return ThreadingHTTPServer(("0.0.0.0", port), MCPHandler)
 
 
 def main() -> None:
