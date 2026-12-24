@@ -1403,4 +1403,26 @@ mod tests {
         assert!(profile.token_set.is_none());
         assert_eq!(profile.token.as_deref(), Some("legacy-api-key"));
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn token_update_leaves_store_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let store = AuthProfilesStore::new(dir.path(), false);
+        let profile = AuthProfile::new_token("openai-codex", "default", "tok123".into());
+        let id = profile.id.clone();
+        store.upsert_profile(profile, true).await.unwrap();
+        let file = dir.path().join("auth-profiles.json");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        store
+            .update_profile(&id, |p| {
+                p.token = Some("tok456".into());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "token update must leave the store owner-only");
+    }
 }
