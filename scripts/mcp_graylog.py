@@ -2115,6 +2115,7 @@ async def tool_search_to_file(
     max_rows: int = 100_000,
     format: str = "csv",
     timeout_secs: int = EXPORT_DEFAULT_TIMEOUT_S,
+    preview: bool = True,
     _user_id: int | str | None = None,
 ) -> str:
     """Stream search results to file. Default ``format='csv'`` — pandas reads it
@@ -2206,7 +2207,7 @@ async def tool_search_to_file(
             tmp, out_path, format
         )
         actual_format = "csv" if fallback_warning else format
-        preview = _read_preview(actual_path, actual_format)
+        first_rows = _read_preview(actual_path, actual_format)
         row_count = _count_rows(actual_path, actual_format)
         ws_root = Path(workspace).resolve()
         rel_path = actual_path.relative_to(ws_root)
@@ -2248,13 +2249,13 @@ async def tool_search_to_file(
             "path": str(rel_path),
             "absolute_path": str(actual_path),
             "row_count": row_count,
-            "column_names": list(preview[0].keys()) if preview else [],
+            "column_names": list(first_rows[0].keys()) if first_rows else [],
             "size_bytes": size_bytes,
             "duration_ms": meta["duration_ms"],
             "truncated": truncated,
             "format": actual_format,
             "fallback_warning": fallback_warning,
-            "preview": preview,
+            "preview": first_rows if preview else [],
         })
     except Exception as e:
         out_path.unlink(missing_ok=True)
@@ -2418,8 +2419,10 @@ TOOLS: dict[str, tuple[Any, dict[str, Any], str]] = {
             "max_rows": int,
             "format": str,
             "timeout_secs": int,
+            "preview": (bool, type(None)),
         },
-        "Stream search results to <workspace>/uploads/graylog/ as parquet/csv/json.",
+        "Stream search results to <workspace>/uploads/graylog/ as parquet/csv/json. "
+        "preview=false leaves the first rows out of the answer.",
     ),
     "aggregate": (
         tool_aggregate,
