@@ -62,6 +62,35 @@ def check_sql_safety(sql: str) -> None:
         )
 
 
+SECRET_COLUMN_RE = re.compile(
+    r"(?:\w+_)?(?:password|passwd|auth_key|api_key|private_key|secret|secret_code"
+    r"|rectoken|token)(?:_hash|_value)?",
+    re.IGNORECASE,
+)
+# Payment identifiers that support work searches by; they authorize nothing.
+PAYMENT_ID_COLUMNS = frozenset({"payment_token", "purchase_token"})
+SECRET_MASK = "[hidden: credential column]"
+
+
+def secret_columns(columns: list[str]) -> list[int]:
+    """Indexes of result columns named like prod credentials (aliases bypass it)."""
+    names = [str(c).rsplit(".", 1)[-1].lower() for c in columns]
+    return [
+        i
+        for i, name in enumerate(names)
+        if name not in PAYMENT_ID_COLUMNS and SECRET_COLUMN_RE.fullmatch(name)
+    ]
+
+
+def refuse_secret_export(columns: list[str]) -> None:
+    hidden = [columns[i] for i in secret_columns(columns)]
+    if hidden:
+        raise ValueError(
+            f"Export refused: credential columns {', '.join(hidden)}. "
+            "List the columns you need without them and run the export again."
+        )
+
+
 def apply_auto_limit(sql: str) -> str:
     """Add LIMIT 1000 to SELECT/WITH queries that lack an explicit LIMIT."""
     stripped = sql.strip().rstrip(";")
@@ -551,12 +580,16 @@ def execute_query(env: str, db: str, sql: str) -> dict:
 
     columns = payload_a
     rows = payload_b
+    hidden = secret_columns(columns) if env == "prod" else []
     safe_rows = []
     for row in rows:
         safe_rows.append([
             str(v) if v is not None and not isinstance(v, (int, float, bool, str)) else v
             for v in row
         ])
+        for i in hidden:
+            if safe_rows[-1][i] not in (None, ""):
+                safe_rows[-1][i] = SECRET_MASK
     return {
         "columns": columns,
         "rows": safe_rows,
@@ -697,9 +730,42 @@ def _validate_ch_identifier(name: str) -> str:
     return name
 
 
+CH_NAMED_TSV_RE = re.compile(
+    r"\bFORMAT\s+(?:TSV|TabSeparated)WithNames\b", re.IGNORECASE
+)
+CH_STAR_RE = re.compile(r"(?:\bSELECT\s+(?:DISTINCT\s+)?|,\s*|\.)\*", re.IGNORECASE)
+
+
+def check_ch_format(sql: str) -> None:
+    """Credential masking reads the TSV header, so other formats must not need it."""
+    cleaned = _strip_sql_noise(sql)
+    if not CH_FORMAT_RE.search(sql) or CH_NAMED_TSV_RE.search(cleaned):
+        return
+    if CH_STAR_RE.search(cleaned) or secret_columns(re.findall(r"\w+", cleaned)):
+        raise ValueError(
+            "This FORMAT is not allowed with '*' or credential columns: remove the "
+            "FORMAT clause (TSVWithNames is added automatically) and run it again."
+        )
+
+
+def mask_ch_tsv(text: str) -> str:
+    lines = text.split("\n")
+    hidden = secret_columns(lines[0].split("\t"))
+    if not hidden:
+        return text
+    for n, line in enumerate(lines[1:], start=1):
+        cells = line.split("\t")
+        for i in hidden:
+            if i < len(cells) and cells[i] not in ("", "\\N"):
+                cells[i] = SECRET_MASK
+        lines[n] = "\t".join(cells)
+    return "\n".join(lines)
+
+
 def execute_ch_query(sql: str, db: str | None = None) -> str:
     """Execute ClickHouse query via HTTP API. Returns raw text response."""
     check_ch_sql_safety(sql)
+    check_ch_format(sql)
 
     stripped = sql.strip().rstrip(";")
 
@@ -716,7 +782,8 @@ def execute_ch_query(sql: str, db: str | None = None) -> str:
 
     req = _ch_request(stripped, db, _ch_connection_params(stripped))
     try:
-        return _ch_post_with_retry(req, timeout=CH_QUERY_TIMEOUT_SECS).decode("utf-8")
+        body = _ch_post_with_retry(req, timeout=CH_QUERY_TIMEOUT_SECS)
+        return mask_ch_tsv(body.decode("utf-8"))
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")
         raise ValueError(_ch_error_message(e.code, body)) from None
@@ -938,6 +1005,8 @@ def execute_query_to_file(
             # to the iterator.
             first_row = cur.fetchone()
             columns = [d[0] for d in cur.description] if cur.description else []
+            if env == "prod":
+                refuse_secret_export(columns)
 
             def _source():
                 if first_row is not None:
@@ -1166,6 +1235,13 @@ def execute_ch_query_to_file(
     except (OSError, socket.error):
         if os.path.exists(tmp_path):
             os.unlink(tmp_path)
+        raise
+
+    summarize = _summarize_json_file if fmt == "json" else _summarize_csv_file
+    try:
+        refuse_secret_export(summarize(tmp_path, max_rows)[0])
+    except ValueError:
+        os.unlink(tmp_path)
         raise
 
     # Parse CSV/JSON header + row_count; convert to xlsx if needed.
