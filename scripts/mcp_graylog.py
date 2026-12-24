@@ -2069,8 +2069,8 @@ def _convert_csv_to_target(
     NEVER raises on conversion failure for parquet — fallback to CSV is silent-but-warned.
 
     Uses ``shutil.move`` (not ``Path.replace``) because ``tempfile.gettempdir()`` and the
-    workspace upload dir live on different filesystems on Fly (`/tmp` is memfs, the Fly
-    volume is mounted at ``/zeroclaw-data``); ``Path.replace`` raises
+    workspace upload dir live on different filesystems on Fly (`/tmp` is on the root disk,
+    the Fly volume is mounted at ``/zeroclaw-data``); ``Path.replace`` raises
     ``OSError: [Errno 18] Invalid cross-device link`` in that scenario.
     """
     if fmt == "csv":
@@ -2536,13 +2536,14 @@ def _build_tools_list_response() -> dict[str, Any]:
     return {"tools": tools_list}
 
 
-# One export at a time: the temporary file lives in memory on the server.
+# Graylog is shared: one export and at most two other calls at a time.
 _EXPORT_LOCK = threading.Lock()
+_CALL_SLOTS = threading.Semaphore(2)
 
 
 def _dispatch_tool_sync(name: str, args: dict) -> str:
     fn, _schema, _desc = TOOLS[name]
-    with _EXPORT_LOCK if name == "search_to_file" else contextlib.nullcontext():
+    with _EXPORT_LOCK if name == "search_to_file" else _CALL_SLOTS:
         return asyncio.run(fn(**args))
 
 
