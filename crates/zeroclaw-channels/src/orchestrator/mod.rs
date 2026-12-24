@@ -31077,7 +31077,7 @@ BTC is currently around $65,000 based on latest tool output."#
             .risk_profiles
             .insert("test-profile".into(), RiskProfileConfig::default());
         config.agents.insert(
-            "channel-agent".into(),
+            "attr-probe-agent".into(),
             AliasedAgentConfig {
                 enabled: true,
                 model_provider: "openai.test-provider".into(),
@@ -31095,7 +31095,7 @@ BTC is currently around $65,000 based on latest tool output."#
             ASSEMBLY_HANG_GUARD,
             assemble_channel_agent_tools(
                 &config,
-                "channel-agent",
+                "attr-probe-agent",
                 "openai.test-provider",
                 "gpt-test",
                 &security,
@@ -31116,6 +31116,8 @@ BTC is currently around $65,000 based on latest tool output."#
                         .get("message")
                         .and_then(|v| v.as_str())
                         .is_some_and(|m| m.starts_with("Initializing MCP client"))
+                        // the log hook is process-global: other tests emit the same text
+                        && value["zeroclaw"]["agent_alias"] == "attr-probe-agent"
                     {
                         assembly_event = Some(value);
                         break;
@@ -31129,7 +31131,7 @@ BTC is currently around $65,000 based on latest tool output."#
 
         let value = assembly_event.expect("assembly log should be emitted");
         assert_eq!(
-            value["zeroclaw"]["agent_alias"], "channel-agent",
+            value["zeroclaw"]["agent_alias"], "attr-probe-agent",
             "assembly log must inherit the channel agent attribution span, got: {value}"
         );
         assert_eq!(

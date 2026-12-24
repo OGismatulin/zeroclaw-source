@@ -3669,6 +3669,15 @@ mod tests {
         config.agents.insert(agent_alias.to_string(), agent);
     }
 
+    /// `run` installs the process-wide log hook and never removes it.
+    struct BroadcastHookGuard;
+
+    impl Drop for BroadcastHookGuard {
+        fn drop(&mut self) {
+            zeroclaw_log::clear_broadcast_hook();
+        }
+    }
+
     /// Hold both process-global broadcast hooks still for a daemon lifecycle
     /// test.
     ///
@@ -3683,9 +3692,13 @@ mod tests {
     /// against that helper would otherwise compile to an un-awaited future
     /// that takes no lock at all.
     #[must_use]
-    async fn hold_broadcast_hooks() -> (impl Drop, impl Drop) {
+    async fn hold_broadcast_hooks() -> (BroadcastHookGuard, impl Drop, impl Drop) {
         let observer_hook = crate::observability::HOOK_TEST_LOCK.lock().await;
-        (zeroclaw_log::__private_test_hook_lock(), observer_hook)
+        (
+            BroadcastHookGuard,
+            zeroclaw_log::__private_test_hook_lock(),
+            observer_hook,
+        )
     }
 
     async fn recv_log_event(
