@@ -1009,7 +1009,7 @@ jobs:
     # check-plugin-backends (new in v0.8.3) gets the same advisory treatment
     # as repo-structure/windows-clippy-tools*/nix-hash-drift — it runs in CI
     # but does not block the required gate.
-    needs: [fmt, history-guard, path-changes, lint, build, check, test, test-tool-features, security, docs-style, zerocode-rpc-boundary]
+    needs: [fmt, history-guard, path-changes, lint, build, check, test, test-tool-features, python-runtime, security, docs-style, zerocode-rpc-boundary]
     runs-on: ubuntu-latest
     steps:
       - name: Check results

@@ -167,7 +167,9 @@ impl SchemaCleanr {
         match schema {
             Value::Object(obj) => {
                 let gemini = strategy == CleaningStrategy::Gemini;
-                if gemini && Self::breaks_gemini_object_shape(obj) {
+                if gemini
+                    && (Self::breaks_gemini_object_shape(obj) || Self::breaks_gemini_values(obj))
+                {
                     return true;
                 }
                 for (key, value) in obj {
@@ -356,10 +358,103 @@ impl SchemaCleanr {
         }
 
         if strategy == CleaningStrategy::Gemini {
+            Self::split_gemini_type_union(&mut cleaned);
+            Self::shape_gemini_values(&mut cleaned);
             Self::shape_gemini_object(&mut cleaned);
         }
 
         Value::Object(cleaned)
+    }
+
+    /// Gemini takes one `type`, so a union becomes `anyOf` branches that keep
+    /// the keywords of their own type.
+    fn split_gemini_type_union(schema: &mut Map<String, Value>) {
+        let Some(Value::Array(types)) = schema.get("type") else {
+            return;
+        };
+        let types = types.clone();
+        schema.remove("type");
+        let items = schema.remove("items");
+        let properties = schema.remove("properties");
+        let required = schema.remove("required");
+        if ["anyOf", "oneOf", "allOf"]
+            .iter()
+            .any(|key| schema.contains_key(*key))
+        {
+            return;
+        }
+        let branches = types
+            .into_iter()
+            .map(|kind| {
+                let mut branch = Map::new();
+                if kind == "array"
+                    && let Some(items) = &items
+                {
+                    branch.insert("items".to_string(), items.clone());
+                }
+                if kind == "object" {
+                    for (key, value) in [("properties", &properties), ("required", &required)] {
+                        if let Some(value) = value {
+                            branch.insert(key.to_string(), value.clone());
+                        }
+                    }
+                }
+                branch.insert("type".to_string(), kind);
+                Self::shape_gemini_values(&mut branch);
+                Self::shape_gemini_object(&mut branch);
+                Value::Object(branch)
+            })
+            .collect();
+        schema.insert("anyOf".to_string(), Value::Array(branches));
+    }
+
+    /// Gemini enums hold strings only, and an array declares one `items` schema.
+    fn shape_gemini_values(schema: &mut Map<String, Value>) {
+        if !Self::breaks_gemini_values(schema) {
+            return;
+        }
+        if schema.get("type").and_then(Value::as_str) == Some("array") {
+            schema
+                .entry("items")
+                .or_insert_with(|| Value::Object(Map::new()));
+        }
+        if let Some(Value::Array(list)) = schema.get("items") {
+            let items = match list.as_slice() {
+                [] => json!({}),
+                [one] => one.clone(),
+                many => json!({ "anyOf": many }),
+            };
+            schema.insert("items".to_string(), items);
+        }
+        let Some(Value::Array(values)) = schema.get("enum") else {
+            return;
+        };
+        if values.iter().all(|v| v.is_string() || v.is_null()) {
+            return;
+        }
+        // The constraint the enum carried stays readable.
+        let allowed = values
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        schema.remove("enum");
+        let description = match schema.get("description").and_then(Value::as_str) {
+            Some(text) => format!("{text} Allowed values: {allowed}."),
+            None => format!("Allowed values: {allowed}."),
+        };
+        schema.insert("description".to_string(), Value::String(description));
+    }
+
+    fn breaks_gemini_values(schema: &Map<String, Value>) -> bool {
+        let bare_array = schema.get("type").and_then(Value::as_str) == Some("array")
+            && !schema.contains_key("items");
+        bare_array
+            || schema.get("items").is_some_and(Value::is_array)
+            || schema
+                .get("enum")
+                .and_then(Value::as_array)
+                .is_some_and(|values| values.iter().any(|v| !v.is_string() && !v.is_null()))
     }
 
     /// Gemini takes `properties`/`required` only on an object, and only for
@@ -1984,6 +2079,78 @@ mod tests {
         assert_eq!(SchemaCleanr::clean_for_gemini(schema.clone()), expected);
         assert_eq!(SchemaCleanr::clean_for_gemini(expected.clone()), expected);
         assert_eq!(SchemaCleanr::clean_for_openai(schema.clone()), schema);
+    }
+
+    #[test]
+    fn test_gemini_rewrites_type_unions_value_enums_and_bare_arrays() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "id": {"type": ["string", "integer"], "description": "d"},
+                "many": {"type": ["array", "string", "null"], "items": {"type": "string"}},
+                "any": {"type": ["array", "object"], "properties": {"a": {"type": "string"}}},
+                "level": {"type": "integer", "enum": [1, 2]},
+                "pair": {"type": "array", "items": [{"type": "string"}, {"type": "integer"}]},
+                "solo": {"type": "array", "items": [{"type": "string"}]},
+                "none": {"type": "array", "items": []},
+                "flag": {"const": true, "type": "boolean", "description": "On."},
+                "list": {"type": "array"}
+            }
+        });
+        let expected = json!({
+            "type": "object",
+            "properties": {
+                "id": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "d"},
+                "many": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "string"}]},
+                "any": {"anyOf": [
+                    {"type": "array", "items": {}},
+                    {"type": "object", "properties": {"a": {"type": "string"}}}
+                ]},
+                "level": {"type": "integer", "description": "Allowed values: 1, 2."},
+                "pair": {"type": "array", "items": {"anyOf": [{"type": "string"}, {"type": "integer"}]}},
+                "solo": {"type": "array", "items": {"type": "string"}},
+                "none": {"type": "array", "items": {}},
+                "flag": {"type": "boolean", "description": "On. Allowed values: true."},
+                "list": {"type": "array", "items": {}}
+            }
+        });
+        assert_eq!(SchemaCleanr::clean_for_gemini(schema.clone()), expected);
+        assert_eq!(SchemaCleanr::clean_for_gemini(expected.clone()), expected);
+
+        // The same rules hold below the top level.
+        let nested = json!({"type": "array", "items": {"type": ["integer", "string"]}});
+        assert_eq!(
+            SchemaCleanr::clean_for_gemini(nested),
+            json!({"type": "array", "items": {"anyOf": [{"type": "integer"}, {"type": "string"}]}})
+        );
+
+        let openai = SchemaCleanr::clean_for_openai(schema.clone());
+        for name in ["id", "any", "level", "pair", "list"] {
+            assert_eq!(
+                openai["properties"][name], schema["properties"][name],
+                "{name}"
+            );
+        }
+    }
+
+    /// The provider cleans only what the pre-scan flags.
+    #[test]
+    fn test_needs_cleaning_flags_gemini_value_forms() {
+        for schema in [
+            json!({"type": "array"}),
+            json!({"type": "integer", "enum": [1]}),
+            json!({"type": "boolean", "enum": [true]}),
+            json!({"type": "array", "items": [{"type": "string"}]}),
+        ] {
+            assert!(
+                SchemaCleanr::needs_cleaning(&schema, CleaningStrategy::Gemini),
+                "{schema}"
+            );
+            assert!(!SchemaCleanr::needs_cleaning(
+                &schema,
+                CleaningStrategy::OpenAI
+            ));
+        }
     }
 
     /// A shape rewrite on its own, with every key allowed, must be flagged too.
