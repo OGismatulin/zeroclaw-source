@@ -280,7 +280,13 @@ pub async fn deliver_and_classify_run_result(
     // failure can downgrade the rollup `status`, never the execution fact.
     let execution = if success { "ok" } else { "error" };
 
-    let delivery = match deliver_if_configured(config, job, &output).await {
+    // The type tag is for the run history; a person gets the message alone.
+    let spoken = match output.rsplit_once(CRON_KIND_TAG) {
+        Some((text, _)) if !success && matches!(job.job_type, JobType::Agent) => text,
+        _ => output.as_str(),
+    };
+
+    let delivery = match deliver_if_configured(config, job, spoken).await {
         Ok(disposition) => disposition,
         Err(e) => {
             // Cron add-time accepts dangling delivery refs (the job's channel
@@ -1314,8 +1320,57 @@ async fn execute_and_persist_job(
 }
 
 fn agent_job_error_message(error: &anyhow::Error) -> String {
-    crate::agent::terminal_completion_error_message(error, None)
-        .unwrap_or_else(|| crate::i18n::get_required_cli_string("cron-agent-job-failed"))
+    let message = crate::agent::terminal_completion_error_message(error, None)
+        .unwrap_or_else(|| crate::i18n::get_required_cli_string("cron-agent-job-failed"));
+    format!("{message}{CRON_KIND_TAG}{}]", agent_job_error_kind(error))
+}
+
+/// Opens the failure type at the end of a failed agent run's output.
+const CRON_KIND_TAG: &str = " [kind=";
+
+/// Failure type for `cron_runs`, which outlives the rotated runtime trace. A
+/// fixed vocabulary: nothing from the error text reaches the row.
+fn agent_job_error_kind(error: &anyhow::Error) -> &'static str {
+    use zeroclaw_providers::ReliableProviderTerminalFailureKind as Kind;
+
+    if crate::agent::context_window_exceeded_from_error(error).is_some() {
+        return "context_window";
+    }
+    if zeroclaw_providers::model_refusal_from_error(error).is_some() {
+        return "model_refusal";
+    }
+    if let Some(failure) = error.chain().find_map(|source| {
+        source.downcast_ref::<zeroclaw_providers::ReliableProviderTerminalFailure>()
+    }) {
+        return match failure.kind() {
+            Kind::ContextWindow => "context_window",
+            Kind::CredentialsMissing => "credentials_missing",
+            Kind::Authentication => "auth",
+            Kind::RateLimited => "rate_limited",
+            Kind::ProviderServer => "provider_server",
+            Kind::ModelNotFound => "model_not_found",
+            Kind::ClientRequest => "client_error",
+            Kind::Connection => "connect",
+            Kind::ConnectionRead => "connection_read",
+            Kind::Timeout => "timeout",
+            Kind::Other => "provider_other",
+        };
+    }
+    if crate::agent::is_semantic_empty_terminal_completion(error) {
+        return "empty_completion";
+    }
+    if error
+        .chain()
+        .any(|source| source.is::<crate::agent::MalformedToolProtocolExhausted>())
+    {
+        return "malformed_tool_output";
+    }
+    if error.chain().any(|source| {
+        source.is::<crate::agent::turn::outcome::StreamPreExecutedToolsWithoutFinalResponse>()
+    }) {
+        return "incomplete_after_tools";
+    }
+    "agent_error"
 }
 
 /// Compatibility adapter: the turn runs through [`crate::agent::run`], and the
@@ -3090,16 +3145,37 @@ mod tests {
             ));
         let semantic =
             anyhow::Error::new(zeroclaw_api::model_provider::SemanticEmptyTerminalCompletion);
+        let incomplete = anyhow::Error::new(
+            crate::agent::turn::outcome::StreamPreExecutedToolsWithoutFinalResponse { usage: None },
+        );
         let unknown = anyhow::Error::msg("private prompt; https://private.invalid/?key=secret");
 
-        for (error, key) in [
-            (&context, "turn-context-window-exceeded-error"),
-            (&provider, "cli-agent-error-provider-server"),
-            (&semantic, "cli-agent-error-invalid-semantic-completion"),
-            (&unknown, "cron-agent-job-failed"),
+        for (error, key, kind) in [
+            (
+                &context,
+                "turn-context-window-exceeded-error",
+                "context_window",
+            ),
+            (
+                &provider,
+                "cli-agent-error-provider-server",
+                "provider_server",
+            ),
+            (
+                &semantic,
+                "cli-agent-error-invalid-semantic-completion",
+                "empty_completion",
+            ),
+            (
+                &incomplete,
+                "cli-agent-error-incomplete-after-provider-tools",
+                "incomplete_after_tools",
+            ),
+            (&unknown, "cron-agent-job-failed", "agent_error"),
         ] {
             let output = agent_job_error_message(error);
-            assert_eq!(output, crate::i18n::get_required_cli_string(key));
+            let message = crate::i18n::get_required_cli_string(key);
+            assert_eq!(output, format!("{message} [kind={kind}]"));
             assert!(!output.contains("private") && !output.contains("secret"));
             assert!(!output.contains("agent job failed:"));
         }
@@ -3579,7 +3655,12 @@ mod tests {
             .await
             .into_parts();
         assert!(!success);
-        let expected = crate::i18n::get_required_cli_string("turn-context-window-exceeded-error");
+        // The run history carries the failure type; the recording delivery
+        // handler still expects the message alone.
+        let expected = format!(
+            "{} [kind=context_window]",
+            crate::i18n::get_required_cli_string("turn-context-window-exceeded-error")
+        );
         assert_eq!(output, expected);
         for context in [
             CronDeliveryContext::Scheduled,
