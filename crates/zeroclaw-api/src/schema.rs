@@ -55,68 +55,25 @@ use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// Keywords that Gemini rejects for tool schemas.
-pub const GEMINI_UNSUPPORTED_KEYWORDS: &[&str] = &[
-    // Schema composition
-    "$ref",
-    "$schema",
-    "$id",
-    "$defs",
-    "definitions",
-    // Property constraints
-    "additionalProperties",
-    "patternProperties",
-    // String constraints
-    "minLength",
-    "maxLength",
-    "pattern",
-    "format",
-    // Number constraints
-    "minimum",
-    "maximum",
-    "multipleOf",
-    // Array constraints
-    "minItems",
-    "maxItems",
-    "uniqueItems",
-    // Object constraints
-    "minProperties",
-    "maxProperties",
-    // Non-standard
-    "examples", // OpenAPI keyword, not JSON Schema
-    // Also answered with `Unknown name` by gemini-4-argon
-    "if",
-    "then",
-    "else",
-    "exclusiveMinimum",
-    "exclusiveMaximum",
-    "contains",
-    "minContains",
-    "maxContains",
-    "prefixItems",
-    "additionalItems",
-    "unevaluatedProperties",
-    "unevaluatedItems",
-    "propertyNames",
-    "dependencies",
-    "dependentRequired",
-    "dependentSchemas",
-    "deprecated",
-    "readOnly",
-    "writeOnly",
-    "contentEncoding",
-    "contentMediaType",
-    "contentSchema",
-    "$comment",
-    "$anchor",
-    "$vocabulary",
-    "$dynamicRef",
-    "$dynamicAnchor",
-    "$recursiveRef",
-    "$recursiveAnchor",
-    "discriminator",
-    "externalDocs",
-    "xml",
+/// Keys of Gemini's `Schema` object that a tool declaration may carry. The API
+/// rejects the whole request for any other one, so a list of known-bad names is
+/// always one vendor key behind.
+const GEMINI_SCHEMA_KEYWORDS: &[&str] = &[
+    "type",
+    "title",
+    "description",
+    "nullable",
+    "enum",
+    "properties",
+    "required",
+    "items",
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "not",
+    "default",
+    "propertyOrdering",
+    "example",
 ];
 
 /// Keywords that should be preserved during cleaning (metadata).
@@ -148,13 +105,17 @@ pub enum CleaningStrategy {
 }
 
 impl CleaningStrategy {
-    /// Get the list of unsupported keywords for this strategy.
-    pub fn unsupported_keywords(self) -> &'static [&'static str] {
+    /// Whether this strategy removes a schema keyword.
+    pub fn drops(self, key: &str) -> bool {
         match self {
-            Self::Gemini => GEMINI_UNSUPPORTED_KEYWORDS,
-            Self::Anthropic => &["$ref", "$defs", "definitions"], // Anthropic doesn't resolve refs
-            Self::OpenAI => &[],                                  // OpenAI is most permissive
-            Self::Conservative => &["$ref", "$defs", "definitions", "additionalProperties"],
+            Self::Gemini => !GEMINI_SCHEMA_KEYWORDS.contains(&key),
+            // Anthropic doesn't resolve refs
+            Self::Anthropic => matches!(key, "$ref" | "$defs" | "definitions"),
+            Self::OpenAI => false,
+            Self::Conservative => matches!(
+                key,
+                "$ref" | "$defs" | "definitions" | "additionalProperties"
+            ),
         }
     }
 }
@@ -205,14 +166,34 @@ impl SchemaCleanr {
     pub fn needs_cleaning(schema: &Value, strategy: CleaningStrategy) -> bool {
         match schema {
             Value::Object(obj) => {
-                let unsupported = strategy.unsupported_keywords();
+                let gemini = strategy == CleaningStrategy::Gemini;
+                if gemini && Self::breaks_gemini_object_shape(obj) {
+                    return true;
+                }
                 for (key, value) in obj {
-                    if unsupported.contains(&key.as_str()) {
+                    if strategy.drops(key) {
                         return true;
                     }
                     match key.as_str() {
                         "$ref" | "const" | "anyOf" | "oneOf" => return true,
                         "type" if value.is_array() => return true,
+                        // Data, not schemas.
+                        "default" | "example" | "enum" | "required" | "propertyOrdering"
+                            if gemini =>
+                        {
+                            continue;
+                        }
+                        // Property names are not keywords.
+                        "properties" if gemini => {
+                            if value.as_object().is_some_and(|properties| {
+                                properties
+                                    .values()
+                                    .any(|v| Self::needs_cleaning(v, strategy))
+                            }) {
+                                return true;
+                            }
+                            continue;
+                        }
                         _ => {}
                     }
                     if Self::needs_cleaning(value, strategy) {
@@ -326,11 +307,10 @@ impl SchemaCleanr {
 
         // Build cleaned object
         let mut cleaned = Map::new();
-        let unsupported: HashSet<&str> = strategy.unsupported_keywords().iter().copied().collect();
 
         for (key, value) in obj {
-            // Skip unsupported keywords
-            if unsupported.contains(key.as_str()) {
+            // Skip unsupported keywords; `const` is rewritten below instead.
+            if key != "const" && strategy.drops(&key) {
                 continue;
             }
 
@@ -358,6 +338,10 @@ impl SchemaCleanr {
                     let cleaned_value = Self::clean_union(value, defs, strategy, ref_stack);
                     cleaned.insert(key, cleaned_value);
                 }
+                // Data, not schemas: an allowlist must not filter their keys.
+                "default" | "example" | "enum" if strategy == CleaningStrategy::Gemini => {
+                    cleaned.insert(key, value);
+                }
                 // Keep all other keys, cleaning nested objects/arrays recursively.
                 _ => {
                     let cleaned_value = match value {
@@ -371,7 +355,57 @@ impl SchemaCleanr {
             }
         }
 
+        if strategy == CleaningStrategy::Gemini {
+            Self::shape_gemini_object(&mut cleaned);
+        }
+
         Value::Object(cleaned)
+    }
+
+    /// Gemini takes `properties`/`required` only on an object, and only for
+    /// names that the same object declares.
+    fn shape_gemini_object(schema: &mut Map<String, Value>) {
+        if !Self::breaks_gemini_object_shape(schema) {
+            return;
+        }
+        let kind = schema
+            .entry("type")
+            .or_insert_with(|| Value::String("object".to_string()));
+        if kind != "object" {
+            schema.remove("properties");
+            schema.remove("required");
+            return;
+        }
+        let declared: HashSet<String> = schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .map(|properties| properties.keys().cloned().collect())
+            .unwrap_or_default();
+        if let Some(Value::Array(required)) = schema.get_mut("required") {
+            required.retain(|name| name.as_str().is_some_and(|name| declared.contains(name)));
+            if required.is_empty() {
+                schema.remove("required");
+            }
+        }
+    }
+
+    fn breaks_gemini_object_shape(schema: &Map<String, Value>) -> bool {
+        let properties = schema.get("properties");
+        let required = schema.get("required");
+        if properties.is_none() && required.is_none() {
+            return false;
+        }
+        if schema.get("type").and_then(Value::as_str) != Some("object") {
+            return true;
+        }
+        required.and_then(Value::as_array).is_some_and(|names| {
+            names.is_empty()
+                || names.iter().any(|name| {
+                    !name
+                        .as_str()
+                        .is_some_and(|name| properties.and_then(|p| p.get(name)).is_some())
+                })
+        })
     }
 
     /// Resolve a $ref to its definition.
@@ -456,14 +490,13 @@ impl SchemaCleanr {
             return None;
         };
 
-        let unsupported = strategy.unsupported_keywords();
         if obj.keys().any(|key| {
             let key = key.as_str();
             key != union_key
                 && key != "type"
                 && !SCHEMA_META_KEYS.contains(&key)
                 && !SCHEMA_NON_VALIDATING_KEYS.contains(&key)
-                && !unsupported.contains(&key)
+                && (key == "const" || !strategy.drops(key))
         }) {
             return None;
         }
@@ -1666,6 +1699,9 @@ mod tests {
         }
         if strategy == CleaningStrategy::Gemini {
             expected["allOf"] = json!([{}, {}]);
+            for index in 0..2 {
+                expected["anyOf"][index]["type"] = json!("object");
+            }
             expected["anyOf"][0]["properties"]["target_alias"] = json!({"type": "string"});
             expected["anyOf"][1]["properties"]["target"] = json!({"type": "string"});
         }
@@ -1843,7 +1879,14 @@ mod tests {
         ];
         for strategy in ALL_STRATEGIES {
             for schema in &schemas {
-                assert_eq!(SchemaCleanr::clean(schema.clone(), strategy), *schema);
+                // Gemini takes neither the untyped branch nor its `required`.
+                let expected = if strategy == CleaningStrategy::Gemini && schema["type"] == "object"
+                {
+                    json!({"type": "object"})
+                } else {
+                    schema.clone()
+                };
+                assert_eq!(SchemaCleanr::clean(schema.clone(), strategy), expected);
             }
         }
     }
@@ -1906,6 +1949,58 @@ mod tests {
 
         assert_eq!(cleaned["not"]["type"], "integer");
         assert!(cleaned["not"].get("minimum").is_none());
+    }
+
+    #[test]
+    fn test_gemini_sends_only_schema_keys_in_a_shape_its_api_accepts() {
+        // The live API answers 400 to `schema` and 200 to `expected`.
+        let schema = json!({
+            "type": "object",
+            "x-vendor-hint": "any",
+            "properties": {
+                "x-vendor-hint": {"type": "string", "x-vendor-hint": 1},
+                "payload": {"type": "object", "default": {"x-kept": 1, "type": "data"}},
+                "filter": {"properties": {"a": {"type": "string"}}, "required": ["a", "ghost"]},
+                "label": {"type": "string", "required": ["a"], "properties": {"a": {}}}
+            },
+            "required": ["payload"],
+            "anyOf": [{"required": ["payload"]}, {"required": ["filter"]}]
+        });
+        let expected = json!({
+            "type": "object",
+            "properties": {
+                "x-vendor-hint": {"type": "string"},
+                "payload": {"type": "object", "default": {"x-kept": 1, "type": "data"}},
+                "filter": {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
+                "label": {"type": "string"}
+            },
+            "required": ["payload"],
+            "anyOf": [{"type": "object"}, {"type": "object"}]
+        });
+        assert!(SchemaCleanr::needs_cleaning(
+            &schema,
+            CleaningStrategy::Gemini
+        ));
+        assert_eq!(SchemaCleanr::clean_for_gemini(schema.clone()), expected);
+        assert_eq!(SchemaCleanr::clean_for_gemini(expected.clone()), expected);
+        assert_eq!(SchemaCleanr::clean_for_openai(schema.clone()), schema);
+    }
+
+    /// A shape rewrite on its own, with every key allowed, must be flagged too.
+    #[test]
+    fn test_needs_cleaning_flags_gemini_object_shape() {
+        for schema in [
+            json!({"properties": {"a": {"type": "string"}}}),
+            json!({"type": "object", "properties": {}, "required": ["ghost"]}),
+            json!({"type": "string", "required": ["a"]}),
+        ] {
+            assert!(
+                SchemaCleanr::needs_cleaning(&schema, CleaningStrategy::Gemini),
+                "{schema}"
+            );
+            assert_ne!(SchemaCleanr::clean_for_gemini(schema.clone()), schema);
+            assert_eq!(SchemaCleanr::clean_for_openai(schema.clone()), schema);
+        }
     }
 
     #[test]

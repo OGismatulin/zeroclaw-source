@@ -2005,7 +2005,7 @@ async def _stream_csv_to_tempfile(
     bytes_written = 0
     truncated = False
     has_dump, tail = False, b""
-    start = time.monotonic()
+    deadline = asyncio.get_running_loop().time() + timeout_s
     async with _call_graylog_stream(
         "GET", _SEARCH_UNIVERSAL_CSV, auth=auth, params=params,
         accept="text/csv", timeout=timeout_s,
@@ -2023,19 +2023,18 @@ async def _stream_csv_to_tempfile(
             raise OSError(f"graylog_http_{response.status_code}")
         try:
             with tmp.open("wb") as fh:
-                async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
-                    if time.monotonic() - start > timeout_s:
-                        truncated = True
-                        raise asyncio.TimeoutError("export timeout")
-                    fh.write(chunk)
-                    bytes_written += len(chunk)
-                    if bytes_written > max_bytes:
-                        truncated = True
-                        raise OSError(f"export exceeded {max_bytes} bytes")
-                    # Quotes are dropped so that CSV quoting cannot hide a marker.
-                    window = tail + chunk.replace(b'"', b"")
-                    has_dump = has_dump or any(m in window for m in ENV_DUMP_BYTES)
-                    tail = window[-ENV_DUMP_OVERLAP:]
+                # httpx's timeout is per read, so a trickling Graylog never trips it.
+                async with asyncio.timeout_at(deadline):
+                    async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                        fh.write(chunk)
+                        bytes_written += len(chunk)
+                        if bytes_written > max_bytes:
+                            truncated = True
+                            raise OSError(f"export exceeded {max_bytes} bytes")
+                        # Quotes are dropped so that CSV quoting cannot hide a marker.
+                        window = tail + chunk.replace(b'"', b"")
+                        has_dump = has_dump or any(m in window for m in ENV_DUMP_BYTES)
+                        tail = window[-ENV_DUMP_OVERLAP:]
             if has_dump:
                 _mask_csv_dumps(tmp)
         except BaseException:
@@ -2159,7 +2158,7 @@ async def tool_search_to_file(
     streams: str | None = None,
     max_rows: int = 100_000,
     format: str = "csv",
-    timeout_secs: int = EXPORT_DEFAULT_TIMEOUT_S,
+    timeout_secs: int = EXPORT_DEFAULT_TIMEOUT_S - 10,  # answer before the client quits
     preview: bool = True,
     _user_id: int | str | None = None,
 ) -> str:
@@ -2234,18 +2233,19 @@ async def tool_search_to_file(
         return json.dumps(
             {"error": "graylog_session_expired", "tool": "search_to_file"}
         )
-    except (asyncio.TimeoutError, OSError) as e:
+    except (asyncio.TimeoutError, httpx.TimeoutException, OSError) as e:
+        error = str(e) or "export timeout"
         _audit_tool(
             "search_to_file",
             started,
             status="error",
-            error_code=str(e),
+            error_code=error,
             query=query,
             range=range,
             max_rows=capped_rows,
             user_id=_user_id,
         )
-        return json.dumps({"error": str(e), "tool": "search_to_file"})
+        return json.dumps({"error": error, "tool": "search_to_file"})
 
     try:
         actual_path, fallback_warning = _convert_csv_to_target(
@@ -2667,6 +2667,11 @@ def create_http_server(port: int = DEFAULT_PORT) -> HTTPServer:
 
 def main() -> None:
     server = create_http_server(DEFAULT_PORT)
+    # A killed export leaves up to 500 MB that nothing else removes. After the bind:
+    # a second copy must fail before it touches the files of a running one.
+    for leftover in Path(tempfile.gettempdir()).glob("graylog_export_*"):
+        with contextlib.suppress(OSError):  # cleanup must not stop the start
+            leftover.unlink()
     print(f"[mcp_graylog] listening on http://0.0.0.0:{server.server_address[1]}")
 
     ms_session = get_ms_session()

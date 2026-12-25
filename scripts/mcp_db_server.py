@@ -51,10 +51,72 @@ def _strip_sql_noise(sql: str) -> str:
     return sql
 
 
+# The checks below read the text twice: stripped by the expressions above, and by one
+# pass where whatever starts first swallows the rest. Either reading can refuse.
+_PG_ESTRING = r"'(?:\\.|''|[^'\\])*'"
+_PG_GAP = r"[ \t\f\v]*(?:--[^\n\r]*)?[\n\r](?:[ \t\n\r\f\v]|--[^\n\r]*[\n\r])*"
+PG_LEXEME_RE = re.compile(
+    rf"(?P<noise>--[^\n\r]*|[eE]{_PG_ESTRING}(?:{_PG_GAP}{_PG_ESTRING})*|'(?:''|[^'])*'"
+    r"|\$(?P<tag>(?:[A-Za-z_\x80-\U0010ffff][A-Za-z0-9_\x80-\U0010ffff]*)?)\$.*?\$(?P=tag)\$)"
+    r"|(?P<block>/\*)"
+    r'|"(?:""|[^"])*"'
+    r"|(?P<open>[eE]?'|\"|\$(?:[A-Za-z_\x80-\U0010ffff][A-Za-z0-9_\x80-\U0010ffff]*)?\$)"
+    r"|[A-Za-z_\x80-\U0010ffff][A-Za-z0-9_$\x80-\U0010ffff]*",
+    re.DOTALL,
+)
+CH_LEXEME_RE = re.compile(
+    r"(?P<noise>(?:--|//|#[ !])[^\n]*|'(?:\\.|''|[^'\\])*'|\u2018[^\u2019]*\u2019"
+    r"|\$(?P<tag>[A-Za-z0-9_]*)\$.*?\$(?P=tag)\$)"
+    r"|(?P<block>/\*)"
+    r'|"(?:\\.|""|[^"\\])*"|`(?:\\.|``|[^`\\])*`|\u201c[^\u201d]*\u201d'
+    r"|(?P<open>['\"`\u2018\u201c]|\$[A-Za-z0-9_]*\$)"
+    r"|[A-Za-z_][A-Za-z0-9_$]*",
+    re.DOTALL,
+)
+_BLOCK_EDGE_RE = re.compile(r"/\*|\*/")
+
+
+def _block_comment_end(sql: str, start: int) -> int | None:
+    """End of a (nested) block comment, None when it never closes."""
+    depth = 0
+    for edge in _BLOCK_EDGE_RE.finditer(sql, start):
+        depth += 1 if edge.group() == "/*" else -1
+        if not depth:
+            return edge.end()
+    return None
+
+
+def _lex_sql(sql: str, lexemes: re.Pattern[str] = PG_LEXEME_RE) -> str:
+    """Replace comments and string literals with a space for keyword matching."""
+    out: list[str] = []
+    kept = at = 0
+    while found := lexemes.search(sql, at):
+        at = found.end()
+        if found["open"]:
+            break  # unterminated: the rest stays visible, fail closed and stay linear
+        if found["block"]:
+            end = _block_comment_end(sql, found.start())
+            if end is None:
+                break
+            at = end
+        elif not found["noise"]:
+            continue  # identifiers stay, but nothing inside them opens a literal
+        out += [sql[kept : found.start()], " "]
+        kept = at
+    return "".join(out) + sql[kept:]
+
+
+# A DO body is code inside a literal, so its words are read raw.
+DO_STATEMENT_RE = re.compile(r"(?:^|;)\s*DO\b", re.IGNORECASE)
+
+
 def check_sql_safety(sql: str) -> None:
     """Raise ValueError if SQL contains blocked DDL keywords."""
     cleaned = _strip_sql_noise(sql)
-    match = DDL_BLOCKLIST_RE.search(cleaned)
+    lexed = _lex_sql(sql)
+    if DO_STATEMENT_RE.search(lexed):
+        lexed = sql
+    match = DDL_BLOCKLIST_RE.search(cleaned) or DDL_BLOCKLIST_RE.search(lexed)
     if match:
         raise ValueError(
             f"DDL statement blocked: '{match.group()}' is not allowed. "
@@ -246,7 +308,10 @@ def _sql_is_retry_safe(sql: str) -> bool:
     first_word = cleaned.split()[0].upper() if cleaned else ""
     if first_word not in ("SELECT", "WITH"):
         return False
-    return _DML_RE.search(cleaned) is None
+    lexed = _lex_sql(sql)
+    if DO_STATEMENT_RE.search(lexed):
+        return False
+    return _DML_RE.search(cleaned) is None and _DML_RE.search(lexed) is None
 
 
 def _route_uses_tun0(ip: str) -> bool:
@@ -559,6 +624,7 @@ def execute_query(env: str, db: str, sql: str) -> dict:
     """Execute SQL query and return structured result."""
     check_sql_safety(sql)
     sql = apply_auto_limit(sql)
+    check_sql_safety(sql)  # the text the server gets
     params = resolve_connection_params(env, db)
 
     kind, payload_a, payload_b = _execute_pg_with_retry(
@@ -640,18 +706,37 @@ def _ch_without_semicolons(text: str, masked: str) -> str:
 CH_IDENTIFIER_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 
 
+CH_READ_STATEMENTS = frozenset(
+    {"SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "EXISTS", "FROM"}
+)
+CH_FIRST_WORD_RE = re.compile(r"[\s(]*([A-Za-z_]*)")
+# Statements joined this way all run, whatever the first word is. ClickHouse also
+# reads zero-width characters as spaces, hence \W and not \s.
+CH_PARALLEL_RE = re.compile(r"\bPARALLEL\W+WITH\b", re.IGNORECASE)
+
+
+def _refuse_ch_statement(word: str) -> None:
+    raise ValueError(
+        f"Statement blocked for ClickHouse: '{word}'. "
+        f"Only SELECT queries are allowed (read-only prod access)."
+    )
+
+
 def check_ch_sql_safety(sql: str) -> None:
     """Raise ValueError if ClickHouse SQL contains blocked statements."""
-    cleaned = _strip_sql_noise(sql)
-    first_word = cleaned.strip().split()[0].upper() if cleaned.strip() else ""
-    if first_word in ("SHOW", "DESCRIBE", "DESC", "EXPLAIN"):
-        return
-    match = CH_DML_BLOCKLIST_RE.search(cleaned)
-    if match:
-        raise ValueError(
-            f"Statement blocked for ClickHouse: '{match.group()}'. "
-            f"Only SELECT queries are allowed (read-only prod access)."
-        )
+    lexed = _lex_sql(sql, CH_LEXEME_RE)
+    first_word = CH_FIRST_WORD_RE.match(lexed)[1].upper()
+    if first_word not in CH_READ_STATEMENTS:
+        _refuse_ch_statement(first_word)
+    if CH_PARALLEL_RE.search(lexed):
+        _refuse_ch_statement("PARALLEL WITH")
+    for cleaned in (_strip_sql_noise(sql), lexed):
+        words = cleaned.split()
+        if words and words[0].upper() in ("SHOW", "DESCRIBE", "DESC", "EXPLAIN"):
+            continue
+        match = CH_DML_BLOCKLIST_RE.search(cleaned)
+        if match:
+            _refuse_ch_statement(match.group())
 
 
 CH_NO_CREDENTIALS_MSG = (
@@ -818,6 +903,9 @@ def execute_ch_query(sql: str, db: str | None = None) -> str:
     tail = CH_TAIL_RE.search(masked).start()
     has_format = CH_FORMAT_RE.search(masked[tail:])
     rest = _ch_without_semicolons(stripped[tail:], masked[tail:])
+    # Checked before LIMIT is appended: behind it a column named "format" reads as
+    # a FORMAT clause.
+    check_ch_format(stripped[:tail] + rest)
     if (upper.startswith("SELECT") or upper.startswith("WITH")) and not LIMIT_RE.search(
         masked
     ):
@@ -829,6 +917,8 @@ def execute_ch_query(sql: str, db: str | None = None) -> str:
     if not has_format:
         stripped += "\nFORMAT TSVWithNames"
 
+    # Checked again as sent: the edits above can move where a literal ends.
+    check_ch_sql_safety(stripped)
     req = _ch_request(stripped, db, _ch_connection_params(stripped))
     try:
         body = _ch_post_with_retry(req, timeout=CH_QUERY_TIMEOUT_SECS)
@@ -1260,6 +1350,7 @@ def execute_ch_query_to_file(
         f"\nFORMAT {ch_format}"
     )
 
+    check_ch_sql_safety(stripped)  # the text the server gets
     req = _ch_request(stripped, db, _ch_connection_params(stripped))
 
     start = _time.monotonic()
