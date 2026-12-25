@@ -684,7 +684,8 @@ def read_cron_failures(
             first = next(line.strip() for line in output.splitlines() if line.strip())
             kind, severity, message = "cron_degraded", "WARN", first
         else:
-            text = (output or "").strip().splitlines()
+            text = [line for line in (output or "").strip().splitlines()
+                    if line.strip() not in ("", "stdout:", "stderr:")]
             kind = "cron_failure"
             severity = "ERROR" if status == "error" else "WARN"
             message = text[-1] if text else f"cron run {status}"
@@ -1911,6 +1912,7 @@ def sweep(
 
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _WS_PATH_RE = re.compile(r"/zeroclaw-data/workspaces/tg_\d+/")
+_HEX_ID_RE = re.compile(r"\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{7,}\b")
 _NUM_RE = re.compile(r"\d+")
 _RECOVERY_HINT_RE = re.compile(r"\nRecovery hint: [^\n]*")
 MAX_SIGNATURE_CHARS = 120
@@ -1956,6 +1958,7 @@ def _signature(error: str) -> str:
         error = prefix + policy + _RECOVERY_HINT_RE.sub("", refusal, count=1)
     text = _WS_PATH_RE.sub("<ws>/", error)
     text = _UUID_RE.sub("<uuid>", text)
+    text = _HEX_ID_RE.sub("<sha>", text)
     return _NUM_RE.sub("<n>", text)[:MAX_SIGNATURE_CHARS]
 
 
@@ -2051,7 +2054,7 @@ class Digest:
     test_groups: list[Group] = field(default_factory=list)
 
 
-DEFAULT_TEST_USERS = frozenset({"tg_99999", "tg_88888"})
+DEFAULT_TEST_USERS = frozenset({"tg_99999", "tg_99998", "tg_88888"})
 
 
 def resolve_test_users(env: Mapping[str, str] | None = None) -> frozenset[str]:

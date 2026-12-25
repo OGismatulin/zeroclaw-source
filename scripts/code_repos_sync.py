@@ -8,7 +8,9 @@ The ZeroClaw agent uses built-in file_read/content_search/glob_search to browse 
 Commands:
     clone                   First-time bulk clone of the initial bootstrap set (SERVICES + frontends + shared)
     pull [<name>]           Update all cloned repos, or a single one
-    add <name>              Clone a single repo from gitlab.lalafo.com.ua/lalafo/<name> (any repo in the group)
+    add <name>              Clone a single repo from gitlab.lalafo.com.ua/lalafo/<name> (any repo in the group).
+                            Mobile clients: lalafo-android/client or lalafo-android-client,
+                            lalafo-ios/v2 or lalafo-ios-v2 (pull takes the same names)
     list-remote [--output PATH]
                             Fetch full list of projects in the lalafo GitLab group and write a Markdown snapshot
                             (split into cloned / not-cloned) to references/REPOS.md
@@ -75,7 +77,24 @@ SHARED_PACKAGES = [
 
 ALL_REPOS = SERVICES + FRONTEND_SERVICES + SHARED_PACKAGES
 
-_NAME_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
+EXTRA_GROUPS = ("lalafo-android", "lalafo-ios")
+
+_NAME_RE = re.compile(r"^(?!\.{1,2}$)[a-zA-Z0-9._-]+$")
+_URL_CREDENTIALS_RE = re.compile(r"://\S+@")
+
+
+def resolve_repo(name: str) -> tuple[str, str, str]:
+    """Split a repo name into (GitLab group, project, directory under code-repos)."""
+    group, slash, project = name.partition("/")
+    if not slash:
+        group, project = GITLAB_GROUP, name
+        for extra in EXTRA_GROUPS:
+            if name.startswith(f"{extra}-"):
+                group, project = extra, name[len(extra) + 1:]
+    if group not in (GITLAB_GROUP, *EXTRA_GROUPS) or not _NAME_RE.match(project):
+        print(f"ERROR: Invalid repo name: {name!r}")
+        sys.exit(1)
+    return group, project, project if group == GITLAB_GROUP else f"{group}-{project}"
 
 
 def get_repos_dir() -> Path:
@@ -107,10 +126,10 @@ def _get_credentials() -> tuple[str, str]:
     return user, token
 
 
-def get_clone_url(service: str) -> str:
+def get_clone_url(service: str, group: str = GITLAB_GROUP) -> str:
     """Build HTTPS clone URL with deploy token credentials."""
     user, token = _get_credentials()
-    return f"https://{user}:{token}@{GITLAB_HOST}/{GITLAB_GROUP}/{service}.git"
+    return f"https://{user}:{token}@{GITLAB_HOST}/{group}/{service}.git"
 
 
 def run_git(args: list[str], cwd: Path | None = None) -> bool:
@@ -122,9 +141,10 @@ def run_git(args: list[str], cwd: Path | None = None) -> bool:
         text=True,
     )
     if result.returncode != 0:
-        print(f"  FAIL: git {' '.join(args)}")
+        report = f"  FAIL: git {' '.join(args)}"
         if result.stderr:
-            print(f"  stderr: {result.stderr.strip()}")
+            report += f"\n  stderr: {result.stderr.strip()}"
+        print(_URL_CREDENTIALS_RE.sub("://***@", report))
         return False
     return True
 
@@ -193,8 +213,7 @@ def pull_all() -> None:
 
 def pull_one(name: str) -> None:
     """Update a single cloned repository."""
-    repos_dir = get_repos_dir()
-    dest = repos_dir / name
+    dest = get_repos_dir() / resolve_repo(name)[2]
     if not (dest / ".git").is_dir():
         print(f"ERROR: repo not cloned: {name}")
         sys.exit(1)
@@ -206,34 +225,31 @@ def pull_one(name: str) -> None:
 
 
 def add_repo(name: str) -> None:
-    """Clone a single repo from the lalafo group by name.
+    """Clone a single repo from the lalafo or a mobile client group by name.
 
     Validates the name, checks repo existence via GitLab API, skips if already cloned,
     otherwise does a shallow clone.
     """
-    if not _NAME_RE.match(name):
-        print(f"ERROR: Invalid repo name: {name!r}")
-        sys.exit(1)
-
+    group, project, directory = resolve_repo(name)
     _, token = _get_credentials()
     repos_dir = get_repos_dir()
     repos_dir.mkdir(parents=True, exist_ok=True)
-    dest = repos_dir / name
+    dest = repos_dir / directory
 
     if (dest / ".git").is_dir():
         print(f"already cloned: {dest}")
         return
 
-    probe_url = f"{GITLAB_API_BASE}/projects/{GITLAB_GROUP}%2F{name}"
+    probe_url = f"{GITLAB_API_BASE}/projects/{group}%2F{project}"
     resp = requests.get(probe_url, headers={"PRIVATE-TOKEN": token}, timeout=30)
     if resp.status_code == 404:
-        print(f"ERROR: repo not found in group {GITLAB_GROUP}: {name}")
+        print(f"ERROR: repo not found in group {group}: {project}")
         sys.exit(1)
     if resp.status_code >= 400:
         print(f"ERROR: GitLab API returned {resp.status_code} for {name}")
         sys.exit(1)
 
-    url = get_clone_url(name)
+    url = get_clone_url(project, group)
     if run_git(["clone", "--depth", "1", url, str(dest)]):
         print(f"cloned: {dest}")
     else:
