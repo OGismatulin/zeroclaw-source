@@ -2860,7 +2860,7 @@ async fn run_tool_call_loop_impl<'a>(
             );
         }
         let retained_tokens = dispatch_tokens(reported_population_estimated);
-        if retained_tokens > model_context_window as u64 {
+        if knobs.enforce_local_context_window && retained_tokens > model_context_window as u64 {
             let exceeded = context_window_exceeded_error(
                 (active_model_provider_name, provider_request_model),
                 active_context_limits,

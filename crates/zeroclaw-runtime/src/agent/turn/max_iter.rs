@@ -318,6 +318,7 @@ pub(crate) async fn finish_after_max_iterations(
             let trim_budget = match reason {
                 FinalizationReason::WorkDeadline { .. }
                 | FinalizationReason::ContextPressure { .. } => 0,
+                _ if !knobs.enforce_local_context_window => 0,
                 FinalizationReason::IterationLimit(_) | FinalizationReason::ExecutionTree => {
                     super::dispatch_trim_budget(context_limits)
                 }
@@ -407,7 +408,8 @@ pub(crate) async fn finish_after_max_iterations(
                     tokens,
                     token_counter.source(),
                 );
-                let floor = tokens > context_limits.model_context_window as u64;
+                let floor = knobs.enforce_local_context_window
+                    && tokens > context_limits.model_context_window as u64;
                 let event_budget = if floor {
                     context_limits.model_context_window
                 } else {
@@ -1468,6 +1470,64 @@ mod graceful_summary_metering_tests {
             assert!(!retained.breadcrumb);
             assert_eq!(retained.retained_messages.len(), 2);
         }
+    }
+
+    #[tokio::test]
+    async fn summary_keeps_every_turn_when_the_local_window_check_is_off() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = CapturingProvider {
+            seen: Arc::clone(&seen),
+            ..Default::default()
+        };
+        let mut history = vec![
+            ChatMessage::user(format!("original task {}", "x".repeat(20_000))),
+            ChatMessage::assistant("first answer"),
+            ChatMessage::user("nudge"),
+            ChatMessage::assistant("second answer"),
+        ];
+        let pacing = PacingConfig::default();
+        let knobs = LoopKnobs {
+            enforce_local_context_window: false,
+            ..LoopKnobs::default()
+        };
+        let multimodal_config = MultimodalConfig::default();
+        let mut memory_preamble = None;
+        let mut crumb_present = false;
+
+        finish_after_max_iterations(
+            &mut memory_preamble,
+            &provider,
+            &mut history,
+            "custom",
+            "test-model",
+            "test-model",
+            None,
+            &pacing,
+            None,
+            FinalizationReason::IterationLimit(2),
+            String::new(),
+            "trace-local-window-off",
+            &knobs,
+            None,
+            None,
+            None,
+            None,
+            &multimodal_config,
+            None,
+            None,
+            None,
+            None,
+            |_, _| ResolvedContextLimits::legacy_fallback(1_000),
+            &mut crumb_present,
+            None,
+            &crate::observability::NoopObserver,
+            None,
+            crate::agent::turn::ToolContextRetention::keep_all(),
+        )
+        .await
+        .expect("the summary must reach the provider");
+
+        assert!(seen.lock().unwrap().join("\n").contains("original task"));
     }
 
     // The summary request leaves out older turns' tool rows exactly as an

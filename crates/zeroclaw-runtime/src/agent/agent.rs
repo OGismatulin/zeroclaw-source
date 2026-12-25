@@ -4779,6 +4779,7 @@ impl Agent {
             draft_reasoning: zeroclaw_config::schema::StreamReasoningMode::Status,
             provider_attempt_allowlist: attempt_allowlist.clone(),
             yield_to_steering: false,
+            enforce_local_context_window: true,
         };
 
         // Keep the loop call as a plain `.await` on this task. Caller-scoped
@@ -5370,6 +5371,7 @@ impl Agent {
             // This wrapper judges and writes steering itself; the loop only
             // stops after a tool round when a message is waiting.
             yield_to_steering: true,
+            enforce_local_context_window: true,
         };
 
         let cost_context = self.tool_loop_cost_tracking_context();
