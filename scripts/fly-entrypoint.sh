@@ -74,7 +74,8 @@ start_openvpn_watchdog() {
   echo "[fly-entrypoint] OpenVPN watchdog started (pid=$VPN_WATCHDOG_PID)"
 }
 
-start_mcp_db_watchdog() {
+start_sidecar_watchdog() {
+  # $1 = log name, $2 = script in /usr/local/bin, $3 = port of its /health.
   # The MCP DB sidecar can wedge while its process is still alive: prod
   # 2026-08-25 showed pid up, 1 thread, ~0 CPU, 40 sockets in CLOSE_WAIT and
   # every request (even a plain GET /health) hanging for 42+ minutes, so every
@@ -83,6 +84,9 @@ start_mcp_db_watchdog() {
   # Restart budget mirrors the OpenVPN watchdog above.
   (
     set +e
+    name=$1
+    script=$2
+    port=$3
     failures=0
     restarts=0
     restarts_window_start=$(date +%s)
@@ -91,11 +95,11 @@ start_mcp_db_watchdog() {
     cooldown_secs=${MCP_DB_WATCHDOG_COOLDOWN_SECS:-900}
     probe_timeout=${MCP_DB_WATCHDOG_PROBE_TIMEOUT_SECS:-5}
     while true; do
-      if curl -s -m "$probe_timeout" -o /dev/null "http://localhost:${MCP_DB_PORT:-4000}/health"; then
+      if curl -s -m "$probe_timeout" -o /dev/null "http://localhost:$port/health"; then
         failures=0
       else
         failures=$((failures + 1))
-        echo "[mcp-db-watchdog] /health unhealthy (failures=$failures)" >&2
+        echo "[$name-watchdog] /health unhealthy (failures=$failures)" >&2
         if [ "$failures" -ge 3 ]; then
           now=$(date +%s)
           if [ "$((now - restarts_window_start))" -ge "$restarts_window_secs" ]; then
@@ -103,7 +107,7 @@ start_mcp_db_watchdog() {
             restarts_window_start=$now
           fi
           if [ "$restarts" -ge "$restarts_limit" ]; then
-            echo "[mcp-db-watchdog] CRITICAL: ${restarts_limit} restarts in last ${restarts_window_secs}s; backing off ${cooldown_secs}s before next attempt" >&2
+            echo "[$name-watchdog] CRITICAL: ${restarts_limit} restarts in last ${restarts_window_secs}s; backing off ${cooldown_secs}s before next attempt" >&2
             sleep "$cooldown_secs"
             restarts=0
             restarts_window_start=$(date +%s)
@@ -111,20 +115,20 @@ start_mcp_db_watchdog() {
             continue
           fi
           restarts=$((restarts + 1))
-          echo "[mcp-db-watchdog] restarting mcp_db_server (restart $restarts/$restarts_limit in window)" >&2
+          echo "[$name-watchdog] restarting $script (restart $restarts/$restarts_limit in window)" >&2
           # TERM is not enough on its own: a process wedged (or stopped) keeps
           # holding the port, and the replacement then cannot bind -- the
           # restart budget burns down while nothing recovers.
-          pkill -f "python3 /usr/local/bin/mcp_db_server.py" || true
+          pkill -f "python3 /usr/local/bin/$script" || true
           sleep 2
-          pkill -KILL -f "python3 /usr/local/bin/mcp_db_server.py" || true
+          pkill -KILL -f "python3 /usr/local/bin/$script" || true
           sleep 1
-          python3 /usr/local/bin/mcp_db_server.py &
+          python3 "/usr/local/bin/$script" &
           # Give the replacement time to bind before probing again, or the next
           # three probes fail against a still-booting server and spend another
           # restart.
           for _ in $(seq 1 "${MCP_DB_WATCHDOG_READY_WAIT_SECS:-30}"); do
-            curl -s -m "$probe_timeout" -o /dev/null "http://localhost:${MCP_DB_PORT:-4000}/health" && break
+            curl -s -m "$probe_timeout" -o /dev/null "http://localhost:$port/health" && break
             sleep 1
           done
           failures=0
@@ -133,8 +137,7 @@ start_mcp_db_watchdog() {
       sleep "${MCP_DB_WATCHDOG_INTERVAL_SECS:-30}"
     done
   ) &
-  MCP_DB_WATCHDOG_PID=$!
-  echo "[fly-entrypoint] MCP DB watchdog started (pid=$MCP_DB_WATCHDOG_PID)"
+  echo "[fly-entrypoint] $1 watchdog started (pid=$!)"
 }
 
 copy_sanitized_workspace_template() {
@@ -260,7 +263,7 @@ if ip link show tun0 > /dev/null 2>&1; then
     else
         echo "[fly-entrypoint] WARNING: MCP DB Server started (pid=$MCP_DB_PID) but /health is not healthy"
     fi
-    start_mcp_db_watchdog
+    start_sidecar_watchdog mcp-db mcp_db_server.py "${MCP_DB_PORT:-4000}"
 fi
 
 # --- MCP Graylog Server — independent of VPN ---
@@ -280,6 +283,7 @@ if [ "$MCP_GRAYLOG_READY" -eq 1 ]; then
 else
     echo "[fly-entrypoint] WARNING: MCP Graylog Server (pid=$MCP_GRAYLOG_PID) /health not yet OK — cookie may be expired/missing"
 fi
+start_sidecar_watchdog mcp-graylog mcp_graylog.py "${GRAYLOG_MCP_PORT:-4001}"
 
 echo "[fly-entrypoint] Starting DataHub MCP on 127.0.0.1:${DATAHUB_MCP_PORT:-4002}..."
 env -u DATAHUB_GMS_TOKEN LOGURU_LEVEL=WARNING FASTMCP_LOG_LEVEL=WARNING DATAHUB_GMS_URL="${DATAHUB_GMS_URL:-https://datahub.yallasvc.net/api/gms}" DATAHUB_TELEMETRY_ENABLED=false FASTMCP_HOST=127.0.0.1 FASTMCP_PORT="${DATAHUB_MCP_PORT:-4002}" /opt/datahub-mcp/bin/mcp-server-datahub-http &

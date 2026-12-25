@@ -24,7 +24,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from http.cookies import SimpleCookie
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, AsyncIterator
 from urllib.parse import (
@@ -1663,6 +1663,38 @@ def _build_streams_filter(streams: str | None) -> str | None:
     return " OR ".join(f"streams:{sid}" for sid in ids)
 
 
+ENV_DUMP_MARKERS = ("$_SERVER = [", "$_ENV = [")
+ENV_DUMP_BYTES = tuple(m.encode() for m in ("$_GET = [", *ENV_DUMP_MARKERS))
+ENV_DUMP_OVERLAP = max(map(len, ENV_DUMP_BYTES)) - 1
+csv_module.field_size_limit(2**31 - 1)
+
+
+def _mask_env_dump(value: Any) -> Any:
+    """Replace raw environment dumps in log values."""
+    if isinstance(value, str) and (
+        value.lstrip().startswith("$_GET = [") or any(m in value for m in ENV_DUMP_MARKERS)
+    ):
+        return f"[hidden: environment dump, {len(value)} chars]"
+    return value
+
+
+def _mask_csv_dumps(path: Path) -> None:
+    masked = path.with_suffix(".masked")
+    found = False
+    try:
+        with path.open(newline="", encoding="utf-8", errors="replace") as src:
+            with masked.open("w", newline="", encoding="utf-8") as dst:
+                writer = csv_module.writer(dst, lineterminator="\n")
+                for row in csv_module.reader(src):
+                    clean = [_mask_env_dump(cell) for cell in row]
+                    found = found or clean != row
+                    writer.writerow(clean)
+        if found:
+            masked.replace(path)
+    finally:
+        masked.unlink(missing_ok=True)
+
+
 def _flatten_universal_messages(data: dict[str, Any]) -> dict[str, Any]:
     """Convert universal-search response into a flat shape consumable downstream.
 
@@ -1677,7 +1709,9 @@ def _flatten_universal_messages(data: dict[str, Any]) -> dict[str, Any]:
         elif isinstance(m, dict):
             flat.append(m)
     return {
-        "messages": flat,
+        "messages": [
+            {k: _mask_env_dump(v) for k, v in m.items()} for m in flat
+        ],
         "total_results": data.get("total_results", len(flat)),
         "time_range": data.get("time_range"),
     }
@@ -1970,7 +2004,8 @@ async def _stream_csv_to_tempfile(
     tmp = Path(tempfile.gettempdir()) / f"graylog_export_{uuid.uuid4().hex[:8]}.csv"
     bytes_written = 0
     truncated = False
-    start = time.monotonic()
+    has_dump, tail = False, b""
+    deadline = asyncio.get_running_loop().time() + timeout_s
     async with _call_graylog_stream(
         "GET", _SEARCH_UNIVERSAL_CSV, auth=auth, params=params,
         accept="text/csv", timeout=timeout_s,
@@ -1986,16 +2021,25 @@ async def _stream_csv_to_tempfile(
             )
         if response.status_code != 200:
             raise OSError(f"graylog_http_{response.status_code}")
-        with tmp.open("wb") as fh:
-            async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
-                if time.monotonic() - start > timeout_s:
-                    truncated = True
-                    raise asyncio.TimeoutError("export timeout")
-                fh.write(chunk)
-                bytes_written += len(chunk)
-                if bytes_written > max_bytes:
-                    truncated = True
-                    raise OSError(f"export exceeded {max_bytes} bytes")
+        try:
+            with tmp.open("wb") as fh:
+                # httpx's timeout is per read, so a trickling Graylog never trips it.
+                async with asyncio.timeout_at(deadline):
+                    async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                        fh.write(chunk)
+                        bytes_written += len(chunk)
+                        if bytes_written > max_bytes:
+                            truncated = True
+                            raise OSError(f"export exceeded {max_bytes} bytes")
+                        # Quotes are dropped so that CSV quoting cannot hide a marker.
+                        window = tail + chunk.replace(b'"', b"")
+                        has_dump = has_dump or any(m in window for m in ENV_DUMP_BYTES)
+                        tail = window[-ENV_DUMP_OVERLAP:]
+            if has_dump:
+                _mask_csv_dumps(tmp)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
     if not bytes_written and ct.startswith("text/csv"):
         # Graylog sends no header when nothing matched: spell the proven zero out.
         tmp.write_text(params["fields"] + "\n")
@@ -2024,8 +2068,8 @@ def _convert_csv_to_target(
     NEVER raises on conversion failure for parquet — fallback to CSV is silent-but-warned.
 
     Uses ``shutil.move`` (not ``Path.replace``) because ``tempfile.gettempdir()`` and the
-    workspace upload dir live on different filesystems on Fly (`/tmp` is memfs, the Fly
-    volume is mounted at ``/zeroclaw-data``); ``Path.replace`` raises
+    workspace upload dir live on different filesystems on Fly (`/tmp` is on the root disk,
+    the Fly volume is mounted at ``/zeroclaw-data``); ``Path.replace`` raises
     ``OSError: [Errno 18] Invalid cross-device link`` in that scenario.
     """
     if fmt == "csv":
@@ -2114,7 +2158,7 @@ async def tool_search_to_file(
     streams: str | None = None,
     max_rows: int = 100_000,
     format: str = "csv",
-    timeout_secs: int = EXPORT_DEFAULT_TIMEOUT_S,
+    timeout_secs: int = EXPORT_DEFAULT_TIMEOUT_S - 10,  # answer before the client quits
     preview: bool = True,
     _user_id: int | str | None = None,
 ) -> str:
@@ -2189,18 +2233,19 @@ async def tool_search_to_file(
         return json.dumps(
             {"error": "graylog_session_expired", "tool": "search_to_file"}
         )
-    except (asyncio.TimeoutError, OSError) as e:
+    except (asyncio.TimeoutError, httpx.TimeoutException, OSError) as e:
+        error = str(e) or "export timeout"
         _audit_tool(
             "search_to_file",
             started,
             status="error",
-            error_code=str(e),
+            error_code=error,
             query=query,
             range=range,
             max_rows=capped_rows,
             user_id=_user_id,
         )
-        return json.dumps({"error": str(e), "tool": "search_to_file"})
+        return json.dumps({"error": error, "tool": "search_to_file"})
 
     try:
         actual_path, fallback_warning = _convert_csv_to_target(
@@ -2491,9 +2536,15 @@ def _build_tools_list_response() -> dict[str, Any]:
     return {"tools": tools_list}
 
 
+# Graylog is shared: one export and at most two other calls at a time.
+_EXPORT_LOCK = threading.Lock()
+_CALL_SLOTS = threading.Semaphore(2)
+
+
 def _dispatch_tool_sync(name: str, args: dict) -> str:
     fn, _schema, _desc = TOOLS[name]
-    return asyncio.run(fn(**args))
+    with _EXPORT_LOCK if name == "search_to_file" else _CALL_SLOTS:
+        return asyncio.run(fn(**args))
 
 
 # MCP protocol version we support (matches what zeroclaw-tools client sends)
@@ -2611,11 +2662,16 @@ class MCPHandler(BaseHTTPRequestHandler):
 def create_http_server(port: int = DEFAULT_PORT) -> HTTPServer:
     """Create (but don't start) HTTP server. Used by tests + main()."""
     GRAYLOG_STATE_DIR.mkdir(parents=True, exist_ok=True)
-    return HTTPServer(("0.0.0.0", port), MCPHandler)
+    return ThreadingHTTPServer(("0.0.0.0", port), MCPHandler)
 
 
 def main() -> None:
     server = create_http_server(DEFAULT_PORT)
+    # A killed export leaves up to 500 MB that nothing else removes. After the bind:
+    # a second copy must fail before it touches the files of a running one.
+    for leftover in Path(tempfile.gettempdir()).glob("graylog_export_*"):
+        with contextlib.suppress(OSError):  # cleanup must not stop the start
+            leftover.unlink()
     print(f"[mcp_graylog] listening on http://0.0.0.0:{server.server_address[1]}")
 
     ms_session = get_ms_session()
