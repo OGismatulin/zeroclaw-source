@@ -9,7 +9,7 @@ window for an active user.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass, field, fields, replace
@@ -1984,6 +1984,24 @@ def _novelty_key(channel, channel_ref, kind, subject, error) -> tuple:
     return (channel, channel_ref, kind, subject, _signature(str(error or "")))
 
 
+def _with_skill(key: tuple, at: int, keys: Iterable[tuple]) -> list[tuple]:
+    """Keys equal to `key` except that their subject also names a skill."""
+    tail = f"/{key[at]}"
+    return [k for k in keys if k[:at] == key[:at] and k[at + 1:] == key[at + 1:]
+            and str(k[at]).endswith(tail)]
+
+
+def _is_known(key: tuple, history: set[tuple]) -> bool:
+    if key in history:
+        return True
+    if key[2] != "tool_failure" or not key[3]:
+        return False
+    tool = key[3].rsplit("/", 1)[-1]
+    if tool != key[3]:  # the skill is known today, earlier it may not have been read
+        return (*key[:3], tool, key[4]) in history
+    return bool(_with_skill(key, 3, history))
+
+
 def _history_keys(
     data_root: Path, start_utc: datetime, tz: ZoneInfo, skip: frozenset[str] = frozenset(),
 ) -> tuple[set[tuple], int]:
@@ -2438,6 +2456,12 @@ def _build_groups(
         )
         buckets.setdefault(key, []).append((ts, row))
 
+    # The skill is read once per session, so later turns repeat the failure without it.
+    for key in [k for k in buckets if k[3] == "tool_failure" and k[4]]:
+        homes = _with_skill(key, 4, buckets)
+        if len(homes) == 1:
+            buckets[homes[0]] += buckets.pop(key)
+
     groups: list[Group] = []
     for (user, channel, channel_ref, kind, subject, agent_alias, _sig), members in buckets.items():
         members.sort(key=lambda item: item[0])
@@ -2542,7 +2566,8 @@ def build_digest(
     history, history_days = _history_keys(data_root, start_utc, tz, skip)
     if history_days == HISTORY_DAYS:
         groups = [
-            replace(g, new=_novelty_key(g.channel, g.channel_ref, g.kind, g.subject, g.error) not in history)
+            replace(g, new=not _is_known(
+                _novelty_key(g.channel, g.channel_ref, g.kind, g.subject, g.error), history))
             for g in groups
         ]
 
