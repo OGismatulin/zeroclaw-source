@@ -1666,6 +1666,9 @@ mod tests {
         }
         if strategy == CleaningStrategy::Gemini {
             expected["allOf"] = json!([{}, {}]);
+            for index in 0..2 {
+                expected["anyOf"][index]["type"] = json!("object");
+            }
             expected["anyOf"][0]["properties"]["target_alias"] = json!({"type": "string"});
             expected["anyOf"][1]["properties"]["target"] = json!({"type": "string"});
         }
@@ -1843,7 +1846,14 @@ mod tests {
         ];
         for strategy in ALL_STRATEGIES {
             for schema in &schemas {
-                assert_eq!(SchemaCleanr::clean(schema.clone(), strategy), *schema);
+                // Gemini takes neither the untyped branch nor its `required`.
+                let expected = if strategy == CleaningStrategy::Gemini && schema["type"] == "object"
+                {
+                    json!({"type": "object"})
+                } else {
+                    schema.clone()
+                };
+                assert_eq!(SchemaCleanr::clean(schema.clone(), strategy), expected);
             }
         }
     }
@@ -1906,6 +1916,58 @@ mod tests {
 
         assert_eq!(cleaned["not"]["type"], "integer");
         assert!(cleaned["not"].get("minimum").is_none());
+    }
+
+    #[test]
+    fn test_gemini_sends_only_schema_keys_in_a_shape_its_api_accepts() {
+        // The live API answers 400 to `schema` and 200 to `expected`.
+        let schema = json!({
+            "type": "object",
+            "x-vendor-hint": "any",
+            "properties": {
+                "x-vendor-hint": {"type": "string", "x-vendor-hint": 1},
+                "payload": {"type": "object", "default": {"x-kept": 1, "type": "data"}},
+                "filter": {"properties": {"a": {"type": "string"}}, "required": ["a", "ghost"]},
+                "label": {"type": "string", "required": ["a"], "properties": {"a": {}}}
+            },
+            "required": ["payload"],
+            "anyOf": [{"required": ["payload"]}, {"required": ["filter"]}]
+        });
+        let expected = json!({
+            "type": "object",
+            "properties": {
+                "x-vendor-hint": {"type": "string"},
+                "payload": {"type": "object", "default": {"x-kept": 1, "type": "data"}},
+                "filter": {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
+                "label": {"type": "string"}
+            },
+            "required": ["payload"],
+            "anyOf": [{"type": "object"}, {"type": "object"}]
+        });
+        assert!(SchemaCleanr::needs_cleaning(
+            &schema,
+            CleaningStrategy::Gemini
+        ));
+        assert_eq!(SchemaCleanr::clean_for_gemini(schema.clone()), expected);
+        assert_eq!(SchemaCleanr::clean_for_gemini(expected.clone()), expected);
+        assert_eq!(SchemaCleanr::clean_for_openai(schema.clone()), schema);
+    }
+
+    /// A shape rewrite on its own, with every key allowed, must be flagged too.
+    #[test]
+    fn test_needs_cleaning_flags_gemini_object_shape() {
+        for schema in [
+            json!({"properties": {"a": {"type": "string"}}}),
+            json!({"type": "object", "properties": {}, "required": ["ghost"]}),
+            json!({"type": "string", "required": ["a"]}),
+        ] {
+            assert!(
+                SchemaCleanr::needs_cleaning(&schema, CleaningStrategy::Gemini),
+                "{schema}"
+            );
+            assert_ne!(SchemaCleanr::clean_for_gemini(schema.clone()), schema);
+            assert_eq!(SchemaCleanr::clean_for_openai(schema.clone()), schema);
+        }
     }
 
     #[test]
