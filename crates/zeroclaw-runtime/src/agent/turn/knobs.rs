@@ -35,6 +35,10 @@ pub struct LoopKnobs {
     /// `SteeringPending` instead of draining, so the message reaches
     /// the model at the next step rather than after the final answer.
     pub yield_to_steering: bool,
+    /// Refuse a request locally when its token estimate exceeds the model
+    /// window. Off for delegates: they compact on provider-reported usage, and
+    /// the raw estimate can be several times higher than that.
+    pub enforce_local_context_window: bool,
 }
 
 impl Default for LoopKnobs {
@@ -46,6 +50,7 @@ impl Default for LoopKnobs {
             draft_reasoning: StreamReasoningMode::Status,
             provider_attempt_allowlist: None,
             yield_to_steering: false,
+            enforce_local_context_window: true,
         }
     }
 }

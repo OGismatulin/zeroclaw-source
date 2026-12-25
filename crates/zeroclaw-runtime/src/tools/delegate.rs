@@ -6568,7 +6568,10 @@ impl DelegateTool {
             tx
         });
         let pacing = zeroclaw_config::schema::PacingConfig::default();
-        let loop_knobs = LoopKnobs::default();
+        let loop_knobs = LoopKnobs {
+            enforce_local_context_window: false,
+            ..LoopKnobs::default()
+        };
         let execution_tree_budget = Self::execution_tree_budget_for_agentic_loop(
             target_mode,
             ExecutionTreeBudget::current(),

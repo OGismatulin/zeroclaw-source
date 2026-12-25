@@ -349,6 +349,108 @@ async fn delegate_work_deadline_returns_structured_report() {
     );
 }
 
+fn small_window_profile(agentic_timeout_secs: Option<u64>) -> RuntimeProfileConfig {
+    let mut profile = RuntimeProfileConfig {
+        agentic: true,
+        max_tool_iterations: 200,
+        agentic_timeout_secs,
+        max_context_tokens: Some(1_048_576),
+        max_tool_result_chars: Some(200_000),
+        ..Default::default()
+    };
+    profile.context_compression = zeroclaw_config::scattered_types::ContextCompressionConfig {
+        enabled: true,
+        threshold_ratio: 0.70,
+        tool_result_retrim_chars: 0,
+        model_windows: HashMap::from([("gpt-6-luna".to_string(), 10_000)]),
+        ..Default::default()
+    };
+    profile
+}
+
+#[tokio::test]
+async fn delegate_raw_estimate_over_window_still_dispatches() {
+    let (tool, agent_cfg) = compaction_test_delegate(
+        small_window_profile(None),
+        vec![Arc::new(LargeOutputTestTool {
+            payload_bytes: 20_000,
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            advance_virtual_time: None,
+        })],
+    );
+    let captured = Arc::new(std::sync::Mutex::new(Vec::<CapturedChatRequest>::new()));
+    let provider = CapturingCompactionModelProvider {
+        requests: Arc::clone(&captured),
+        reported_tokens_per_call: Arc::new(|_| Some(10)),
+        tool_rounds: 4,
+        emit_structured_final: false,
+    };
+
+    let result = tool
+        .execute_agentic(
+            "agentic",
+            &agent_cfg,
+            "openai.codex_luna",
+            "gpt-6-luna",
+            &provider,
+            "Collect the facts and report.",
+            Some(0.2),
+        )
+        .await
+        .unwrap();
+
+    assert!(result.success, "error={:?}", result.error);
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 5);
+    assert!(
+        reqs[4]
+            .messages
+            .iter()
+            .any(|m| m.content.contains("marker=FACT_1 ") && m.content.len() >= 20_000),
+        "the first tool result must reach the last request untrimmed"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn delegate_deadline_report_survives_raw_estimate_over_window() {
+    let tool_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tool, agent_cfg) = compaction_test_delegate(
+        small_window_profile(Some(4800)),
+        vec![Arc::new(LargeOutputTestTool {
+            payload_bytes: 20_000,
+            calls: Arc::clone(&tool_calls),
+            advance_virtual_time: Some(Duration::from_secs(900)),
+        })],
+    );
+    let captured = Arc::new(std::sync::Mutex::new(Vec::<CapturedChatRequest>::new()));
+    let provider = CapturingCompactionModelProvider {
+        requests: Arc::clone(&captured),
+        reported_tokens_per_call: Arc::new(|_| Some(10)),
+        tool_rounds: 200,
+        emit_structured_final: true,
+    };
+
+    let result = tool
+        .execute_agentic(
+            "agentic",
+            &agent_cfg,
+            "openai.codex_luna",
+            "gpt-6-luna",
+            &provider,
+            "Analyze DV-1 and return fenced JSON with report_markdown, evidence, open_questions.",
+            Some(0.2),
+        )
+        .await
+        .unwrap();
+
+    assert!(result.success, "error={:?}", result.error);
+    assert_eq!(tool_calls.load(std::sync::atomic::Ordering::SeqCst), 5);
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.last().expect("final request captured").tools_len, None);
+    let out = result.output.into_string();
+    assert!(out.contains("report_markdown"), "got: {out}");
+}
+
 #[test]
 fn delegate_calibration_accounts_for_schemas_new_payload_and_model_switch() {
     use crate::agent::turn::delegate_control::{DelegateRunControl, RequestPopulationSnapshot};
