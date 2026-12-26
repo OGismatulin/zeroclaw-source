@@ -50,7 +50,6 @@ DEFAULT_TOTAL_BUDGET_SECS = 60.0
 DEFAULT_CADENCE_SECS = 15.0
 STALE_FLOOR_SECS = 45.0
 MAX_REPORT_CHARS = 3500
-MAX_ERROR_ROWS = 12
 
 RECEIPT_KINDS = ("report", "unavailable_notice", "attachment")
 RECEIPT_STATES = ("pending", "sending", "accepted", "failed", "unknown")
@@ -589,7 +588,7 @@ def collect_report(client: MetricsClient, window: Window) -> ReportData:
         completeness=completeness,
         webhook_requests=_scalar(requests),
         webhook_errors=_scalar(errors),
-        webhook_by_code=rows[:MAX_ERROR_ROWS],
+        webhook_by_code=rows,
         upload_errors=_scalar(uploads),
         gateway_native_errors=_scalar(native),
         daemon_restarts=_scalar(restarts),
@@ -603,24 +602,6 @@ def _ru_number(value: float | None) -> str:
     if abs(value - rounded) < 0.05:
         return str(int(rounded))
     return f"{value:.1f}".replace(".", ",")
-
-
-def _state_icon(state: str) -> str:
-    return {COMPLETE: "✅", INCOMPLETE: "⚠️", "частичное": "⚠️"}.get(state, "🚫")
-
-
-#: HTTP/native use "неполное"; the incidents digest uses "частичное" — both
-#: rank as the same middle tier. The label shown is whichever raw state is
-#: worst, never renamed, so it stays traceable to its source axis.
-_STATE_RANK = {COMPLETE: 0, "частичное": 1, INCOMPLETE: 1, NO_DATA: 2}
-
-
-def _overall_state(data: ReportData) -> str:
-    digest_state = data.digest.state if data.digest is not None else NO_DATA
-    return max(
-        (data.completeness.http, data.completeness.native, digest_state),
-        key=lambda state: _STATE_RANK.get(state, 2),
-    )
 
 
 def _ru_count(n: int, one: str, few: str, many: str) -> str:
@@ -640,124 +621,105 @@ def _ru_count(n: int, one: str, few: str, many: str) -> str:
 
 
 _SKIP_LOGGED: set[dt.date] = set()
-_SUMMARY_CHANNEL_LABELS = {"chat": "чат", "cron": "cron", "jira": "jira", "delegate": "делегаты"}
+
+_HTTP_REASONS = {
+    "previous_turn_stuck": "предыдущий ответ ещё не закончился",
+    "manager_internal_error": "внутренняя ошибка менеджера",
+    "provider_request_rejected": "провайдер модели отклонил запрос",
+    "provider_timeout": "модель не ответила вовремя",
+    "provider_unavailable": "провайдер модели недоступен",
+    "provider_auth_failed": "провайдер отклонил ключ",
+    "daemon_start_failed": "процесс агента не запустился",
+    "invalid_request": "неверный запрос",
+}
+_COUNTERS = {
+    "webhook_requests": "Всего обращений",
+    "webhook_errors": "Отклонённые обращения",
+    "upload_errors": "Ошибки загрузки файлов",
+    "gateway_native_errors": "Ошибки внутреннего шлюза",
+    "daemon_restarts": "Перезапуски процессов агентов",
+}
 
 
-def _channel_breakdown(digest: object) -> str:
-    if zeroclaw_incidents is None:
-        return ""
-    return " · ".join(
-        f"{_SUMMARY_CHANNEL_LABELS.get(channel, channel)} {digest.by_channel.get(channel, 0)}"
-        for channel in zeroclaw_incidents.SECTION_ORDER
-    )
+def _positive(measurement: Measurement) -> bool:
+    return measurement.measured and measurement.value > 0
 
 
-def _novelty_part(digest: object) -> str | None:
-    counters = getattr(digest, "counters", None) or {}
-    days = counters.get("history_days")
-    if zeroclaw_incidents is None or not isinstance(days, int):
-        return None
-    if days >= zeroclaw_incidents.HISTORY_DAYS:
-        new = sum(1 for g in digest.groups if getattr(g, "new", False))
-        return f"🆕 {new}" if new else None
-    return f"новизна не оценена (история {days} из {zeroclaw_incidents.HISTORY_DAYS} дн.)"
-
-
-def _side_lines(data: ReportData) -> list[str]:
-    counters = getattr(data.digest, "counters", None) or {}
-    lines = []
-    recovered = counters.get("recovered_episodes") or 0
-    if recovered:
-        lines.append(
-            "**Восстановлено:** "
-            + _ru_count(recovered, "эпизод", "эпизода", "эпизодов")
-            + " провайдера"
-        )
-    tests = counters.get("test_users") or {}
-    if tests:
-        lines.append(
-            "**Тестовые воркспейсы:** "
-            + " · ".join(
-                f"{u} {n}" for u, n in sorted(tests.items(), key=lambda i: -i[1])
-            )
-        )
-    return lines
-
-
-def _spaced(lines: list[str]) -> list[str]:
-    return [part for line in lines for part in ("", line)] + ([""] if lines else [])
+def _failures(count: int) -> str:
+    return _ru_count(count, "сбой", "сбоя", "сбоев")
 
 
 def _summary_line(data: ReportData) -> str:
-    """The one honesty-bearing line: never a confident total over "нет данных"."""
     digest = data.digest
-    state = _overall_state(data)
-    icon = _state_icon(state)
-    if digest is None or digest.state == NO_DATA:
-        return f"**Итог:** количество отказов не подтверждено · {icon} наблюдение {state}"
-    parts = [
-        _ru_count(digest.total, "отказ", "отказа", "отказов"),
-        _ru_count(len(digest.groups), "сигнатура", "сигнатуры", "сигнатур"),
-    ]
-    novelty = _novelty_part(digest)
-    if novelty:
-        parts.append(novelty)
-    channels = _channel_breakdown(digest)
-    if channels:
-        parts.append(channels)
-    parts.append(f"{icon} наблюдение {state}")
-    return "**Итог:** " + " · ".join(parts)
-
-
-def _http_line(data: ReportData) -> str:
-    requests = data.webhook_requests
-    errors = data.webhook_errors
-    if requests.measured and requests.value == 0:
-        traffic = "запросов `/webhook` не было"
-    else:
-        traffic = f"{requests.render()} запросов `/webhook`, {errors.render()} неуспешных"
-    return f"**HTTP:** {traffic} · {data.daemon_restarts.render()} рестартов daemon"
-
-
-def _http_code_line(data: ReportData) -> str | None:
-    """HTTP `error_code`/`component` breakdown, only when it is non-empty.
-
-    v1 always printed a "Причины" section, even a placeholder one when there
-    was nothing to show. v2 hands that role to the incident sections below —
-    this line survives only for the HTTP-specific codes, and only when there
-    is something nonzero to report (spec §2).
-    """
-    if not data.webhook_by_code:
-        return None
-    codes = " · ".join(
-        f"{code} ≈{_ru_number(amount)} `{component}`"
-        for code, component, amount in data.webhook_by_code
-    )
-    return f"**HTTP-коды:** {codes}"
-
-
-def _http_extra_line(data: ReportData) -> str | None:
-    """`/upload` errors and native gateway failures — printed only when
-    non-zero or unmeasured.
-
-    Neither has any representation in the incidents digest (they are not
-    runtime-trace incidents, so the incidents module can never surface
-    them) — dropping them silently, as v2's one-line HTTP shape did at
-    first, would fetch a real spike and show nobody. Same conditional
-    pattern as `_http_code_line`: a proven zero stays folded away.
-    """
-    upload = data.upload_errors
-    native = data.gateway_native_errors
-    show_upload = not upload.measured or (upload.value or 0) != 0
-    show_native = not native.measured or (native.value or 0) != 0
-    if not show_upload and not show_native:
-        return None
     parts = []
-    if show_upload:
-        parts.append(f"`/upload` {upload.render()}")
-    if show_native:
-        parts.append(f"native gateway {native.render()}")
-    return "**HTTP-доп:** " + " · ".join(parts)
+    if digest is None or digest.state == NO_DATA:
+        parts.append("Журнал сбоев: нет данных")
+    if digest and digest.groups and zeroclaw_incidents:
+        cards, unknown, minor = zeroclaw_incidents.report_groups(digest.groups)
+        if cards:
+            problems = _ru_count(len(cards), "проблема", "проблемы", "проблем")
+            failures = _failures(sum(g.count for card in cards for g in card))
+            parts.append(f"**Требуют внимания: {problems} ({failures})**")
+        if unknown:
+            parts.append("исход неизвестен: " + _failures(sum(g.count for g in unknown)))
+        if minor:
+            parts.append("мелкие, работа завершена: " + _failures(sum(g.count for job in minor for g in job)))
+    elif not parts:
+        if digest.state != COMPLETE:
+            parts.append("⚠️ Сбоев не видно, но журнал неполный")
+        elif (
+            any(not getattr(data, key).measured for key in _COUNTERS)
+            or _positive(data.webhook_errors)
+            or _positive(data.upload_errors)
+            or _positive(data.gateway_native_errors)
+            or data.webhook_by_code
+            or data.completeness.http != COMPLETE
+            or data.completeness.native != COMPLETE
+        ):
+            parts.append("В журнале сбоев нет")
+        else:
+            parts.append("✅ Сбоев не найдено")
+    if _positive(data.webhook_errors):
+        number = _ru_number(data.webhook_errors.value)
+        requests = (_ru_count(int(number), "обращение", "обращения", "обращений")
+                    if number.isdigit() else f"{number} обращения")
+        parts.append(f"отклонено: ≈{requests}")
+    return " · ".join(parts)
+
+
+def _message_value(value: str, *, code: bool = False) -> str:
+    if zeroclaw_incidents is not None:
+        return zeroclaw_incidents.message_value(value, code=code)
+    return "модуль инцидентов недоступен" if not code else "unknown"
+
+
+def _http_details(data: ReportData) -> str:
+    blocks = []
+    if _positive(data.webhook_errors):
+        total = data.webhook_requests
+        text = f"Отклонённые обращения к агенту: {data.webhook_errors.render()}"
+        if _positive(total):
+            text += f" из {total.render()}"
+        elif not total.measured:
+            text += f", всего: {UNMEASURED}"
+        blocks.append(text + ". Кого это затронуло, отчёт не видит.")
+    codes = [row for row in data.webhook_by_code if row[2] > 0]
+    if codes:
+        lines = ["<details><summary>Почему отклонены</summary>", ""]
+        for code, _, value in codes[:5]:
+            reason = _HTTP_REASONS.get(code)
+            label = f"`{_message_value(code, code=True)}`"
+            if reason:
+                label = f"{reason} · {label}"
+            lines.append(f"- ≈{_ru_number(value)} · {label}")
+        if len(codes) > 5:
+            lines.append(f"- и ещё {len(codes) - 5}")
+        blocks.append("\n".join([*lines, "", "</details>"]))
+    for key in ("upload_errors", "gateway_native_errors"):
+        measurement = getattr(data, key)
+        if _positive(measurement):
+            blocks.append(f"{_COUNTERS[key]}: {measurement.render()}")
+    return "\n\n".join(blocks)
 
 
 _SLOT_REASON_RE = re.compile(r"^слот (?:(?P<inst>[^/\s]+)/)?(?P<num>\d+): (?P<text>.+)$")
@@ -806,80 +768,93 @@ def _collapse_slot_reasons(reasons: list[str]) -> list[str]:
     return out
 
 
-def _gap_lines(data: ReportData) -> list[str]:
-    """Up to 5 completeness reasons across all three axes, with a `+N ещё`.
+def _plain_reason(reason: str) -> str:
+    if "daemon перезапускался" in reason:
+        return "Процессы агентов перезапускались, часть показаний потеряна."
+    if "Manager перезапускался" in reason:
+        return "Менеджер перезапускался, часть показаний потеряна."
+    if reason.startswith("снимок инцидентов не вёлся"):
+        return "Журнал сбоев не пополнялся " + reason.rsplit(" ", 1)[-1]
+    if reason.startswith("снимок инцидентов за сутки отсутствует"):
+        return "За сутки нет записей о проверке журнала."
+    if reason.startswith("развёртка сообщила"):
+        return "При сборе журнала произошла ошибка."
+    if reason.startswith("развёртка не нашла"):
+        return "Не удалось найти рабочие пространства."
+    if reason.startswith("пропуск samples"):
+        return reason.replace("пропуск samples", "Перерыв в измерениях")
+    if "exporter" in reason:
+        return "Для проверки непрерывности наблюдения не хватает показаний."
+    if "наблюдение daemon прерывалось" in reason or "устаревший снимок daemon" in reason:
+        return "Показания процессов агентов поступали с перебоями."
+    if "нет времени старта" in reason or "нет отметки старта" in reason:
+        return "Время запуска неизвестно, сброс счётчиков проверить нельзя."
+    if "нет данных о зарегистрированных daemon" in reason:
+        return "Не удалось проверить список процессов агентов."
+    return reason
 
-    Never a silent drop: every axis's reasons feed one shared, deduplicated
-    list, exactly the discipline the old two-line "Наблюдение" block had.
-    """
-    reasons = list(data.completeness.reasons)
+
+def _coverage(data: ReportData) -> str:
     digest = data.digest
-    if digest is not None:
-        for reason in digest.reasons:
-            if reason not in reasons:
-                reasons.append(reason)
-    elif not reasons:
-        reasons.append("снимок инцидентов недоступен — раздел по каналам не построен")
-    if not reasons:
-        return []
-    reasons = _collapse_slot_reasons(reasons)
-    shown = reasons[:5]
-    lines = ["", "**Пробелы в наблюдении**"]
-    lines.extend(f"- {reason}" for reason in shown)
-    extra = len(reasons) - len(shown)
-    if extra:
-        lines.append(f"- +{extra} ещё")
-    return lines
+    state = digest.state if digest else NO_DATA
+    journal = {COMPLETE: "за сутки полный", "частичное": "за сутки неполный"}.get(state, "— нет данных")
+    states = (data.completeness.http, data.completeness.native)
+    metrics = ("нет данных" if states == (NO_DATA, NO_DATA) else
+               "наблюдение полное" if states == (COMPLETE, COMPLETE) else "данные неполные")
+    lines = ["<details><summary>Насколько полны данные</summary>", "",
+             f"- Журнал сбоев {journal}.", f"- Счётчики Prometheus: {metrics}."]
+    for key, label in _COUNTERS.items():
+        measurement = getattr(data, key)
+        if not measurement.measured:
+            lines.append(f"- {label}: {UNMEASURED}.")
+        elif _positive(measurement) and (key == "daemon_restarts" or
+                                       (key == "webhook_requests" and not _positive(data.webhook_errors))):
+            lines.append(f"- {label}: {measurement.render()}.")
+    reasons = list(data.completeness.reasons)
+    if digest:
+        reasons.extend(digest.reasons)
+    reasons = list(dict.fromkeys(_plain_reason(r) for r in _collapse_slot_reasons(reasons)))
+    lines.extend(f"- {_message_value(reason)}" for reason in reasons[:5])
+    if len(reasons) > 5:
+        lines.append(f"- и ещё {len(reasons) - 5}")
+    if digest:
+        counts = digest.counters
+        if recovered := counts.get("recovered_episodes"):
+            lines.append(f"- Обрывы связи с моделью, которые восстановились сами: {recovered}.")
+        if tests := sum(counts.get("test_users", {}).values()):
+            lines.append(f"- Сбои тестовых пользователей не учтены: {tests}.")
+        if digest.gate_count:
+            lines.append(f"- Ожидаемые отказы не учтены: {digest.gate_count}.")
+        days = counts.get("history_days")
+        if days is not None and zeroclaw_incidents and days < zeroclaw_incidents.HISTORY_DAYS:
+            lines.append(f"- новизна не оценена (история {days} из {zeroclaw_incidents.HISTORY_DAYS} дн.)")
+    return "\n".join([*lines, "", "</details>"])
 
 
 def _render_report_parts(data: ReportData) -> tuple[str, int]:
     window = data.window
     start_local = window.start_utc.astimezone(ZoneInfo(window.timezone))
-    head_lines = [
-        f"# 🛡 ZeroClaw — ошибки за {start_local:%d.%m}",
-        "",
-        _summary_line(data),
-        *_spaced(_side_lines(data)),
-    ]
-    if not _side_lines(data):
-        head_lines.append("")
-    head_lines.append(_http_line(data))
-    http_codes = _http_code_line(data)
-    if http_codes is not None:
-        head_lines.extend(["", http_codes])
-    http_extra = _http_extra_line(data)
-    if http_extra is not None:
-        head_lines.extend(["", http_extra])
-    gap_lines = _gap_lines(data)
-    footer_lines = [
-        "",
-        "> Доставка ответа пользователю и bot-local ошибки: не измеряются",
-    ]
-    # The budget for the channel sections is everything NOT already spent on
-    # the head/gaps/footer, so the total is bounded by construction — no
-    # blind `text[:MAX_REPORT_CHARS]` slice at the end.
-    skeleton = "\n".join(head_lines + gap_lines + footer_lines)
-    budget = max(MAX_REPORT_CHARS - len(skeleton) - 1, 0)
-
-    digest = data.digest
-    if digest is not None and zeroclaw_incidents is not None:
-        section_lines, dropped = zeroclaw_incidents.render_sections(
-            digest, budget=budget, timezone_name=window.timezone
+    head = f"# 🛡 ZeroClaw — ошибки за {start_local:%d.%m}\n\n{_summary_line(data)}"
+    footer = (_coverage(data) + "\n\n> Отчёт не показывает, дошло ли сообщение до Telegram "
+              "и были ли ошибки на стороне бота.")
+    http = _http_details(data)
+    if data.digest is not None and zeroclaw_incidents is not None:
+        lines, dropped = zeroclaw_incidents.render_sections(
+            data.digest, budget=MAX_REPORT_CHARS - len(head) - len(footer) - 3,
+            timezone_name=window.timezone, http=http,
         )
+        if lines:
+            head += "\n" + "\n".join(lines)
     else:
-        section_lines, dropped = [], 0
-
-    lines = head_lines + section_lines + gap_lines + footer_lines
-    return "\n".join(lines), dropped
+        dropped = 0
+        if http:
+            head += "\n\n### ❔ Исход неизвестен\n\n" + http
+    return f"{head}\n\n{footer}", dropped
 
 
 def render_report(data: ReportData) -> str:
-    """Rich Markdown for the bot's `/zeroclaw/notify`.
-
-    Only constructs that survive BOTH delivery paths are used: the rich one and
-    the markdown→HTML fallback the bot falls back to when rich messages are off.
-    That fallback knows headings, bullets, bold, blockquote and inline code —
-    tables and `<details>` reach the reader as raw pipes and literal tags.
+    """Бот включает Rich Markdown через RICH_MESSAGES_ENABLED = "true" в fly.toml.
+    При отказе Telegram запасной путь показывает теги <details> буквально.
     """
     text, _dropped = _render_report_parts(data)
     return text
