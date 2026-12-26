@@ -424,6 +424,9 @@ def _last_segment(command: str) -> str:
     return command[start:]
 
 
+_EXIT_STATUS_RE = re.compile(r"^exit status (\d+)(?::\s*|$)")
+
+
 def _is_grep_no_match(command: object, output: object, error: object) -> bool:
     if not isinstance(command, str):
         return False
@@ -435,7 +438,9 @@ def _is_grep_no_match(command: object, output: object, error: object) -> bool:
     text = output.get("text") if isinstance(output, dict) else output
     if not isinstance(text, str) or text.strip():
         return False
-    return not str(error or "").strip()
+    message = str(error or "").strip()
+    status = _EXIT_STATUS_RE.match(message)
+    return not message or bool(status and status[1] == "1" and status.end() == len(message))
 
 
 def _offer_gate_reason(user: str, command: object, output: object, error: object) -> str | None:
@@ -451,7 +456,7 @@ def _offer_gate_reason(user: str, command: object, output: object, error: object
             or argv[1].removeprefix(workspace).removeprefix("./")
             != "skills/micromarket-db/scripts/micromarket_levels.py"):
         return None
-    lines = error.splitlines()
+    lines = _EXIT_STATUS_RE.sub("", error, count=1).splitlines()
     prefix = "RETRO_TOOL_OUTCOME "
     if len(lines) != 2 or not lines[1].startswith(prefix):
         return None
@@ -1943,6 +1948,74 @@ HINTS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
+_PRIVATE_NUMBER = re.compile(r"\+\d[\d ()\-]{7,}\d|\d{9,}")
+_NO_CAUSE = {"", "stdout:", "stderr:", "cron run error", "cron run degraded"}
+_KIND_REASONS = {
+    "delegate_wait": "агент запросил результат помощника раньше времени",
+    "delegate_missing": "агент запросил несуществующее задание помощника",
+    "delegate_failure": "помощник не выполнил задание",
+    "provider_failure": "модель не ответила",
+    "provider_retry": "модель не ответила",
+}
+
+
+def message_value(value: object, *, code: bool = False) -> str:
+    text = _PRIVATE_NUMBER.sub("…", str(value or "")).replace("`", "ʼ")
+    text = re.sub(r"\bNone\b", "—", " ".join(text.split()))[:160]
+    if code:
+        return text
+    escaped = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return re.sub(r"&[^;]*$", "", escaped[:160])
+
+
+def _name(value: object) -> str:
+    return _code(message_value(value, code=True)) if value else ""
+
+
+def _reason(group: Group) -> str:
+    error, kind = group.error or "", group.kind
+    if group.policy_reason or error.startswith("Command not allowed by security policy"):
+        return "команду запретили правила shell"
+    if "Traceback (most recent call last)" in error:
+        return "упал Python-скрипт"
+    if re.search(r"invalid_api_key|kind=auth|Insufficient balance", error):
+        return "провайдер отклонил ключ или закончился баланс"
+    if "kind=rate_limited" in error or (
+        kind in ("provider_failure", "provider_retry", "delegate_failure") and re.search(r"\b429\b", error)
+    ):
+        return "превышен лимит запросов к модели"
+    if match := re.search(r"Unknown skill '([^']+)'", error):
+        return f"в воркспейсе нет скилла {_name(match[1])}"
+    if kind == "mcp_failure" or "Failed to connect to MCP server" in error:
+        match = _MCP_CONNECT_RE.search(error)
+        return f"не подключился сервер инструментов {_name(match[1] if match else group.subject)}".rstrip()
+    if re.search(r"timed out|timeout", error, re.I):
+        return "не дождались ответа"
+    if "context window" in error or "context_floor_exceeds_budget" in error:
+        return "запрос не поместился в окно модели"
+    if re.search(r"Missing '.+' parameter", error):
+        return "агент вызвал инструмент без нужных параметров"
+    if kind in _KIND_REASONS:
+        return _KIND_REASONS[kind]
+    if kind == RESPONSE_DRIFT_KIND:
+        match = re.search(r"(\d+) из (\d+)", error)
+        return f"в ответе не хватает {message_value(match[0])} строк" if match else "ответ неполный"
+    match = re.search(r"MCP (?:server )?`?([\w.-]+)`? failed during tool call", error)
+    if match or ("MCP" in error and "returned isError" in error):
+        match = match or re.search(r"server `?([\w.-]+)", error)
+        server = match[1] if match else (group.subject or "").split("__")[0]
+        return f"инструмент {_name(server)} вернул ошибку" if server else "инструмент вернул ошибку"
+    if re.search(r"exit status \d+", error):
+        return "команда вернула код ошибки"
+    if error.strip() in _NO_CAUSE:
+        return "причина не записана"
+    if kind == "cron_degraded":
+        return "задача завершилась с неполным результатом"
+    if kind == "cron_failure":
+        return "запуск завершился с ошибкой"
+    return f"сбой инструмента {_name(group.subject)}" if group.subject else "внутренний сбой"
+
+
 def hint_for(error: str, error_kind: str | None) -> str | None:
     """First matching hint, or None. Never invent a cause."""
     haystack = f"{error} {error_kind or ''}"
@@ -2058,6 +2131,9 @@ class Group:
     input_path: str | None = None
     parent_tool: str | None = None
     new: bool = False
+    outcome: str = "unknown"
+    last_status: str | None = None
+    last_start: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2210,7 +2286,7 @@ def _completeness(
 
 _MERGE_FILL = (
     "parent_tool", "policy_reason", "task_ids", "input_path", "detail", "location",
-    "tool", "error", "channel_ref", "skill",
+    "tool", "error", "channel_ref", "skill", "turn_id",
 )
 _WAIT_KINDS = ("delegate_wait", "delegate_missing")
 
@@ -2399,6 +2475,101 @@ def _collapse_provider_episodes(
     return others + kept, recovered
 
 
+_FAILED_KINDS = {"cron_failure", "cron_degraded", "delegate_failure"}
+_CRON_OUTCOME = {"ok": "done", "error": "failed", "degraded": "failed"}
+_EPISODE_OUTCOME = {"answered": "done", "error": "failed", "empty": "failed", "no_final": "failed"}
+
+
+def _cron_runs(data_root: Path, wanted: set, now: datetime) -> dict:
+    runs: dict = {}
+    if not wanted:
+        return runs
+    try:
+        workspaces = volume_janitor.workspace_dirs(data_root)
+    except OSError:
+        return runs
+    for workspace in workspaces:
+        user = workspace.parent.name
+        refs = {ref for owner, ref in wanted if owner == user}
+        if not refs:
+            continue
+        con = _connect_ro(workspace / "cron" / "jobs.db")
+        if con is None:
+            continue
+        try:
+            rows = con.execute(
+                "SELECT r.job_id, j.name, r.started_at, r.finished_at, r.status, r.output"
+                " FROM cron_runs r LEFT JOIN cron_jobs j ON j.id = r.job_id"
+            )
+            for job_id, name, start, finish, status, output in rows:
+                matched = refs.intersection((str(job_id), name))
+                if not matched:
+                    continue
+                started, finished = _parse_ts(start), _parse_ts(finish)
+                if started is None or started > now:
+                    continue
+                if status == "ok" and name in CRON_DEGRADED_JOBS and _is_degraded_output(output):
+                    status = "degraded"
+                for ref in matched:
+                    runs.setdefault((user, ref), []).append((started, finished, status))
+        except sqlite3.Error:
+            for ref in refs:
+                runs.pop((user, ref), None)
+        finally:
+            con.close()
+    for history in runs.values():
+        history.sort(key=lambda run: run[0], reverse=True)
+    return runs
+
+
+def _episode_outcomes(data_root: Path, first, last, wanted: set) -> dict:
+    outcomes: dict = {}
+    if not wanted:
+        return outcomes
+    for offset in range(-1, (last - first).days + 2):
+        day = first + timedelta(days=offset)
+        try:
+            records = _json_lines(episodes_dir(data_root) / f"{day}.jsonl")
+        except (OSError, UnicodeError):
+            continue
+        for record in records:
+            if record.get("kind") != "episode":
+                continue
+            user, ident = str(record.get("user") or ""), str(record.get("id") or "")
+            while ident:
+                if (user, ident) in wanted:
+                    outcomes[user, ident] = _EPISODE_OUTCOME.get(str(record.get("outcome")), "unknown")
+                ident = ident.partition(":")[2]
+    return outcomes
+
+
+def _set_outcomes(data_root: Path, incidents: list, first, last, now: datetime) -> None:
+    runs = _cron_runs(data_root, {
+        (r.get("user"), r["channel_ref"]) for _, r in incidents
+        if r.get("channel") == "cron" and r.get("channel_ref")
+    }, now)
+    turns = _episode_outcomes(data_root, first, last, {
+        (r.get("user"), r["turn_id"]) for _, r in incidents if r.get("turn_id")
+    })
+    for ts, row in incidents:
+        history = []
+        if row.get("channel") == "cron":
+            history = runs.get((row.get("user"), row.get("channel_ref")), [])
+        if history:
+            started, finished, status = history[0]
+            row["last_start"] = started
+            row["last_status"] = status if finished is not None else None
+        if row.get("kind") in _FAILED_KINDS:
+            row["outcome"] = "failed"
+            continue
+        for started, finished, status in history:
+            if finished is not None and started <= ts <= finished:
+                row["outcome"] = _CRON_OUTCOME.get(status, "unknown")
+                break
+        else:
+            row["outcome"] = turns.get((row.get("user"), row.get("turn_id")), "unknown")
+
+
 def _source_status_counts(
     receipts: list[tuple[datetime, dict]], skip_users: frozenset[str] = frozenset()
 ) -> dict[str, int]:
@@ -2453,6 +2624,7 @@ def _build_groups(
         key = (
             row.get("user"), channel, row.get("channel_ref"), row.get("kind"),
             _subject(row), row.get("agent_alias"), _signature(str(row.get("error") or "")),
+            row.get("outcome", "unknown"),
         )
         buckets.setdefault(key, []).append((ts, row))
 
@@ -2463,7 +2635,7 @@ def _build_groups(
             buckets[homes[0]] += buckets.pop(key)
 
     groups: list[Group] = []
-    for (user, channel, channel_ref, kind, subject, agent_alias, _sig), members in buckets.items():
+    for (user, channel, channel_ref, kind, subject, agent_alias, _sig, outcome), members in buckets.items():
         members.sort(key=lambda item: item[0])
         _, sample = members[0]  # earliest member, for a deterministic sample
         error = str(sample.get("error") or "")
@@ -2475,7 +2647,8 @@ def _build_groups(
             gate=False, agent_alias=agent_alias, turn_id=sample.get("turn_id"),
             tool_call_id=sample.get("tool_call_id"), task_ids=sample.get("task_ids"),
             policy_reason=sample.get("policy_reason"), input_path=sample.get("input_path"),
-            parent_tool=sample.get("parent_tool"),
+            parent_tool=sample.get("parent_tool"), outcome=outcome,
+            last_status=sample.get("last_status"), last_start=sample.get("last_start"),
         ))
     groups.sort(key=lambda g: (-g.count, g.first_ts))
     partial = {
@@ -2549,7 +2722,8 @@ def build_digest(
             seen_ids.add(ident)
             incidents.append((ts, row))
 
-    observed_until = min(end_utc, now or datetime.now(timezone.utc))
+    now = now or datetime.now(timezone.utc)
+    observed_until = min(end_utc, now)
     state, reasons = _completeness(receipts, start_utc, observed_until, sweep_interval_secs, tz, skip_users=skip)
 
     raw_gate = sum(1 for _, row in incidents if row.get("gate"))
@@ -2559,6 +2733,8 @@ def build_digest(
     incidents = _merge_runtime_twins(incidents)
     incidents, recovered_keys = _collapse_provider_episodes(incidents, recoveries)
 
+    last_day = (end_utc - timedelta(microseconds=1)).astimezone(tz).date()
+    _set_outcomes(data_root, incidents, first, last_day, now)
     prod_rows = [p for p in incidents if p[1].get("user") not in skip]
     test_rows = [p for p in incidents if p[1].get("user") in skip]
     groups, by_channel, gate_count, part = _build_groups(prod_rows)
@@ -2715,14 +2891,6 @@ def _gates_line(digest: "Digest") -> str:
 
 CHANNEL_TITLES = {"chat": "Чат", "cron": "Cron", "jira": "Jira-разбор", "delegate": "Делегаты"}
 SECTION_ORDER = ("chat", "cron", "jira", "delegate")
-MAX_GROUPS_PER_SECTION = 3
-MAX_GROUPS_TOTAL = 10
-#: Spec §8 budgets four channel sections. Buckets are finer than channels
-#: (channel + cron job/jira alias + user), so this is the ceiling the ladder
-#: falls back to under pressure, not a cap applied to a message that fits.
-MAX_SECTIONS = 4
-MSG_ERROR_CHARS = 160
-MSG_DETAIL_CHARS = 120
 
 
 def _section_order_index(channel: str) -> int:
@@ -2768,121 +2936,199 @@ def _section_title(group: Group) -> str:
     return f"**{title}** · {group.user}"
 
 
-def _group_lines(
-    group: Group, *, with_sample: bool, with_hint: bool, tz: ZoneInfo
-) -> list[str]:
-    head = f"- {'🆕 ' if group.new else ''}**{group.kind} ×{group.count}** · {_span(group.first_ts, group.last_ts, tz)}"
-    if group.subject:
-        head += f" · {_code(group.subject)}"
-    lines = [head]
-    if with_sample and group.error:
-        lines.append("  " + _code(_clip(group.error, MSG_ERROR_CHARS)))
-        if group.detail:
-            lines.append("  " + _code(_clip(group.detail, MSG_DETAIL_CHARS)))
-    if with_hint and group.hint:
-        lines.append(f"  ↳ {group.hint}")
-    return lines
+def report_groups(groups: list[Group]) -> tuple[list[list[Group]], list[Group], list[list[Group]]]:
+    attention: dict[tuple, list[Group]] = {}
+    unknown = []
+    minor: dict[tuple, list[Group]] = {}
+    for group in groups:
+        key = (group.channel, group.channel_ref, group.user)
+        if group.kind in _FAILED_KINDS or group.kind == RESPONSE_DRIFT_KIND or group.outcome == "failed":
+            attention.setdefault(key, []).append(group)
+        elif group.outcome == "done":
+            minor.setdefault(key, []).append(group)
+        else:
+            unknown.append(group)
+    return (
+        sorted(attention.values(), key=_weight, reverse=True),
+        sorted(unknown, key=lambda g: -g.count),
+        sorted(minor.values(), key=_weight, reverse=True),
+    )
 
 
-def _sections_plural(n: int) -> str:
-    return "секции" if n % 10 == 1 and n % 100 != 11 else "секциях"
+def _weight(groups: list[Group]) -> int:
+    return sum(g.count for g in groups)
 
 
-def _allocate_rooms(keys_by_weight: list, buckets: dict, per_section: int) -> dict:
-    rooms = {key: 0 for key in keys_by_weight}
-    left = MAX_GROUPS_TOTAL
-    for level in range(1, per_section + 1):
-        for key in keys_by_weight:
-            if left == 0:
-                return rooms
-            if len(buckets[key]) >= level:
-                rooms[key] = level
-                left -= 1
-    return rooms
+def _label(group: Group) -> str:
+    if group.channel == "chat":
+        return "Чат"
+    title = {"cron": "Задача", "jira": "Роль Jira", "delegate": "Помощник"}.get(group.channel, "Канал")
+    return f"{title} {_name(group.channel_ref or group.agent_alias)}".rstrip()
+
+
+def _period(groups: list[Group], tz: ZoneInfo) -> str:
+    return _span(min(g.first_ts for g in groups), max(g.last_ts for g in groups), tz)
+
+
+def _status(groups: list[Group], tz: ZoneInfo) -> tuple[str, str]:
+    group = groups[0]
+    if group.channel != "cron":
+        if any(g.outcome == "failed" and g.kind != "delegate_failure" for g in groups):
+            return "🔴", "ход закончился без ответа"
+        if any(g.kind == RESPONSE_DRIFT_KIND for g in groups):
+            return "🟠", "агент сформировал неполный ответ"
+        return "🟠", "помощник не выполнил задание"
+    start = group.last_start
+    stamp = f" ({start.astimezone(tz):%d.%m в %H:%M})" if start else ""
+    if group.last_status == "error":
+        return "🔴", "последний запуск завершился ошибкой" + stamp
+    if group.last_status == "degraded":
+        return "🔴", "последний запуск завершился с неполным результатом" + stamp
+    if group.last_status == "ok" and start and all(
+        (last := _parse_ts(g.last_ts)) is not None and start > last for g in groups
+    ):
+        return "🟢", "падала, сейчас работает"
+    return "🟠", "текущее состояние неизвестно"
+
+
+def _card(groups: list[Group], title: str, tz: ZoneInfo, verbose: bool) -> str:
+    icon, status = _status(groups, tz)
+    marker = "🆕 " if any(g.new for g in groups) else ""
+    main = groups[0]
+    count = _weight(groups)
+    effect = _reason(main)
+    if all(g.kind == "cron_failure" for g in groups):
+        effect = "запуск завершился ошибкой" if count == 1 else f"запусков с ошибкой: {count}"
+    elif all(g.kind == "cron_degraded" for g in groups):
+        effect = f"запусков с неполным результатом: {count}"
+    elif count > 1:
+        effect += f" · всего сбоев: {count}"
+    blocks = [
+        f"### {icon} {marker}{title} — {status}",
+        f"=={_period(groups, tz)}== · {effect}",
+    ]
+    if icon == "🟢":
+        blocks.append(f"Последний запуск {main.last_start.astimezone(tz):%d.%m в %H:%M} завершён успешно.")
+    blocks.append("<details><summary>Причины и действия</summary>")
+    hints = []
+    for group in groups[:3]:
+        reason = _reason(group)
+        if group.kind == RESPONSE_DRIFT_KIND:
+            reason = "причина пропуска не установлена"
+            if group.detail:
+                reason += f" · пропущено: {message_value(group.detail)}"
+        if len(groups) == 1 and reason.startswith("причина "):
+            blocks.append(reason[0].upper() + reason[1:] + ".")
+        elif len(groups) == 1:
+            blocks.append(f"**Причина:** {reason}")
+        else:
+            blocks.append(f"**{_span(group.first_ts, group.last_ts, tz)}** · {group.count} · {reason}")
+        if not verbose:
+            continue
+        if (group.error and group.error.strip() not in _NO_CAUSE and not group.policy_reason
+                and group.kind != RESPONSE_DRIFT_KIND and "Command not allowed by security policy" not in group.error
+                and not (group.detail and group.detail in group.error and group.subject == "shell")):
+            blocks.append(f"```text\n{message_value(group.error, code=True)}\n```")
+        hint = group.hint
+        if group.kind == RESPONSE_DRIFT_KIND:
+            hint = "Открыть ход и сверить ответ с результатом скилла."
+        elif hint and "лимит провайдера" in hint and "превышен лимит" not in reason:
+            hint = None
+        if hint and hint not in hints:
+            hints.append(hint)
+    if len(groups) > 3:
+        blocks.append(f"+{len(groups) - 3} ещё")
+    if verbose and not hints and main.channel == "cron":
+        hints.append("Проверить журнал запусков задачи." if icon != "🟢"
+                     else "Если сбой повторится, проверить журнал запусков задачи.")
+    if hints:
+        blocks.append("**Что сделать**\n\n" + "\n".join(f"- {message_value(h)}" for h in hints))
+    blocks.append("</details>")
+    return "\n\n".join(blocks)
+
+
+def _minor(groups: list[Group], tz: ZoneInfo, reasons: bool) -> str:
+    text = f"**{_label(groups[0])}** · {_weight(groups)} · {_period(groups, tz)}"
+    if groups[0].channel == "chat":
+        text += " · агент сформировал ответ"
+    if reasons:
+        counts: Counter = Counter()
+        for group in groups:
+            counts[_reason(group)] += group.count
+        text += "\n\n" + "\n".join(f"- {n} · {reason}" for reason, n in counts.most_common())
+    return text
 
 
 def render_sections(
-    digest: Digest, *, budget: int, timezone_name: str = DEFAULT_TIMEZONE
+    digest: Digest, *, budget: int, timezone_name: str = DEFAULT_TIMEZONE,
+    http: str = "",
 ) -> tuple[list[str], int]:
-    """Render channel sections inside an explicit budget.
-
-    Degradation order: hints, then whole sections, then verbatim samples,
-    then groups. Sections are trimmed BEFORE samples on purpose — a bad day
-    reaches 84 buckets, and one header plus one `+N ещё` per bucket spends the
-    whole budget on bookkeeping and leaves no room for a single verbatim
-    sample, the "degenerated into a counter" outcome gate G3 exists to catch.
-    A message that already fits keeps every section: the cap is relief under
-    pressure, not a rule applied to a short day.
-
-    Dropping is never silent — every dropped group is counted, either in its
-    section's `+N ещё` line or in the trailing one for the dropped sections,
-    because a silently truncated report is how v1 lied.
-    """
+    """Shorten whole blocks only. Every omitted group owes one count in +N."""
     tz = ZoneInfo(timezone_name)
-    buckets: dict[tuple[str, str | None, str], list[Group]] = {}
-    for group in digest.groups:
-        buckets.setdefault((group.channel, group.channel_ref, group.user), []).append(group)
-    ordered_keys = sorted(buckets, key=lambda k: _section_order_index(k[0]))
-    # Which sections survive the cap is decided by weight, not by channel
-    # order: ordering alone would spend all four slots on `chat` and never
-    # show the cron job that actually broke. `sorted` is stable, so ties keep
-    # the digest's own (-count, first_ts) order and the choice is deterministic.
-    by_weight = sorted(
-        ordered_keys,
-        key=lambda k: (-sum(g.count for g in buckets[k]), _section_order_index(k[0])),
-    )
+    cards, unknown, minor = report_groups(digest.groups)
+    owners: dict[str, set] = {}
+    for groups in cards:
+        owners.setdefault(_label(groups[0]), set()).add(groups[0].user)
+    titles = []
+    for groups in cards:
+        title = _label(groups[0])
+        if len(owners[title]) > 1:
+            title += f" · {_name(groups[0].user)}"
+        titles.append(title)
 
-    lines: list[str] = []
-    dropped = 0
-    for with_hint, with_sample, per_section, max_sections in (
-        (True, True, MAX_GROUPS_PER_SECTION, None),
-        (False, True, MAX_GROUPS_PER_SECTION, None),
-        (False, True, MAX_GROUPS_PER_SECTION, MAX_SECTIONS),
-        (False, False, MAX_GROUPS_PER_SECTION, MAX_SECTIONS),
-        (False, False, 1, MAX_SECTIONS),
-        (False, False, 1, 2),
-        (False, False, 1, 1),
-    ):
-        chosen = set(by_weight if max_sections is None else by_weight[:max_sections])
-        chosen_by_weight = [key for key in by_weight if key in chosen]
-        rooms = _allocate_rooms(chosen_by_weight, buckets, per_section)
-        lines = []
+    def render(verbose: bool, reasons: bool, limit: int, jobs: int, problems: int):
+        blocks = []
         dropped = 0
-        folded = [key for key in ordered_keys if key in chosen and rooms[key] == 0]
-        for key in ordered_keys:
-            if key not in chosen or rooms[key] == 0:
-                continue
-            members = buckets[key]
-            room = rooms[key]
-            lines.append("")
-            lines.append(_section_title(members[0]))
-            for group in members[:room]:
-                lines.extend(
-                    _group_lines(group, with_sample=with_sample, with_hint=with_hint, tz=tz)
-                )
-            rest = len(members) - room
+        for i, groups in enumerate(cards[:problems]):
+            blocks.append(_card(groups, titles[i], tz, verbose))
+            dropped += max(0, len(groups) - 3)
+        rest = sum(len(groups) for groups in cards[problems:])
+        if rest:
+            blocks.append(f"+{rest} ещё")
+            dropped += rest
+        if unknown or http:
+            blocks.append("### ❔ Исход неизвестен")
+            for group in unknown[:limit]:
+                repeats = f" · ×{group.count}" if group.count > 1 else ""
+                blocks.append(f"**{_span(group.first_ts, group.last_ts, tz)}** · "
+                              f"{_label(group)} · {_reason(group)}{repeats}")
+            if len(unknown) > limit:
+                blocks.append(f"+{len(unknown) - limit} ещё")
+                dropped += len(unknown) - limit
+            if http:
+                blocks.append(http)
+        if minor:
+            count = sum(_weight(groups) for groups in minor)
+            blocks.append(f"<details><summary>Мелкие сбои, работа завершена: {count}</summary>")
+            blocks.extend(_minor(groups, tz, reasons) for groups in minor[:jobs])
+            rest = sum(len(groups) for groups in minor[jobs:])
             if rest:
+                blocks.append(f"+{rest} ещё")
                 dropped += rest
-                lines.append(f"- +{rest} ещё")
-        rest_keys = [key for key in ordered_keys if key not in chosen] + folded
-        if rest_keys:
-            rest_groups = sum(len(buckets[key]) for key in rest_keys)
-            dropped += rest_groups
-            lines.append("")
-            lines.append(
-                f"- +{rest_groups} ещё в {len(rest_keys)} {_sections_plural(len(rest_keys))}"
-            )
-        if digest.gate_count:
-            lines.append("")
-            lines.append(_gates_line(digest))
-        if len("\n".join(lines)) <= budget:
-            return lines, dropped
-    return lines, dropped
+            blocks.append("</details>")
+        return "\n\n".join(blocks), dropped
+
+    def levels():
+        yield True, True, 5, len(minor), len(cards)
+        yield False, True, 5, len(minor), len(cards)
+        for limit in (5, 3, 1):
+            yield False, False, limit, len(minor), len(cards)
+        for jobs in range(len(minor) - 1, 0, -1):
+            yield False, False, 1, jobs, len(cards)
+        for problems in (5, 3, 1):
+            if problems < len(cards):
+                yield False, False, 1, 1, problems
+
+    for level in levels():
+        text, dropped = render(*level)
+        if len(text) + 1 <= budget:
+            return (["", *text.splitlines()] if text else []), dropped
+    text, dropped = render(False, False, 0, 0, 0)
+    return ["", *text.splitlines()], dropped
 
 
 def _attachment_group_lines(group: Group, tz: ZoneInfo) -> list[str]:
-    """Same layout as `_group_lines`, but no message-side clip (400/300 chars
-    are already applied at ingestion) and no cap: every field, always."""
+    """Keep the full snapshot sample, including its diagnostic fields."""
     head = f"- {'🆕 ' if group.new else ''}**{group.kind} ×{group.count}** · {_span(group.first_ts, group.last_ts, tz)}"
     if group.subject:
         head += f" · {_code(group.subject)}"
@@ -2941,8 +3187,8 @@ def render_attachment(
     digest: Digest, date: str, *, timezone_name: str = DEFAULT_TIMEZONE
 ) -> str:
     """Complete Markdown digest, no caps — the file sent when render_sections
-    had to drop something. Same section order/bucketing as render_sections,
-    but every group appears exactly once, in full — this is the forensic
+    had to drop something. Each group appears once, in full, by channel.
+    This is the forensic
     artifact, and `turn_id` is the key for grepping `runtime-trace.jsonl`
     afterwards, so it prints here (spec §4.1) even though the budgeted
     message never has room for it. `Group.turn_id` is the earliest sample's
@@ -2988,7 +3234,7 @@ def _group_as_dict(g: Group) -> dict:
         "turn_id": g.turn_id, "tool_call_id": g.tool_call_id,
         "task_ids": g.task_ids, "policy_reason": g.policy_reason,
         "input_path": g.input_path, "parent_tool": g.parent_tool,
-        "new": g.new,
+        "new": g.new, "outcome": g.outcome,
     }
 
 
