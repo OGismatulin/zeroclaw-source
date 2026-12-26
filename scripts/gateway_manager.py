@@ -761,7 +761,8 @@ MAX_UPLOAD_REQUEST_SIZE = MAX_UPLOAD_SIZE + MAX_UPLOAD_FRAMING_SIZE
 # v3-99 = fork v0.9.1: MCP path policy off for remote servers; muse_chat vision off; gemini_cli dropped.
 # v3-100 = opencode-go catalog refresh: removed/superseded models replaced, muse_chat alias dropped.
 # v3-101 = graylog__aggregate allowed: daily error counts of all prod services.
-CURRENT_CONFIG_MARKER = "v3-101"
+# v3-102 = catalog v17: kimi-k3.2-flash, subq-savant-1.5, deepseek-v4.1-flash-fast (fallbacks, windows).
+CURRENT_CONFIG_MARKER = "v3-102"
 
 MAX_HTTP_THREADS = 64
 BODY_READ_DEADLINE_SECS = 120.0

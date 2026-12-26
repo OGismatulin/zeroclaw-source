@@ -301,6 +301,11 @@ fallback_providers = ["opencode-go"]
 "step-5" = ["deepseek-v4.1-flash"]
 "beam-contributor" = ["deepseek-v4.1-flash"]
 "muse-ember-1.1" = ["deepseek-v4.1-flash"]
+# Catalog v17 (2026-12-26): new on the Go router, single + multi-turn tool
+# loop PASS on a healthy key.
+"kimi-k3.2-flash" = ["deepseek-v4.1-flash"]
+"subq-savant-1.5" = ["deepseek-v4.1-flash"]
+"deepseek-v4.1-flash-fast" = ["deepseek-v4.1-flash"]
 
 # ── Memory ──────────────────────────────────────────────────────────────────
 [memory]
@@ -746,6 +751,11 @@ protect_last_n = 10
 "step-5"                   = 1_000_000
 "beam-contributor"         = 1_048_576
 "muse-ember-1.1"           = 1_048_576
+# Catalog v17 (2026-12-26): limit.context published by the router; the fast
+# variant keeps the 800k window of deepseek-v4.1-flash.
+"kimi-k3.2-flash"          = 1_048_576
+"subq-savant-1.5"          = 4_194_304
+"deepseek-v4.1-flash-fast" = 800_000
 
 [runtime_profiles.digest_cron]
 agentic = true
@@ -795,6 +805,11 @@ protect_last_n = 10
 "step-5"                   = 1_000_000
 "beam-contributor"         = 1_048_576
 "muse-ember-1.1"           = 1_048_576
+# Catalog v17 (2026-12-26): limit.context published by the router; the fast
+# variant keeps the 800k window of deepseek-v4.1-flash.
+"kimi-k3.2-flash"          = 1_048_576
+"subq-savant-1.5"          = 4_194_304
+"deepseek-v4.1-flash-fast" = 800_000
 
 # Subagent runtime profile. Shares default's context_compression + model_windows
 # so cross-model windows still resolve. Subagents do real work inside cron
@@ -861,6 +876,11 @@ protect_last_n = 10
 "step-5"                   = 1_000_000
 "beam-contributor"         = 1_048_576
 "muse-ember-1.1"           = 1_048_576
+# Catalog v17 (2026-12-26): limit.context published by the router; the fast
+# variant keeps the 800k window of deepseek-v4.1-flash.
+"kimi-k3.2-flash"          = 1_048_576
+"subq-savant-1.5"          = 4_194_304
+"deepseek-v4.1-flash-fast" = 800_000
 
 # Jira package runs load a large immutable source manifest and invoke the full
 # tool surface.  The measured system floor is already above 205k tokens, so
