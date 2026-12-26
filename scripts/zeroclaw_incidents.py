@@ -14,6 +14,7 @@ from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from typing import Callable
 from zoneinfo import ZoneInfo
@@ -165,6 +166,7 @@ class Incident:
     gate_reason: str | None = None
     skill: str | None = None
     blocked_command: str | None = None
+    tail: dict | None = None
 
     def as_dict(self) -> dict:
         return {f.name: getattr(self, f.name) for f in fields(self)}
@@ -427,6 +429,21 @@ def _last_segment(command: str) -> str:
 _EXIT_STATUS_RE = re.compile(r"^exit status (\d+)(?::\s*|$)")
 
 
+# Общие последние строки git причину не называют: она стоит перед ними.
+_DECISIVE_LINE_RE = re.compile(
+    r"^(?:fatal|error): (?!failed to push some refs|Could not read from remote repository)",
+    re.MULTILINE)
+
+
+def _drop_leading_output(error: str) -> str:
+    """Вывод команды перед строкой `fatal: `/`error: ` делает подпись карточки уникальной."""
+    status = _EXIT_STATUS_RE.match(error)
+    head = status.group(0) if status else ""
+    body = error[len(head):]
+    decisive = _DECISIVE_LINE_RE.search(body)
+    return head + body[decisive.start():] if decisive else error
+
+
 def _is_grep_no_match(command: object, output: object, error: object) -> bool:
     if not isinstance(command, str):
         return False
@@ -548,6 +565,8 @@ def normalize_trace_row(row: dict, user: str) -> Incident | None:
         gate = gate_reason is not None
     if not gate and kind == "provider_failure" and clipped_error.strip() == _CANCELLED_BY_USER:
         gate, gate_reason = True, "cancelled"
+    if not gate and kind == "tool_failure" and tool == "shell" and policy_reason is None:
+        clipped_error = _clip(_drop_leading_output(_scrub(error)), MAX_ERROR_CHARS)
     return Incident(
         id=ident,
         ts=ts,
@@ -708,6 +727,103 @@ def read_cron_failures(
     return SourceRead(out, SOURCE_OK)
 
 
+_TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+_TURN_END = ("turn_error", "turn_cancelled", "turn_final_response")
+_TRACE_LAG = timedelta(minutes=15)
+
+
+class DelegateTails:
+    """Чем делегат был занят до терминала: кольцо трассы вытеснит эти строки за часы.
+
+    Хранит только имена и числа: аргументы и ответы инструментов сюда не попадают.
+    """
+
+    def __init__(self) -> None:
+        self._turns: dict[tuple[str, str], dict] = {}
+
+    def observe(self, row: dict) -> None:
+        zc, attrs = row.get("zeroclaw"), row.get("attributes")
+        zc = zc if isinstance(zc, dict) else {}
+        attrs = attrs if isinstance(attrs, dict) else {}
+        alias, trace = zc.get("agent_alias"), _turn_key(row)
+        at = _parse_ts(row.get("@timestamp"))
+        if not alias or not trace or at is None:
+            return
+        turn = self._turns.setdefault((alias, trace), {
+            "first": at, "last": at, "closed": False, "iteration": None, "last_tool": None,
+            "llm_calls": 0, "tool_calls": 0, "on": "other", "since": at, "waits": Counter()})
+        turn["last"] = max(at, turn["last"])
+        if attrs.get("iteration") is not None:
+            turn["iteration"] = _as_int(attrs["iteration"])
+        message, on = row.get("message"), turn["on"]
+        name = str(attrs.get("tool") or "")
+        name = name if _TOOL_NAME_RE.fullmatch(name) else "other"
+        if message == "llm_request":
+            on = "model"
+            turn["llm_calls"] += 1
+        elif message == "llm_response":
+            on = "other"
+        elif message == "tool_call_start":
+            on = turn["last_tool"] = name
+            turn["tool_calls"] += 1
+        # У запуска нет tool_call_id; у отказа без запуска нет output.
+        elif message == "tool_call_result" and name == on and "output" in attrs:
+            on = "other"
+        elif message in _TURN_END:
+            turn["closed"] = True
+        if on != turn["on"]:
+            turn["waits"][turn["on"]] += max(0.0, (at - turn["since"]).total_seconds())
+            turn["on"], turn["since"] = on, at
+
+    def tail(self, data: dict, results: list[dict]) -> dict:
+        """`results` — все файлы результатов: ход, подходящий двоим, не достаётся никому."""
+        alias = data.get("agent")
+        started, finished = _parse_ts(data.get("started_at")), _parse_ts(data.get("finished_at"))
+        if started is None or finished is None:
+            return {"status": "missing"}
+        near = [t for (name, _), t in self._turns.items()
+                if name == alias and t["last"] >= started and t["first"] <= finished]
+        if not near:
+            return {"status": "missing"}
+        turn = near[0]
+        if len(near) > 1 or not _fits(turn, started, finished) or any(
+                other is not data and other.get("agent") == alias
+                and (since := _parse_ts(other.get("started_at"))) is not None
+                and _fits(turn, since, _parse_ts(other.get("finished_at")))
+                for other in results):
+            return {"status": "ambiguous"}
+        last_wait = max(0.0, (finished - turn["since"]).total_seconds())
+        waits = turn["waits"] + Counter({turn["on"]: last_wait})
+        return {
+            "status": "ok", "closed": turn["closed"],
+            "trace_from": _utc_iso(turn["first"]), "trace_until": _utc_iso(turn["last"]),
+            "duration_secs": round((finished - started).total_seconds()),
+            "iteration": turn["iteration"], "last_tool": turn["last_tool"],
+            "llm_calls": turn["llm_calls"], "tool_calls": turn["tool_calls"],
+            "last_wait": {"on": turn["on"], "secs": round(last_wait)},
+            "waits": {name: round(secs) for name, secs in waits.most_common(5) if round(secs)},
+        }
+
+
+def _fits(turn: dict, started: datetime, finished: datetime | None) -> bool:
+    """Ход укладывается в границы делегата; finished=None — делегат ещё работает."""
+    if turn["first"] < started - timedelta(seconds=5):
+        return False
+    if finished is None:
+        return not turn["closed"]
+    minute = timedelta(seconds=60)
+    return (turn["last"] <= finished + minute
+            and not (turn["closed"] and turn["last"] < finished - minute))
+
+
+def _trace_lags(incident: Incident, now: datetime) -> bool:
+    """Трасса отстаёт на минуты: без последней строки хода отказ ждёт следующей развёртки."""
+    tail, finished = incident.tail, _parse_ts(incident.ts)
+    if not tail or finished is None or tail.get("closed"):
+        return False
+    return now - finished < _TRACE_LAG
+
+
 def read_delegate_failures(
     workspace: Path,
     since: datetime,
@@ -716,6 +832,7 @@ def read_delegate_failures(
     *,
     seen: bool = False,
     never_created: bool = False,
+    tail_of: Callable[[dict, list[dict]], dict | None] | None = None,
 ) -> SourceRead:
     """Terminal delegate failures; `error` carries TerminalProviderFailure."""
     root = workspace / "delegate_results"
@@ -724,6 +841,8 @@ def read_delegate_failures(
     if not root.is_dir():
         return SourceRead([], SOURCE_UNAVAILABLE)
     out: list[Incident] = []
+    results: list[dict] = []
+    failed: list[dict] = []
     status = SOURCE_OK
     try:
         paths = sorted(root.glob("*.json"))
@@ -742,7 +861,10 @@ def read_delegate_failures(
         except (OSError, ValueError):
             status = SOURCE_UNAVAILABLE
             continue
-        if not isinstance(data, dict) or data.get("status") not in ("failed", "cancelled"):
+        if not isinstance(data, dict):
+            continue
+        results.append(data)
+        if data.get("status") not in ("failed", "cancelled"):
             continue
         finished = data.get("finished_at") or ""
         ts = _parse_ts(finished)
@@ -752,6 +874,7 @@ def read_delegate_failures(
         kind_match = _KIND_RE.search(error)
         disp_match = _DISPOSITION_RE.search(error)
         task_id = data.get("task_id")
+        failed.append(data)
         out.append(
             Incident(
                 id=f"delegate:{task_id}:{finished}", ts=str(finished),
@@ -765,6 +888,8 @@ def read_delegate_failures(
                 task_ids=[_clip(task_id, 64)] if task_id else None,
             )
         )
+    if tail_of:
+        out = [replace(item, tail=tail_of(data, results)) for item, data in zip(out, failed)]
     return SourceRead(out, status)
 
 
@@ -1751,6 +1876,15 @@ def sweep(
             seen_now = set(previous_seen.get(user, set()))
             names = cron_job_names(workspace)
             trace = workspace / "logs" / "runtime-trace.jsonl"
+            tails: DelegateTails | None = DelegateTails()
+
+            def _tail_of(data: dict, results: list[dict]) -> dict | None:
+                try:
+                    return tails and tails.tail(data, results)
+                except Exception as exc:
+                    errors.append(f"{user} tails: {type(exc).__name__}")
+                    return None
+
             if trace.is_file():
                 malformed = 0
                 last_provider_failure: dict[tuple, datetime] = {}
@@ -1783,6 +1917,12 @@ def sweep(
                         stamp = row.get("@timestamp") or row.get("timestamp")
                         if stamp and state["earliest_trace_ts"] is None:
                             state["earliest_trace_ts"] = str(stamp)
+                        if tails is not None:
+                            try:
+                                tails.observe(row)
+                            except Exception as exc:
+                                errors.append(f"{user} tails: {type(exc).__name__}")
+                                tails = None
                         marker = recovery_marker(row, user)
                         if marker is not None:
                             _observe_episode(row, None, None)
@@ -1837,7 +1977,10 @@ def sweep(
                 # Set only once the file has been read to the end: a source
                 # that threw halfway must never advertise itself as healthy.
                 state["trace"] = True
-            for name, reader in (("cron", read_cron_failures), ("delegate", read_delegate_failures)):
+            for name, reader in (
+                ("cron", read_cron_failures),
+                ("delegate", partial(read_delegate_failures, tail_of=_tail_of)),
+            ):
                 never_created = bool(lifecycle_evidence and lifecycle_evidence(workspace, name))
                 result = reader(
                     workspace, *window, user,
@@ -1848,7 +1991,8 @@ def sweep(
                 if result.status == SOURCE_OK:
                     seen_now.add(name)
                 for incident in result.incidents:
-                    _sink(incident)
+                    if not _trace_lags(incident, now):
+                        _sink(incident)
             state["sources_seen"] = sorted(seen_now)
         except Exception as exc:  # one broken workspace must not stop the sweep
             errors.append(f"{user}: {type(exc).__name__}")
