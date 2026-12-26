@@ -94,7 +94,11 @@ start_sidecar_watchdog() {
     restarts_window_secs=${MCP_DB_WATCHDOG_RESTARTS_WINDOW_SECS:-3600}
     cooldown_secs=${MCP_DB_WATCHDOG_COOLDOWN_SECS:-900}
     probe_timeout=${MCP_DB_WATCHDOG_PROBE_TIMEOUT_SECS:-5}
+    # Started here, not by the caller: only a parent reaps a killed process, and
+    # the caller becomes gateway_manager.py, which does not wait for it.
+    python3 "/usr/local/bin/$script" &
     while true; do
+      sleep "${MCP_DB_WATCHDOG_INTERVAL_SECS:-30}"
       if curl -s -m "$probe_timeout" -o /dev/null "http://localhost:$port/health"; then
         failures=0
       else
@@ -134,7 +138,6 @@ start_sidecar_watchdog() {
           failures=0
         fi
       fi
-      sleep "${MCP_DB_WATCHDOG_INTERVAL_SECS:-30}"
     done
   ) &
   echo "[fly-entrypoint] $1 watchdog started (pid=$!)"
@@ -248,8 +251,7 @@ fi
 
 # --- MCP DB Server ---
 if ip link show tun0 > /dev/null 2>&1; then
-    python3 /usr/local/bin/mcp_db_server.py &
-    MCP_DB_PID=$!
+    start_sidecar_watchdog mcp-db mcp_db_server.py "${MCP_DB_PORT:-4000}"
     MCP_DB_READY=0
     for i in $(seq 1 15); do
         if curl -s "http://localhost:${MCP_DB_PORT:-4000}/health" > /dev/null 2>&1; then
@@ -259,17 +261,15 @@ if ip link show tun0 > /dev/null 2>&1; then
         sleep 1
     done
     if [ "$MCP_DB_READY" -eq 1 ]; then
-        echo "[fly-entrypoint] MCP DB Server started (pid=$MCP_DB_PID)"
+        echo "[fly-entrypoint] MCP DB Server started"
     else
-        echo "[fly-entrypoint] WARNING: MCP DB Server started (pid=$MCP_DB_PID) but /health is not healthy"
+        echo "[fly-entrypoint] WARNING: MCP DB Server started but /health is not healthy"
     fi
-    start_sidecar_watchdog mcp-db mcp_db_server.py "${MCP_DB_PORT:-4000}"
 fi
 
 # --- MCP Graylog Server — independent of VPN ---
 echo "[fly-entrypoint] Starting MCP Graylog Server on port ${GRAYLOG_MCP_PORT:-4001}..."
-python3 /usr/local/bin/mcp_graylog.py &
-MCP_GRAYLOG_PID=$!
+start_sidecar_watchdog mcp-graylog mcp_graylog.py "${GRAYLOG_MCP_PORT:-4001}"
 MCP_GRAYLOG_READY=0
 for i in $(seq 1 10); do
     if curl -s "http://localhost:${GRAYLOG_MCP_PORT:-4001}/health" > /dev/null 2>&1; then
@@ -279,11 +279,10 @@ for i in $(seq 1 10); do
     sleep 1
 done
 if [ "$MCP_GRAYLOG_READY" -eq 1 ]; then
-    echo "[fly-entrypoint] MCP Graylog Server started (pid=$MCP_GRAYLOG_PID)"
+    echo "[fly-entrypoint] MCP Graylog Server started"
 else
-    echo "[fly-entrypoint] WARNING: MCP Graylog Server (pid=$MCP_GRAYLOG_PID) /health not yet OK — cookie may be expired/missing"
+    echo "[fly-entrypoint] WARNING: MCP Graylog Server /health not yet OK — cookie may be expired/missing"
 fi
-start_sidecar_watchdog mcp-graylog mcp_graylog.py "${GRAYLOG_MCP_PORT:-4001}"
 
 echo "[fly-entrypoint] Starting DataHub MCP on 127.0.0.1:${DATAHUB_MCP_PORT:-4002}..."
 env -u DATAHUB_GMS_TOKEN LOGURU_LEVEL=WARNING FASTMCP_LOG_LEVEL=WARNING DATAHUB_GMS_URL="${DATAHUB_GMS_URL:-https://datahub.yallasvc.net/api/gms}" DATAHUB_TELEMETRY_ENABLED=false FASTMCP_HOST=127.0.0.1 FASTMCP_PORT="${DATAHUB_MCP_PORT:-4002}" /opt/datahub-mcp/bin/mcp-server-datahub-http &

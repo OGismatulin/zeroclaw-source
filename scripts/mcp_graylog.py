@@ -1678,7 +1678,12 @@ def _mask_env_dump(value: Any) -> Any:
     return value
 
 
-def _mask_csv_dumps(path: Path) -> None:
+def _check_deadline(deadline: float) -> None:
+    if time.monotonic() > deadline:
+        raise TimeoutError("export timeout")
+
+
+def _mask_csv_dumps(path: Path, deadline: float) -> None:
     masked = path.with_suffix(".masked")
     found = False
     try:
@@ -1686,6 +1691,7 @@ def _mask_csv_dumps(path: Path) -> None:
             with masked.open("w", newline="", encoding="utf-8") as dst:
                 writer = csv_module.writer(dst, lineterminator="\n")
                 for row in csv_module.reader(src):
+                    _check_deadline(deadline)
                     clean = [_mask_env_dump(cell) for cell in row]
                     found = found or clean != row
                     writer.writerow(clean)
@@ -1928,13 +1934,14 @@ async def tool_by_user(
 
 EXPORT_HARD_CAP_ROWS = 500_000
 EXPORT_HARD_CAP_BYTES = 500 * 1024 * 1024  # 500 MB
-EXPORT_DEFAULT_TIMEOUT_S = 120
-EXPORT_HARD_TIMEOUT_S = 300
-_OUT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+EXPORT_HARD_TIMEOUT_S = 110  # queue included; the client quits at tool_timeout_secs = 120
+_PARQUET_SLICE_ROWS = 20_000
+_EXPORT_TIMEOUT = json.dumps({"error": "export timeout", "tool": "search_to_file"})
+_OUT_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
 def _validate_out_name(name: str) -> str:
-    if not _OUT_NAME_RE.match(name or ""):
+    if not _OUT_NAME_RE.fullmatch(name or ""):
         raise ValueError(
             f"out_name must match [A-Za-z0-9_-]{{1,64}}: {name!r}"
         )
@@ -1981,7 +1988,7 @@ def _resolve_upload_path(workspace: str, out_name: str, fmt: str) -> Path:
     ws = Path(workspace).resolve()
     target_dir = (ws / "uploads" / "graylog").resolve()
     # Path traversal check BEFORE mkdir — never create dirs outside workspace
-    if not str(target_dir).startswith(str(ws)):
+    if not target_dir.is_relative_to(ws):
         raise ValueError(f"workspace path resolves outside itself: {workspace}")
     # Auto-create on first export — bootstrap workspace doesn't pre-create this
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -1990,7 +1997,7 @@ def _resolve_upload_path(workspace: str, out_name: str, fmt: str) -> Path:
 
 
 async def _stream_csv_to_tempfile(
-    auth: CookieAuth, params: dict[str, str], max_bytes: int, timeout_s: int
+    auth: CookieAuth, params: dict[str, str], max_bytes: int, deadline: float
 ) -> tuple[Path, bool]:
     """GET /api/search/universal/relative/export with Accept: text/csv, stream to tempfile.
 
@@ -2005,26 +2012,25 @@ async def _stream_csv_to_tempfile(
     bytes_written = 0
     truncated = False
     has_dump, tail = False, b""
-    deadline = asyncio.get_running_loop().time() + timeout_s
-    async with _call_graylog_stream(
-        "GET", _SEARCH_UNIVERSAL_CSV, auth=auth, params=params,
-        accept="text/csv", timeout=timeout_s,
-    ) as response:
-        # If proxy fed us sign-in HTML/Pomerium redirect on stream — detect
-        # before reading the body into the temp CSV.
-        ct = (response.headers.get("Content-Type", "") or "").lower()
-        if ct.startswith("text/html") or _is_pomerium_response(response):
-            raise SessionExpired(
-                "oauth2-proxy returned sign-in HTML — silent SSO refresh likely failed. "
-                "Check /health for ms_session.status; re-bootstrap via "
-                "scripts/extract_ms_cookies.py + make graylog-set-ms-cookies if needed."
-            )
-        if response.status_code != 200:
-            raise OSError(f"graylog_http_{response.status_code}")
-        try:
-            with tmp.open("wb") as fh:
-                # httpx's timeout is per read, so a trickling Graylog never trips it.
-                async with asyncio.timeout_at(deadline):
+    try:
+        # httpx's timeout is per operation: waiting for headers or a trickling body never trips it.
+        async with asyncio.timeout_at(deadline):
+            async with _call_graylog_stream(
+                "GET", _SEARCH_UNIVERSAL_CSV, auth=auth, params=params,
+                accept="text/csv", timeout=EXPORT_HARD_TIMEOUT_S,
+            ) as response:
+                # If proxy fed us sign-in HTML/Pomerium redirect on stream — detect
+                # before reading the body into the temp CSV.
+                ct = (response.headers.get("Content-Type", "") or "").lower()
+                if ct.startswith("text/html") or _is_pomerium_response(response):
+                    raise SessionExpired(
+                        "oauth2-proxy returned sign-in HTML — silent SSO refresh likely failed. "
+                        "Check /health for ms_session.status; re-bootstrap via "
+                        "scripts/extract_ms_cookies.py + make graylog-set-ms-cookies if needed."
+                    )
+                if response.status_code != 200:
+                    raise OSError(f"graylog_http_{response.status_code}")
+                with tmp.open("wb") as fh:
                     async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
                         fh.write(chunk)
                         bytes_written += len(chunk)
@@ -2035,17 +2041,16 @@ async def _stream_csv_to_tempfile(
                         window = tail + chunk.replace(b'"', b"")
                         has_dump = has_dump or any(m in window for m in ENV_DUMP_BYTES)
                         tail = window[-ENV_DUMP_OVERLAP:]
-            if has_dump:
-                _mask_csv_dumps(tmp)
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
-    if not bytes_written and ct.startswith("text/csv"):
-        # Graylog sends no header when nothing matched: spell the proven zero out.
-        tmp.write_text(params["fields"] + "\n")
-    elif not _has_requested_column(tmp, params["fields"]):
+        if has_dump:
+            _mask_csv_dumps(tmp, deadline)
+        if not bytes_written and ct.startswith("text/csv"):
+            # Graylog sends no header when nothing matched: spell the proven zero out.
+            tmp.write_text(params["fields"] + "\n")
+        elif not _has_requested_column(tmp, params["fields"]):
+            raise OSError("graylog_bad_csv")
+    except BaseException:
         tmp.unlink(missing_ok=True)
-        raise OSError("graylog_bad_csv")
+        raise
     return tmp, truncated
 
 
@@ -2057,7 +2062,7 @@ def _has_requested_column(path: Path, fields: str) -> bool:
 
 
 def _convert_csv_to_target(
-    tmp_path: Path, out_path: Path, fmt: str
+    tmp_path: Path, out_path: Path, fmt: str, deadline: float
 ) -> tuple[Path, str | None]:
     """Convert tempfile CSV to target format at out_path.
 
@@ -2066,12 +2071,14 @@ def _convert_csv_to_target(
     - fallback_warning: None on clean success; string describing fallback if parquet failed
 
     NEVER raises on conversion failure for parquet — fallback to CSV is silent-but-warned.
+    A passed deadline raises TimeoutError for every format.
 
     Uses ``shutil.move`` (not ``Path.replace``) because ``tempfile.gettempdir()`` and the
     workspace upload dir live on different filesystems on Fly (`/tmp` is on the root disk,
     the Fly volume is mounted at ``/zeroclaw-data``); ``Path.replace`` raises
     ``OSError: [Errno 18] Invalid cross-device link`` in that scenario.
     """
+    _check_deadline(deadline)
     if fmt == "csv":
         shutil.move(str(tmp_path), str(out_path))
         return out_path, None
@@ -2080,6 +2087,7 @@ def _convert_csv_to_target(
             with tmp_path.open("r", newline="") as fh, out_path.open("w") as out:
                 reader = csv_module.DictReader(fh)
                 for row in reader:
+                    _check_deadline(deadline)
                     out.write(json.dumps(row) + "\n")
         finally:
             tmp_path.unlink(missing_ok=True)
@@ -2089,23 +2097,39 @@ def _convert_csv_to_target(
             import pyarrow.csv as pa_csv
             import pyarrow.parquet as pa_pq
             table = pa_csv.read_csv(tmp_path)
-            pa_pq.write_table(table, out_path, compression="snappy")
+            with pa_pq.ParquetWriter(out_path, table.schema, compression="snappy") as writer:
+                for start in range(0, max(table.num_rows, 1), _PARQUET_SLICE_ROWS):
+                    _check_deadline(deadline)
+                    writer.write_table(table.slice(start, _PARQUET_SLICE_ROWS))
             tmp_path.unlink(missing_ok=True)
             return out_path, None
+        except TimeoutError:
+            raise  # no time left to copy the CSV instead
         except Exception as e:
+            out_path.unlink(missing_ok=True)
+            _check_deadline(deadline)
             csv_fallback = out_path.with_suffix(".csv")
             shutil.move(str(tmp_path), str(csv_fallback))
             return csv_fallback, f"parquet_conversion_failed: {e}; saved as csv"
     raise ValueError(f"Unsupported format: {fmt}")
 
 
-def _count_rows(path: Path, fmt: str) -> int:
+def _count_rows(path: Path, fmt: str, deadline: float) -> int:
     """Return authoritative row count from converted file."""
     if fmt == "csv":
+        rows = -1  # subtract header
         with path.open("r", newline="") as fh:
-            return sum(1 for _ in csv_module.reader(fh)) - 1  # subtract header
+            for _ in csv_module.reader(fh):
+                _check_deadline(deadline)
+                rows += 1
+        return rows
     if fmt == "json":
-        return sum(1 for _ in path.open("r"))
+        rows = 0
+        with path.open("r") as fh:
+            for _ in fh:
+                _check_deadline(deadline)
+                rows += 1
+        return rows
     if fmt == "parquet":
         import pyarrow.parquet as pa_pq
         return pa_pq.read_metadata(path).num_rows
@@ -2144,8 +2168,9 @@ def _read_preview(out_path: Path, fmt: str, limit: int = 5) -> list[dict]:
         return rows
     if fmt == "parquet":
         import pyarrow.parquet as pa_pq
-        table = pa_pq.read_table(out_path)
-        return [_json_safe(row) for row in table.slice(0, limit).to_pylist()]
+        with pa_pq.ParquetFile(out_path) as file:
+            batch = next(file.iter_batches(batch_size=limit), None)
+        return [_json_safe(row) for row in batch.to_pylist()] if batch else []
     return []
 
 
@@ -2158,7 +2183,7 @@ async def tool_search_to_file(
     streams: str | None = None,
     max_rows: int = 100_000,
     format: str = "csv",
-    timeout_secs: int = EXPORT_DEFAULT_TIMEOUT_S - 10,  # answer before the client quits
+    timeout_secs: float = EXPORT_HARD_TIMEOUT_S,
     preview: bool = True,
     _user_id: int | str | None = None,
 ) -> str:
@@ -2169,7 +2194,7 @@ async def tool_search_to_file(
     started = time.monotonic()
     auth = get_auth()
     capped_rows = min(int(max_rows), EXPORT_HARD_CAP_ROWS)
-    capped_timeout = min(int(timeout_secs), EXPORT_HARD_TIMEOUT_S)
+    deadline = started + min(float(timeout_secs), EXPORT_HARD_TIMEOUT_S)
     try:
         out_path = _resolve_upload_path(workspace, out_name, format)
         _purge_old_dumps(out_path.parent)
@@ -2217,7 +2242,7 @@ async def tool_search_to_file(
 
     try:
         tmp, truncated = await _stream_csv_to_tempfile(
-            auth, params, max_bytes=EXPORT_HARD_CAP_BYTES, timeout_s=capped_timeout,
+            auth, params, max_bytes=EXPORT_HARD_CAP_BYTES, deadline=deadline,
         )
     except SessionExpired:
         _audit_tool(
@@ -2234,7 +2259,8 @@ async def tool_search_to_file(
             {"error": "graylog_session_expired", "tool": "search_to_file"}
         )
     except (asyncio.TimeoutError, httpx.TimeoutException, OSError) as e:
-        error = str(e) or "export timeout"
+        timed_out = isinstance(e, (TimeoutError, httpx.TimeoutException))
+        error = "export timeout" if timed_out else str(e)
         _audit_tool(
             "search_to_file",
             started,
@@ -2249,11 +2275,11 @@ async def tool_search_to_file(
 
     try:
         actual_path, fallback_warning = _convert_csv_to_target(
-            tmp, out_path, format
+            tmp, out_path, format, deadline
         )
         actual_format = "csv" if fallback_warning else format
         first_rows = _read_preview(actual_path, actual_format)
-        row_count = _count_rows(actual_path, actual_format)
+        row_count = _count_rows(actual_path, actual_format, deadline)
         ws_root = Path(workspace).resolve()
         rel_path = actual_path.relative_to(ws_root)
         size_bytes = actual_path.stat().st_size
@@ -2303,18 +2329,23 @@ async def tool_search_to_file(
             "preview": first_rows if preview else [],
         })
     except Exception as e:
-        out_path.unlink(missing_ok=True)
-        out_path.with_suffix(".csv").unlink(missing_ok=True)
+        tmp.unlink(missing_ok=True)
+        for path in (out_path, out_path.with_suffix(".csv")):
+            path.unlink(missing_ok=True)
+            path.with_name(path.name + ".meta.json").unlink(missing_ok=True)
+        late = isinstance(e, TimeoutError)
         _audit_tool(
             "search_to_file",
             started,
             status="error",
-            error_code="conversion_failed",
+            error_code="export timeout" if late else "conversion_failed",
             query=query,
             range=range,
             max_rows=capped_rows,
             user_id=_user_id,
         )
+        if late:
+            return _EXPORT_TIMEOUT
         return json.dumps({"error": "conversion_failed", "detail": str(e)})
 
 
@@ -2354,8 +2385,8 @@ async def tool_aggregate(
         return json.dumps({"error": code, **extra})
 
     fields = [f.strip() for f in group_by.split(",")]
-    if not _AGGREGATE_FIELDS.issuperset(fields):
-        return fail("invalid_group_by")
+    if len(fields) > 2 or len(set(fields)) < len(fields) or not _AGGREGATE_FIELDS.issuperset(fields):
+        return fail("invalid_group_by", detail="one or two different fields")
     try:
         first = datetime.strptime(day, "%Y-%m-%d")
         day = f"{first:%Y-%m-%d}"
@@ -2480,8 +2511,9 @@ TOOLS: dict[str, tuple[Any, dict[str, Any], str]] = {
             "limit": int,
             "timeout_secs": int,
         },
-        "Count errors of one UTC day (YYYY-MM-DD) grouped by facility, category, "
-        "status_code, level or source; rows go to a JSON file in <workspace>/uploads/graylog/.",
+        "Count errors of one UTC day (YYYY-MM-DD) grouped by one or two different fields "
+        "of facility, category, status_code, level, source; rows go to a JSON file in "
+        "<workspace>/uploads/graylog/.",
     ),
 }
 
@@ -2543,8 +2575,24 @@ _CALL_SLOTS = threading.Semaphore(2)
 
 def _dispatch_tool_sync(name: str, args: dict) -> str:
     fn, _schema, _desc = TOOLS[name]
-    with _EXPORT_LOCK if name == "search_to_file" else _CALL_SLOTS:
-        return asyncio.run(fn(**args))
+    if name != "search_to_file":
+        with _CALL_SLOTS:
+            return asyncio.run(fn(**args))
+    asked = args.get("timeout_secs")
+    limit = EXPORT_HARD_TIMEOUT_S if asked is None else min(float(asked), EXPORT_HARD_TIMEOUT_S)
+    busy = json.dumps({"error": "export busy", "tool": "search_to_file"})
+    started = time.monotonic()
+    if not _EXPORT_LOCK.acquire(timeout=max(limit, 0)):
+        _audit_tool("search_to_file", started, status="error", error_code="export busy",
+                    query=args.get("query"), user_id=args.get("_user_id"))
+        return busy
+    waited = time.monotonic() - started
+    try:
+        reply = asyncio.run(fn(**{**args, "timeout_secs": limit - waited}))
+    finally:
+        _EXPORT_LOCK.release()
+    # The queue took the time, so the query itself may be fine: do not tell the agent to narrow it.
+    return busy if reply == _EXPORT_TIMEOUT and limit > 0 and waited > limit / 10 else reply
 
 
 # MCP protocol version we support (matches what zeroclaw-tools client sends)
