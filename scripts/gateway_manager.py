@@ -762,7 +762,8 @@ MAX_UPLOAD_REQUEST_SIZE = MAX_UPLOAD_SIZE + MAX_UPLOAD_FRAMING_SIZE
 # v3-100 = opencode-go catalog refresh: removed/superseded models replaced, muse_chat alias dropped.
 # v3-101 = graylog__aggregate allowed: daily error counts of all prod services.
 # v3-102 = catalog v17: kimi-k3.2-flash, subq-savant-1.5, deepseek-v4.1-flash-fast (fallbacks, windows).
-CURRENT_CONFIG_MARKER = "v3-102"
+# v3-103 = photos for chat models without vision go to opencode.argon (subscription), albums up to 16.
+CURRENT_CONFIG_MARKER = "v3-103"
 
 MAX_HTTP_THREADS = 64
 BODY_READ_DEADLINE_SECS = 120.0
