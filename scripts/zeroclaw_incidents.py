@@ -727,6 +727,198 @@ def read_cron_failures(
     return SourceRead(out, SOURCE_OK)
 
 
+CRON_BUSY_SECS = 5.0
+_JIRA_CRON_NAME = re.compile(
+    r"jira-analysis-([A-Z][A-Z0-9]*-\d+)-([0-9a-f]{8})-(?:a\d+(?:-cont-[0-9a-f]{8})?|terminal)"
+)
+
+
+def cron_cleanup_journal(data_root: Path) -> Path:
+    return data_root / "observability" / "cron-cleanup.jsonl"
+
+
+def _jira_run_state(workspace: Path, key: str, prefix: str) -> str:
+    """done | run_active | run_unknown; без прямого свидетельства — run_unknown."""
+    state = workspace / "state"
+    folders = list((state / "jira_tasks" / key / "runs").glob(f"{prefix}*"))
+    if folders:
+        if len(folders) > 1:
+            return "run_unknown"
+        try:
+            run = json.loads((folders[0] / "run.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return "run_unknown"
+        identity = (1, folders[0].name, key)
+        if not isinstance(run, dict) or (run.get("schema_version"), run.get("run_id"), run.get("key")) != identity:
+            return "run_unknown"
+        if (
+            run.get("exhausted_at")
+            or run.get("delivery_status") == "complete"
+            or run.get("status") in ("delivered", "exhausted")
+        ):
+            return "done"
+        return "run_active"
+    try:
+        queue = json.loads((state / "jira_watch/analysis_queue.json").read_text(encoding="utf-8"))
+        entry = queue["tickets"].get(key)
+        if isinstance(entry, dict) and str(entry.get("active_run_id") or "").startswith(prefix):
+            closed = _parse_ts(entry.get("done_at")) or _parse_ts(entry.get("exhausted_at"))
+            return "done" if closed else "run_active"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    try:
+        rows = _json_lines(state / "jira_metrics/runs.jsonl")
+    except (OSError, ValueError):
+        return "run_unknown"
+    latest = {row["run_id"]: row for row in rows if row.get("key") == key
+              and isinstance(row.get("run_id"), str) and row["run_id"].startswith(prefix)}
+    if len(latest) == 1 and next(iter(latest.values())).get("final") is True:
+        return "done"
+    return "run_unknown"
+
+
+def _all_cron_failures(workspace: Path, now: datetime) -> list[Incident]:
+    """Ошибки запусков любого возраста, которые умеет прочитать развёртка."""
+    read = read_cron_failures(
+        workspace, datetime(2000, 1, 1, tzinfo=timezone.utc), now + timedelta(days=1), workspace.parent.name)
+    if read.status != SOURCE_OK:
+        raise sqlite3.OperationalError("cron history is not readable")
+    return read.incidents
+
+
+def _jira_cron_decision(
+    workspace: Path, row: sqlite3.Row, failed: set[str], unreadable: set[str], now: datetime
+) -> str:
+    match = _JIRA_CRON_NAME.fullmatch(row["name"])
+    if match is None:
+        return "unknown_name"
+    try:
+        schedule = json.loads(row["schedule"] or row["expression"] or "")
+    except ValueError:
+        return "not_one_shot"
+    if not isinstance(schedule, dict) or schedule.get("kind") != "at":
+        return "not_one_shot"
+    last_run = _parse_ts(row["last_run"])
+    if last_run is None:
+        return "no_last_run"
+    if now - last_run <= timedelta(days=1):
+        return "young"
+    state = _jira_run_state(workspace, *match.groups())
+    if state != "done":
+        return state
+    if row["id"] in unreadable:
+        return "unreadable_history"
+    if row["last_status"] in CRON_FAILURE_STATUSES and row["id"] not in failed:
+        return "no_history"
+    return "delete"
+
+
+def plan_jira_cron_cleanup(workspace: Path, now: datetime) -> list[dict]:
+    """Все выключенные jira-analysis-* с решением по каждой; базу не меняет."""
+    db = workspace / "cron" / "jobs.db"
+    if not db.is_file():
+        return []
+    con = _connect_ro(db)
+    if con is None:
+        raise sqlite3.OperationalError("cron/jobs.db is not readable")
+    con.row_factory = sqlite3.Row
+    try:
+        rows = con.execute(
+            "SELECT id, name, schedule, expression, last_run, last_status FROM cron_jobs"
+            " WHERE enabled = 0 AND name LIKE 'jira-analysis-%' ORDER BY last_run, id"
+        ).fetchall()
+        runs = con.execute(
+            "SELECT job_id, started_at FROM cron_runs WHERE status IN (?, ?)", CRON_FAILURE_STATUSES
+        ).fetchall()
+    finally:
+        con.close()
+    readable = {incident.id for incident in _all_cron_failures(workspace, now)}
+    failed = {str(job_id) for job_id, _ in runs}
+    unreadable = {str(job_id) for job_id, started in runs if f"cron:{job_id}:{started}" not in readable}
+    return [{**dict(row), "decision": _jira_cron_decision(workspace, row, failed, unreadable, now)} for row in rows]
+
+
+def uncollected_cron_failures(
+    data_root: Path, workspace: Path, job_ids: set[str], now: datetime
+) -> dict[str, list[dict]]:
+    """Ошибки этих заданий, которых нет ни в одном дневном файле развёртки."""
+    known = {ident for path in snapshot_dir(data_root).glob("*.jsonl") for ident in _known_ids(path)}
+    missing: dict[str, list[dict]] = {}
+    for incident in _all_cron_failures(workspace, now):
+        job_id = incident.id.removeprefix("cron:").removesuffix(f":{incident.ts}")
+        if job_id in job_ids and incident.id not in known:
+            missing.setdefault(job_id, []).append(incident.as_dict())
+    return missing
+
+
+def _removed_cron_names(data_root: Path, user: str) -> dict[str, str]:
+    try:
+        rows = _json_lines(cron_cleanup_journal(data_root))
+    except (OSError, ValueError):
+        return {}
+    return {str(row["id"]): str(row["name"]) for row in rows
+            if row.get("user") == user and row.get("id") and row.get("name")}
+
+
+def _clean_user_jira_cron(data_root: Path, workspace: Path, now: datetime) -> int:
+    rows = [row for row in plan_jira_cron_cleanup(workspace, now) if row["decision"] == "delete"]
+    if not rows:
+        return 0
+    missing = uncollected_cron_failures(data_root, workspace, {row["id"] for row in rows}, now)
+    con = sqlite3.connect(workspace / "cron" / "jobs.db", timeout=CRON_BUSY_SECS, isolation_level=None)
+    try:
+        # На старой схеме каскад стёр бы историю запусков.
+        con.execute("PRAGMA foreign_keys=OFF")
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            gone = [row for row in rows if con.execute(
+                "DELETE FROM cron_jobs WHERE id=? AND name=? AND enabled=0 AND last_run=?"
+                " AND schedule IS ? AND expression IS ?",
+                (row["id"], row["name"], row["last_run"], row["schedule"], row["expression"]),
+            ).rowcount]
+            if gone:
+                journal = cron_cleanup_journal(data_root)
+                journal.parent.mkdir(parents=True, exist_ok=True)
+                records = "".join(json.dumps({
+                    "ts": now.isoformat(), "user": workspace.parent.name,
+                    **{field: row[field] for field in ("id", "name", "last_run", "last_status")},
+                    "incidents": missing.get(row["id"], []),
+                }) + "\n" for row in gone)
+                # ASCII: обрыв записи не испортит кодировку всего файла.
+                with journal.open("ab+") as handle:
+                    # Оборванный прошлой записью хвост не должен склеиться с новой строкой.
+                    if handle.tell() and os.pread(handle.fileno(), 1, handle.tell() - 1) != b"\n":
+                        records = "\n" + records
+                    handle.write(records.encode("ascii"))
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            con.execute("COMMIT")
+        except BaseException:
+            con.execute("ROLLBACK")
+            raise
+    finally:
+        con.close()
+    return len(gone)
+
+
+def clean_jira_cron(data_root: Path, receipt: Mapping, now: datetime) -> dict:
+    """Удаляет отработавшие jira-analysis-* после развёртки без ошибок и обрезки."""
+    deleted = 0
+    errors: list[str] = []
+    if receipt.get("errors") or receipt.get("truncated"):
+        return {"deleted": 0, "errors": []}
+    for workspace in volume_janitor.workspace_dirs(data_root):
+        user = workspace.parent.name
+        source = (receipt.get("sources") or {}).get(user) or {}
+        if (source.get("source_status") or {}).get("cron") != SOURCE_OK:
+            continue
+        try:
+            deleted += _clean_user_jira_cron(data_root, workspace, now)
+        except Exception as exc:  # one broken workspace must not stop the others
+            errors.append(f"{user}: {type(exc).__name__}")
+    return {"deleted": deleted, "errors": errors}
+
+
 _TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 _TURN_END = ("turn_error", "turn_cancelled", "turn_final_response")
 _TRACE_LAG = timedelta(minutes=15)
@@ -2637,6 +2829,7 @@ def _cron_runs(data_root: Path, wanted: set, now: datetime) -> dict:
         refs = {ref for owner, ref in wanted if owner == user}
         if not refs:
             continue
+        removed = _removed_cron_names(data_root, user)
         con = _connect_ro(workspace / "cron" / "jobs.db")
         if con is None:
             continue
@@ -2646,6 +2839,7 @@ def _cron_runs(data_root: Path, wanted: set, now: datetime) -> dict:
                 " FROM cron_runs r LEFT JOIN cron_jobs j ON j.id = r.job_id"
             )
             for job_id, name, start, finish, status, output in rows:
+                name = name or removed.get(str(job_id))
                 matched = refs.intersection((str(job_id), name))
                 if not matched:
                     continue

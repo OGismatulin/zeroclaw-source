@@ -763,7 +763,8 @@ MAX_UPLOAD_REQUEST_SIZE = MAX_UPLOAD_SIZE + MAX_UPLOAD_FRAMING_SIZE
 # v3-101 = graylog__aggregate allowed: daily error counts of all prod services.
 # v3-102 = catalog v17: kimi-k3.2-flash, subq-savant-1.5, deepseek-v4.1-flash-fast (fallbacks, windows).
 # v3-103 = photos for chat models without vision go to opencode.argon (subscription), albums up to 16.
-CURRENT_CONFIG_MARKER = "v3-103"
+# v3-104 = jira_html_worker on opencode.html with the openai.codex fallback.
+CURRENT_CONFIG_MARKER = "v3-104"
 
 MAX_HTTP_THREADS = 64
 BODY_READ_DEADLINE_SECS = 120.0
@@ -6197,6 +6198,18 @@ class IncidentSweeper:
         else:
             self._fail_streak = 0
             self._alerted_this_streak = False
+        try:
+            cleaned = zeroclaw_incidents.clean_jira_cron(
+                self._data_root, report, datetime.now(timezone.utc)
+            )
+            who = f" [{'; '.join(cleaned['errors'])}]" if cleaned["errors"] else ""
+            print(
+                "[gateway-manager] cron-cleanup:"
+                f" deleted={cleaned['deleted']} errors={len(cleaned['errors'])}{who}",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[gateway-manager] cron-cleanup failed: {type(exc).__name__}", flush=True)
         return report
 
     def _record_failure(self, threshold: int, error: str, hint: str) -> None:
