@@ -12,7 +12,7 @@ import os
 import re
 import shutil
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -58,6 +58,8 @@ class Rule:
     patterns: tuple[str, ...]
     max_age_days: float
     guard: Callable[[Path], bool] | None = None
+    # other paths that stay or leave together with a match
+    group: Callable[[Path], list[Path]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,13 +169,49 @@ def _dir_size(path: Path) -> int:
     return total
 
 
+def _verdict(
+    workspace: Path, rule: Rule, match: Path, now: float, open_files: set[str]
+) -> str | None:
+    """Why `match` has to stay (a key of the skip counters), None when it is due.
+
+    Asked twice: for the plan and again right before the deletion.
+    """
+    # resolve first: a broken symlink answers False to is_file()/is_dir(), and
+    # skipping it silently would hide a real oddity.
+    try:
+        real = match.resolve(strict=True)
+    except OSError:
+        return "unresolvable"
+    if not (match.is_file() if rule.kind == "file" else match.is_dir()):
+        return "kind"
+    rel = match.relative_to(workspace).as_posix()
+    if is_denied(rel):
+        return "denied"
+    # a symlink on the way would delete a file under another name
+    if real != workspace.resolve() / rel:
+        return "outside"
+    members = [match, *(rule.group(match) if rule.group else [])]
+    if any(_is_held(m.resolve(), rule.kind, open_files) for m in members):
+        return "open"
+    window = max(rule.max_age_days * 86_400.0, MIN_AGE_SECS)
+    if min(entry_age_secs(m, now) for m in members) < window:
+        return "too_young"
+    if rule.kind == "dir" and any(
+        is_denied(entry.relative_to(workspace).as_posix())
+        for entry in match.rglob("*")
+    ):
+        return "denied"
+    if rule.guard is not None and not rule.guard(match):
+        return "guard"
+    return None
+
+
 def plan_workspace(
     workspace: Path,
     rules: Sequence[Rule],
     now: float,
     open_files: set[str],
 ) -> tuple[list[Candidate], dict[str, int]]:
-    ws_real = workspace.resolve()
     plan: list[Candidate] = []
     skipped: dict[str, int] = {
         "denied": 0,
@@ -185,41 +223,19 @@ def plan_workspace(
     }
     seen: set[Path] = set()
     for rule in rules:
-        window = max(rule.max_age_days * 86_400.0, MIN_AGE_SECS)
         for pattern in rule.patterns:
             for match in sorted(workspace.glob(pattern)):
                 if match in seen:
                     continue
-                # resolve first: a broken symlink answers False to is_file()/
-                # is_dir(), and skipping it silently would hide a real oddity.
-                try:
-                    real = match.resolve(strict=True)
-                except OSError:
-                    skipped["unresolvable"] += 1
-                    continue
-                if rule.kind == "file" and not match.is_file():
-                    continue
-                if rule.kind == "dir" and not match.is_dir():
-                    continue
-                rel = match.relative_to(workspace).as_posix()
-                if is_denied(rel):
-                    skipped["denied"] += 1
-                    continue
-                if ws_real not in real.parents:
-                    skipped["outside"] += 1
-                    continue
-                if _is_held(real, rule.kind, open_files):
-                    skipped["open"] += 1
-                    continue
-                age = entry_age_secs(match, now)
-                if age < window:
-                    skipped["too_young"] += 1
-                    continue
-                if rule.guard is not None and not rule.guard(match):
-                    skipped["guard"] += 1
+                reason = _verdict(workspace, rule, match, now, open_files)
+                if reason is not None:
+                    if reason in skipped:
+                        skipped[reason] += 1
                     continue
                 size = match.stat().st_size if rule.kind == "file" else _dir_size(match)
+                age = entry_age_secs(match, now)
                 seen.add(match)
+                rel = match.relative_to(workspace).as_posix()
                 plan.append(Candidate(rule.name, match, rel, size, age))
     return plan, skipped
 
@@ -239,6 +255,180 @@ def jira_run_is_delivered(run_dir: Path) -> bool:
     if not isinstance(data, dict):
         return False
     return data.get("delivery_status") == "complete" or data.get("status") == "delivered"
+
+
+# Mirrors CLOSED in workspace/skills/replicate/scripts/replicate_lib/tasks.py.
+REPLICATE_CLOSED_STATUSES = frozenset({"delivered", "failed", "expired"})
+REPLICATE_MAX_AGE_DAYS = 30.0
+
+# File names come from workspace/skills/catalog-db/scripts/ads_bulk_edit.py.
+_BULK_EDIT_ID_RE = re.compile(
+    r"^(?:plan|apply|batch)-(\d{8}T\d{6}Z-[0-9a-f]{8})[-.]"
+)
+
+
+def _workspace_and_replicate_rel(path: Path) -> tuple[Path, str] | None:
+    """Locate the workspace root for a path under uploads/replicate/."""
+    if path.is_absolute():
+        ancestors = list(path.parents)
+    else:
+        ancestors = [Path(*path.parts[:i]) for i in range(len(path.parts) - 1, -1, -1)]
+    for ancestor in ancestors:
+        try:
+            rel = path.relative_to(ancestor)
+        except ValueError:
+            continue
+        parts = rel.parts
+        if len(parts) >= 3 and parts[0] == "uploads" and parts[1] == "replicate":
+            return ancestor, "/".join(parts)
+    return None
+
+
+def _safe_ref_id(value: object) -> str | None:
+    if (
+        isinstance(value, str)
+        and value
+        and "/" not in value
+        and "\\" not in value
+        and ".." not in value
+    ):
+        return value
+    return None
+
+
+def _read_object(path: Path) -> dict[str, object]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"not a JSON object: {path}")
+    return data
+
+
+def _named_paths(workspace: Path, value: object) -> Iterator[str]:
+    """Real paths behind every string of a JSON value, resolved as the CLI does."""
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, list):
+        for item in value:
+            yield from _named_paths(workspace, item)
+    elif isinstance(value, str):
+        # the whole string, and each word of a saved command line
+        for word in {value, *value.split()}:
+            ref = word.removeprefix("@path:").removeprefix("@data:")
+            if "/" in ref and len(ref) <= 4096:
+                yield os.path.realpath(os.path.join(workspace, ref))
+
+
+def _replicate_use(workspace: Path) -> tuple[list[str], list[str], set[str]] | None:
+    """What Replicate tasks still need: (dirs of long closed tasks, dirs of live
+    tasks, files named by live tasks). None means it cannot be told.
+
+    Live is open or closed less than REPLICATE_MAX_AGE_DAYS ago. `input_file` is
+    a JSON that names the media, only `dub` keeps the media path itself there.
+    """
+    root = workspace / "state" / "replicate"
+    tasks_dir = root / "tasks"
+    closed: list[str] = []
+    live: list[str] = []
+    sources: list[dict[str, object]] = []
+    now = time.time()
+    cutoff = now - REPLICATE_MAX_AGE_DAYS * 86_400.0
+    if tasks_dir.is_symlink():
+        return None
+    try:
+        tasks = sorted(tasks_dir.iterdir()) if tasks_dir.exists() else []
+        for task_file in tasks:
+            if not task_file.name.endswith(".json"):
+                continue
+            if task_file.is_symlink():
+                return None
+            changed_at = task_file.stat().st_mtime
+            task = _read_object(task_file)
+            status = task.get("status")
+            if not isinstance(status, str):
+                return None
+            attempts = [a for a in task.get("attempts") or [] if isinstance(a, dict)]
+            run_ids = [r for a in attempts if (r := _safe_ref_id(a.get("run_id")))]
+            ids = run_ids + [
+                p for a in attempts if (p := _safe_ref_id(a.get("prediction_id")))
+            ]
+            dirs = [f"uploads/replicate/{ref_id}/" for ref_id in ids]
+            if task_id := _safe_ref_id(task.get("task_id")):
+                dirs.append(f"uploads/replicate/dub/{task_id}/")
+            if status in REPLICATE_CLOSED_STATUSES and changed_at <= cutoff:
+                closed += dirs
+                continue
+            live += dirs
+            sources.append(task)
+            inputs = [
+                a.get("input_file") for a in attempts if a.get("model") != "yandex/vot"
+            ]
+            if isinstance(pending := task.get("pending"), dict):
+                inputs.append(pending.get("input_file"))
+            named = [workspace / name for name in inputs if isinstance(name, str)]
+            named += [root / "runs" / run_id / "run.json" for run_id in run_ids]
+            sources += [_read_object(path) for path in named]
+        # a chain interrupted before it got a task is resumed from its run.json
+        sources += [
+            _read_object(path)
+            for path in root.glob("runs/*/run.json")
+            if path.stat().st_mtime > cutoff
+        ]
+        # `@file:<id>` works until the upload expires on Replicate
+        uploads = root / "files.jsonl"
+        lines = uploads.read_text(encoding="utf-8") if uploads.exists() else ""
+        for line in lines.splitlines():
+            try:
+                record = json.loads(line)
+                if record["expires_at"] > now:
+                    sources.append(record)
+            except (ValueError, KeyError, TypeError):
+                continue
+        used = {path for item in sources for path in _named_paths(workspace, item)}
+    except (OSError, ValueError, TypeError):
+        return None
+    return closed, live, used
+
+
+def replicate_upload_is_deletable(path: Path) -> bool:
+    """Fail-closed guard for uploads/replicate/**.
+
+    Deletable only when the file lies in the output directory of a task closed
+    long enough ago and no live task made or names it. Files without a task
+    stay: the owner allowed closed tasks only.
+    """
+    located = _workspace_and_replicate_rel(path)
+    if located is None:
+        return False
+    workspace, rel_posix = located
+    use = _replicate_use(workspace)
+    if use is None:
+        return False
+    closed, live, used = use
+    return (
+        rel_posix.startswith(tuple(closed))
+        and not rel_posix.startswith(tuple(live))
+        and not _is_held(path.resolve(), "file", used)
+    )
+
+
+def youtube_run_is_deletable(run_dir: Path) -> bool:
+    """Only `delivered` goes, and not while a Replicate task needs the video."""
+    try:
+        data = _read_object(run_dir / "result.json")
+    except (OSError, ValueError):
+        return False
+    # the receipt names its own run: a linked or copied one proves nothing
+    own = f"uploads/youtube/{run_dir.parent.name}/{run_dir.name}/result.json"
+    if data.get("status") != "delivered" or data.get("receipt_path") != own:
+        return False
+    use = _replicate_use(run_dir.parents[3])
+    return use is not None and not _is_held(run_dir.resolve(), "dir", use[2])
+
+
+def bulk_edit_set(path: Path) -> list[Path]:
+    """A plan, its receipt and batches leave together: apply/verify need the plan."""
+    match = _BULK_EDIT_ID_RE.match(path.name)
+    return [] if match is None else list(path.parent.glob(f"*-{match[1]}[-.]*"))
 
 
 RULES: tuple[Rule, ...] = (
@@ -261,6 +451,13 @@ RULES: tuple[Rule, ...] = (
         30.0,
     ),
     Rule(
+        "replicate-uploads",
+        "file",
+        ("uploads/replicate/**/*",),
+        REPLICATE_MAX_AGE_DAYS,
+        guard=replicate_upload_is_deletable,
+    ),
+    Rule(
         "jira-runs",
         "dir",
         ("state/jira_tasks/*/runs/*",),
@@ -279,6 +476,22 @@ RULES: tuple[Rule, ...] = (
         30.0,
     ),
     Rule("sql-scratch", "file", ("state/sql/*",), 30.0),
+    # выгрузки агентов с данными людей; история и реестр лежат рядом и не чистятся
+    Rule("errors-digest-work", "dir", ("state/lalafo_errors_digest/work/*",), 14.0),
+    Rule(
+        "youtube-runs",
+        "dir",
+        ("uploads/youtube/*/run-*",),
+        30.0,
+        guard=youtube_run_is_deletable,
+    ),
+    Rule(
+        "catalog-bulk-edit",
+        "file",
+        ("state/catalog_bulk_edit/*",),
+        90.0,
+        group=bulk_edit_set,
+    ),
 )
 
 
@@ -346,6 +559,7 @@ def sweep(
 ) -> dict[str, object]:
     moment = time.time() if now is None else now
     active = [r for r in rules if rule_names is None or r.name in set(rule_names)]
+    by_name = {rule.name: rule for rule in active}
     wanted = _normalize_users(users)
     held = open_paths()
 
@@ -374,7 +588,12 @@ def sweep(
                 "outcome": "planned",
             }
             bucket = per_rule.setdefault(candidate.rule, {"files": 0, "bytes": 0})
-            if apply:
+            # the plan may be minutes old: ask every question again
+            if apply and _verdict(
+                workspace, by_name[candidate.rule], candidate.path, moment, open_paths()
+            ):
+                row["outcome"] = "kept"
+            elif apply:
                 try:
                     _delete(candidate)
                 except OSError as exc:

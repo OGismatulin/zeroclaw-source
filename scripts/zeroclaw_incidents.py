@@ -273,7 +273,8 @@ def is_expected_gate(error: str, tool: str | None, agent_alias: str | None) -> b
         return False
     if _ATTACHMENT_MISSING_RE.search(error):
         return False
-    if _TIMEOUT_RE.search(error):
+    # A policy refusal quotes the command itself, so `timeout` in it is not an outcome.
+    if not error.startswith(_POLICY_BLOCK_PREFIX) and _TIMEOUT_RE.search(error):
         return False
     if "StateConflict" in error:
         return False
