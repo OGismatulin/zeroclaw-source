@@ -47,6 +47,14 @@ provider_extra = { reasoning_effort = "high" }
 # by AND and every image turn leaves for [multimodal] vision_provider (incident zc-479765ddf18949c5).
 vision = true
 
+[providers.models.opencode.html]
+model = "deepseek-v4.1-flash"
+uri = "https://opencode.ai/zen/go/v1"
+api_key = ""
+provider_extra = { reasoning_effort = "high" }
+vision = true
+fallback = ["openai.codex"]
+
 # UNREFERENCED rollback slot since 2026-08-31: the coordinator moved to
 # [providers.models.openai.codex_coordinator] after a Go rolling-window rate
 # limit stranded a live run. Kept so a repoint of [agents.jira_coordinator] plus
@@ -1038,7 +1046,7 @@ runtime_profile = "jira_analysis"
 mcp_bundles = ["all"]
 
 [agents.jira_html_worker]
-model_provider = "opencode.flash"
+model_provider = "opencode.html"
 risk_profile = "default"
 runtime_profile = "jira_analysis"
 mcp_bundles = ["all"]
