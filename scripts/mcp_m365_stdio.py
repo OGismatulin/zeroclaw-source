@@ -59,10 +59,11 @@ LOCAL_NOTES: dict[str, str] = {
         "of composing a URI. teams:///chats/{chatId}/messages returns at most 50 "
         "messages ordered by last update; a final item with truncated: true means "
         "older and some recent messages are missing, its nextUri is the next page. "
-        "To export a chat to a file run skills/m365/scripts/teams_export.py. A channel "
-        "reply has no URI of its own: .../messages/{replyId} fails with NOT_FOUND and "
-        ".../messages/{parentId}/replies/{replyId} silently returns the parent. Read "
-        "replies with m365__teams_list_channel_messages and parentMessageId."
+        "To export a chat to a file run skills/m365/scripts/teams_export.py. For a "
+        "channel reply use the uri that m365__teams_list_channel_messages returns for "
+        "it, that gives the full text. Do not compose the address yourself: "
+        "teams:///chats/{channelId}/messages/{id} works only for the thread root, with "
+        "a reply id it fails and with /replies/{replyId} it silently returns the root."
     ),
     "chat_message_search": (
         "ZeroClaw: results are candidates from a search index, not a complete list. "
@@ -75,8 +76,12 @@ LOCAL_NOTES: dict[str, str] = {
     ),
     "teams_list_channel_messages": (
         "ZeroClaw: keep each reply's replyToId together with its id. bodyTruncated: "
-        "true means only the preview is available through this connector: say so "
-        "instead of presenting the preview as the full text."
+        "true means the text is a preview: read the full text with m365__read_resource "
+        "on that reply's uri. teamId from search results does not fit every channel: "
+        "on NOT_FOUND take groupId from a link to a message of this channel and pass it "
+        "as teamId; without a link use skills/m365/scripts/teams_export.py as described "
+        "in skills/m365/SKILL.md. The replies list does not contain the root. An empty "
+        "list can mean a wrong parentMessageId, not a thread without replies."
     ),
     "teams_list_chats": (
         "ZeroClaw: members carry displayName and email: use them to match a person "
