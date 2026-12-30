@@ -5098,6 +5098,9 @@ GO_KEY_TRANSPORT_ERRORS = (OSError, ValueError, http.client.HTTPException)
 GO_KEY_LOCK_STUCK_SECS = 900.0
 GO_KEY_DISARM_MARGIN = 15.0
 GO_KEY_MAX_SWITCHES_PER_HOUR = 3
+GO_KEY_UNPAID_SLOT = 3
+GO_KEY_LEVELS = ("pressured", "exhausted", "dead")
+GO_KEY_RECOVERED_AFTER = 3
 GoKeyHttp = Callable[[str, str, dict[str, str], bytes | None, float], tuple[int, bytes]]
 
 
@@ -5139,6 +5142,16 @@ def parse_go_usage(body: bytes) -> dict[str, dict[str, Any]] | None:
             return None
         windows[name] = {"status": raw["status"], "percent": percent, "resets_at": resets_at}
     return windows
+
+
+def go_key_month_spent(windows: dict[str, dict[str, Any]] | None) -> bool:
+    month = (windows or {}).get("monthly")
+    return month is not None and (month["status"] == "rate-limited" or month["percent"] >= 100)
+
+
+def go_key_unpaid(slot: int, row: dict[str, Any]) -> bool:
+    """The router refused the reserve slot itself; a paid slot out of funds still reports its windows."""
+    return slot == GO_KEY_UNPAID_SLOT and row["state"] == "dead" and row["windows"] is None
 
 
 def go_key_403_reason(status: int, body: bytes) -> str:
@@ -5243,24 +5256,22 @@ _GO_KEY_TEMPLATES = dict(
         "Ключ не записан. Вручную: `make opencode-key-use SLOT={new_slot} CONFIRM=1`"
     ),
     no_reserve=(
-        "⛔ **OpenCode Go: ключ на исходе, живого резерва нет**\n\n"
+        "⛔ **OpenCode Go: {title}, живого резерва нет**\n\n"
         "- Активный: слот {slot} (`{mask}`) — {reason}\n"
         "- Резервы: {reserves}\n\n"
-        "Нужен человек: пополнить баланс в opencode.ai/auth или выпустить ключ, "
-        "добавить его в `.env` и выполнить `make opencode-slots-push CONFIRM=1`."
+        "{action}"
     ),
     reserve_thin=(
         "⚠️ **OpenCode Go: резерв на исходе**\n\n"
         "- Активный: слот {slot} (`{mask}`) — {reason}\n"
         "- Резервы: {reserves}\n\n"
-        "Когда активный дойдёт до {switch_at}%, переключаться будет не на что. "
-        "Пополнить баланс в opencode.ai/auth или выпустить ключ, затем `make opencode-slots-push CONFIRM=1`."
+        "Когда активный дойдёт до {switch_at}%, переключаться будет не на что.\n\n"
+        "{action}"
     ),
     reserve_unhealthy=(
         "⚠️ **OpenCode Go: резервный ключ неисправен**\n\n"
         "{lines}\n\n"
-        "На них автопереключение не уйдёт. Заменить ключ в `.env` и выполнить "
-        "`make opencode-slots-push CONFIRM=1`."
+        "На них автопереключение не уйдёт. {action}"
     ),
     probe_misconfigured=(
         "⚠️ **OpenCode Go: проба ключа сломана**\n\n"
@@ -5308,6 +5319,25 @@ _GO_KEY_TEMPLATES = dict(
         "Автопереключение не работает. Логи: `fly logs -a ai-forge-zeroclaw --no-tail | grep go-key`"
     ),
 )
+
+
+_GO_KEY_LEVEL_TITLES = dict(
+    pressured="ключ на исходе",
+    exhausted="месячный лимит исчерпан",
+    dead="ключ не работает",
+)
+_GO_KEY_REPLACE = "Заменить ключ в `.env` и выполнить `make opencode-slots-push CONFIRM=1`."
+_GO_KEY_NEW_KEY = (
+    "Нужен человек: пополнить баланс в opencode.ai/auth или выпустить ключ, "
+    "добавить его в `.env` и выполнить `make opencode-slots-push CONFIRM=1`."
+)
+_GO_KEY_PAY_SLOT = (
+    f"Нужен человек: оплатить третью подписку (слот {GO_KEY_UNPAID_SLOT}) в opencode.ai/auth. "
+    "Не нужно, если заполняется только 5-часовое или недельное окно: оно сбросится само.\n\n"
+    "Ключ слота после оплаты прежний — сторож подхватит его сам. Ключ новый — вписать в `.env` как "
+    f"`OPENCODE_GO_API_KEY_{GO_KEY_UNPAID_SLOT}` и выполнить `make opencode-slots-push CONFIRM=1`."
+)
+_GO_KEY_UNPAID_NOTE = "неоплаченный запас, это ожидаемо; оплатить, когда слоты 1 и 2 исчерпают месячный лимит"
 
 
 _GO_KEY_UNKNOWN_CAUSES = dict(
@@ -5485,8 +5515,15 @@ class GoKeyWatcher:
             )
         else:
             self._close("active_outside_inventory")
+        # The refusal episode belongs to one key: another active key reports its own death.
+        fingerprint = go_key_fingerprint(active)
+        if self._state.get("active_fingerprint", fingerprint) != fingerprint:
+            self._close("no_reserve")
+            self._state["probe_alive_streak"] = 0
+        self._state["active_fingerprint"] = fingerprint
         usage_state, windows, usage_detail = self._usage(active)
         probe_state, probe_detail = self._probe(active)
+        self._state["probe_alive_streak"] = self._state["probe_alive_streak"] + 1 if probe_state == "alive" else 0
         state = combine_go_key_state(usage_state, probe_state)
         if probe_state in ("dead", "probe_misconfigured"):
             detail = probe_detail
@@ -5499,10 +5536,8 @@ class GoKeyWatcher:
         self._state["last_peak"] = peak
         self._state["last_check_at"] = self._clock()
         reserves = {n: self._reserve(key) for n, key in sorted(slots.items()) if key != active}
-        if state == "pressured" and probe_state == "alive" and self._state["episodes"].get("no_reserve") == "dead":
-            self._state["episodes"]["no_reserve"] = "pressured"
         try:
-            outcome = self._decide(mode, slots, reserves, active, active_slot, state, f"{state}: {detail}", peak)
+            outcome = self._decide(mode, slots, reserves, active, active_slot, state, f"{state}: {detail}", windows)
         finally:
             self._report_reserves(slots, reserves)
         if outcome != "unknown":
@@ -5519,8 +5554,9 @@ class GoKeyWatcher:
         active_slot: int | None,
         state: str,
         reason: str,
-        peak: float | None,
+        windows: dict[str, dict[str, Any]] | None,
     ) -> str:
+        peak = max(window["percent"] for window in windows.values()) if windows else None
         label = str(active_slot) if active_slot is not None else "?"
         mask = go_key_mask(active)
         if state == "unknown":
@@ -5540,6 +5576,7 @@ class GoKeyWatcher:
             and peak is not None
             and peak >= self._candidate_max
             and "no_reserve" not in self._state["episodes"]
+            and not self._unverified(reserves)
         ):
             self._episode(
                 "reserve_thin",
@@ -5550,17 +5587,21 @@ class GoKeyWatcher:
                     reason=reason,
                     reserves=self._reserves_text(slots, reserves),
                     switch_at=f"{self._switch_at:g}",
+                    action=self._reserve_action(reserves),
                 ),
             )
         if state == "alive":
             if peak is not None and peak < self._switch_at - GO_KEY_DISARM_MARGIN:
-                self._close("no_reserve", "would_switch")
+                self._close("would_switch")
+                if self._recovered():
+                    self._close("no_reserve")
+            self._rearm("pressured")
             return state
         eligible = roomy if state == "pressured" else self._eligible(reserves, self._switch_at)
         if not eligible:
-            if any(row["state"] in ("unknown", "probe_misconfigured") for row in reserves.values()):
+            if self._unverified(reserves):
                 return self._unknown(label, mask, f"{state}: резерв не проверен")
-            self._no_reserve(slots, reserves, label, mask, reason, state)
+            self._no_reserve(slots, reserves, label, mask, reason, state, windows)
             return "no_reserve"
         if state == "pressured" and self._in_cooldown():
             return "cooldown"
@@ -5573,9 +5614,9 @@ class GoKeyWatcher:
         self._close("switch_storm")
         new_slot = self._pick(slots, reserves, eligible)
         if new_slot is None:
-            if any(row["state"] in ("unknown", "probe_misconfigured") for row in reserves.values()):
+            if self._unverified(reserves):
                 return self._unknown(label, mask, f"{state}: резерв не проверен")
-            self._no_reserve(slots, reserves, label, mask, reason, state)
+            self._no_reserve(slots, reserves, label, mask, reason, state, windows)
             return "no_reserve"
         fields = {
             "old_slot": label,
@@ -5606,6 +5647,22 @@ class GoKeyWatcher:
         self._send("switched", go_key_message("switched", spare=str(spare), **fields))
         return f"switched:{new_slot}"
 
+    @staticmethod
+    def _unverified(reserves: dict[int, dict[str, Any]]) -> bool:
+        return any(row["state"] in ("unknown", "probe_misconfigured") for row in reserves.values())
+
+    @staticmethod
+    def _reserve_action(reserves: dict[int, dict[str, Any]]) -> str:
+        return _GO_KEY_PAY_SLOT if any(go_key_unpaid(n, row) for n, row in reserves.items()) else _GO_KEY_NEW_KEY
+
+    def _recovered(self) -> bool:
+        return self._state["probe_alive_streak"] >= GO_KEY_RECOVERED_AFTER
+
+    def _rearm(self, level: str) -> None:
+        # One live probe between refusals is flapping: only a steady key may report its death again.
+        if self._recovered() and self._state["episodes"].get("no_reserve") == "dead":
+            self._state["episodes"]["no_reserve"] = level
+
     def _no_reserve(
         self,
         slots: dict[int, str],
@@ -5614,13 +5671,19 @@ class GoKeyWatcher:
         mask: str,
         reason: str,
         state: str,
+        windows: dict[str, dict[str, Any]] | None,
     ) -> None:
+        spent = [windows, *(row["windows"] for row in reserves.values() if row["state"] != "dead")]
+        level = "exhausted" if state == "pressured" and all(map(go_key_month_spent, spent)) else state
+        if state != "dead":
+            self._rearm(level)
         self._episode(
             "no_reserve",
             go_key_message(
-                "no_reserve", slot=label, mask=mask, reason=reason, reserves=self._reserves_text(slots, reserves)
+                "no_reserve", slot=label, mask=mask, reason=reason, reserves=self._reserves_text(slots, reserves),
+                title=_GO_KEY_LEVEL_TITLES[level], action=self._reserve_action(reserves),
             ),
-            level=state,
+            level=level,
         )
 
     def _unknown(self, label: str, mask: str, reason: str) -> str:
@@ -5690,7 +5753,14 @@ class GoKeyWatcher:
             go_key_message(
                 "reserve_unhealthy",
                 lines="\n".join(
-                    f"- Слот {n} (`{go_key_mask(slots[n])}`) — {reserves[n]['detail']}" for n in fresh
+                    f"- Слот {n} (`{go_key_mask(slots[n])}`) — {reserves[n]['detail']}"
+                    + (f" ({_GO_KEY_UNPAID_NOTE})" if go_key_unpaid(n, reserves[n]) else "")
+                    for n in fresh
+                ),
+                action=(
+                    "Сейчас делать ничего не нужно."
+                    if all(go_key_unpaid(n, reserves[n]) for n in fresh)
+                    else _GO_KEY_REPLACE
                 ),
             ),
         )
@@ -5832,7 +5902,11 @@ class GoKeyWatcher:
     def _episode(self, kind: str, message: str, level: str = "open") -> None:
         episodes = self._state["episodes"]
         stored = episodes.get(kind)
-        if stored is not None and not (stored == "pressured" and level == "dead"):
+        if stored is not None and not (
+            stored in GO_KEY_LEVELS
+            and level in GO_KEY_LEVELS
+            and GO_KEY_LEVELS.index(level) > GO_KEY_LEVELS.index(stored)
+        ):
             return
         if self._send(kind, message):
             episodes[kind] = level
@@ -5851,7 +5925,7 @@ class GoKeyWatcher:
         for name, kind in (("episodes", dict), ("slots", dict), ("switches", list)):
             if not isinstance(data.get(name), kind):
                 data[name] = kind()
-        for name in ("unknown_streak", "error_streak"):
+        for name in ("unknown_streak", "error_streak", "probe_alive_streak"):
             if not isinstance(data.get(name), int):
                 data[name] = 0
         return data
