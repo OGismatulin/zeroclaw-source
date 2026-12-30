@@ -6,11 +6,15 @@ See docs/superpowers/specs/2026-08-26-volume-retention-janitor-design.md
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fnmatch
 import json
 import os
 import re
+import secrets
 import shutil
+import stat
+import subprocess
 import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
@@ -19,6 +23,10 @@ from pathlib import Path
 
 # No rule may ever delete something younger than this, whatever its window is.
 MIN_AGE_SECS = 86_400.0
+
+# /zeroclaw-data/code-repos: shared clones, only measured and never swept.
+CODE_REPOS_WARN_BYTES = 6 * 1024**3
+CODE_REPOS_TIMEOUT_SECONDS = 30
 
 _USER_DIR_RE = re.compile(r"^tg_\d+$")
 
@@ -168,6 +176,37 @@ def _dir_size(path: Path) -> int:
             except OSError:
                 continue
     return total
+
+
+def measure_code_repos(data_root: Path) -> tuple[str, int | None]:
+    """("ok", allocated bytes), ("absent", None) or ("unknown", None), never partial."""
+    path = data_root / "code-repos"
+    try:
+        before = path.lstat()
+    except FileNotFoundError:
+        return "absent", None
+    except OSError:
+        return "unknown", None
+    if not stat.S_ISDIR(before.st_mode):
+        return "unknown", None
+    try:
+        done = subprocess.run(
+            ["/usr/bin/du", "-s", "-x", "-P", "-B1", "--", str(path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=CODE_REPOS_TIMEOUT_SECONDS,
+            check=False,
+        )
+        size = re.fullmatch(
+            rb"([0-9]+)\t" + re.escape(os.fsencode(path)) + rb"\n", done.stdout
+        )
+        if done.returncode != 0 or size is None:
+            return "unknown", None
+        if not os.path.samestat(before, path.lstat()):
+            return "unknown", None
+    except (OSError, subprocess.SubprocessError):
+        return "unknown", None
+    return "ok", int(size[1])
 
 
 def _verdict(
@@ -513,14 +552,30 @@ def _write_report(
         "skipped": skipped,
         "candidates": list(rows),
     }
-    report_dir = workspace / "state" / "retention"
+    tmp = f"last-run.json.{secrets.token_hex(8)}.tmp"
+    as_dir = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
-        report_dir.mkdir(parents=True, exist_ok=True)
-        tmp = report_dir / "last-run.json.tmp"
-        tmp.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        tmp.replace(report_dir / "last-run.json")
+        # descriptors and no links: the workspace is agent-writable and must not
+        # steer this write into the shared trees
+        parent = os.open(workspace, as_dir)
+        try:
+            for name in ("state", "retention"):
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(name, dir_fd=parent)
+                child = os.open(name, as_dir, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            new = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            fd = os.open(tmp, new, 0o666, dir_fd=parent)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump(payload, handle, ensure_ascii=False, indent=2)
+                os.replace(tmp, "last-run.json", src_dir_fd=parent, dst_dir_fd=parent)
+            except OSError:
+                os.unlink(tmp, dir_fd=parent)
+                raise
+        finally:
+            os.close(parent)
     except OSError as exc:
         return str(exc)
     return None
@@ -603,6 +658,7 @@ def sweep(
             )
 
     usage = shutil.disk_usage(data_root)
+    code_repos_status, code_repos_bytes = measure_code_repos(data_root)
     return {
         "dry_run": not apply,
         "scanned_workspaces": workspaces,
@@ -618,6 +674,8 @@ def sweep(
         "candidates": candidates,
         "free_bytes": usage.free,
         "total_bytes": usage.total,
+        "code_repos_status": code_repos_status,
+        "code_repos_bytes": code_repos_bytes,
     }
 
 

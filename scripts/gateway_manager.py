@@ -3125,9 +3125,8 @@ class GatewayManagerServer:
             }
 
         candidates = sorted(
-            d.name
-            for d in workspaces_root.iterdir()
-            if d.is_dir() and d.name.startswith("tg_")
+            workspace.parent.name
+            for workspace in volume_janitor.workspace_dirs(self.settings.data_root)
         )
         targets = [u for u in candidates if u not in exclude]
         skipped = sorted(u for u in candidates if u in exclude)
@@ -5007,6 +5006,8 @@ class VolumeJanitor:
             return {"errors": [{"error": str(exc)}]}
         free = int(report.get("free_bytes", 0) or 0)
         total = int(report.get("total_bytes", 0) or 0)
+        status = report.get("code_repos_status")
+        size = report.get("code_repos_bytes")
         print(
             "[gateway-manager] janitor:"
             f" dry_run={report.get('dry_run')}"
@@ -5014,7 +5015,9 @@ class VolumeJanitor:
             f" deleted={report.get('deleted')}"
             f" failed={report.get('failed')}"
             f" freed_mib={int(report.get('freed_bytes', 0)) // (1024 * 1024)}"
-            f" free_mib={free // (1024 * 1024)}",
+            f" free_mib={free // (1024 * 1024)}"
+            f" code_repos_status={status or 'unknown'}"
+            f" code_repos_bytes={'unknown' if size is None else size}",
             flush=True,
         )
         if report.get("errors"):
@@ -5029,6 +5032,20 @@ class VolumeJanitor:
                 f"data volume free space is {free * 100 // total}%"
                 f" ({free // (1024 * 1024)} MiB)",
                 "Review retention windows or resize the Fly volume",
+            )
+        limit = volume_janitor.CODE_REPOS_WARN_BYTES
+        if status == "ok" and type(size) is int and size >= limit:
+            self._emit(
+                "code_repos_large",
+                f"code-repos: {size} bytes (threshold {limit} bytes)",
+                "Check repository sizes, branches and local changes before any cleanup",
+            )
+        elif status == "unknown":
+            self._emit(
+                "code_repos_measurement_failed",
+                "Cannot measure code-repos size",
+                "Check du, directory access and measurement timeout;"
+                " a clone updated during the measurement also fails it",
             )
         return report
 
@@ -6773,6 +6790,8 @@ class _RuntimeRequestHandler(BaseHTTPRequestHandler):
         self._write_json_safely(status_code, payload)
 
     def _dispatch_get(self) -> tuple[int, dict[str, object]]:
+        if self.path == "/health/cron":
+            return 200, half_hourly_cron_state(self.server.app.settings.data_root)
         if self.path != "/health":
             return self.server.app._manager_error(
                 status_code=404,
@@ -7093,31 +7112,74 @@ class _RuntimeRequestHandler(BaseHTTPRequestHandler):
 WARMUP_EXCLUDED_USERS = frozenset({"tg_99999"})
 
 
+HALF_HOURLY = "*/30 * * * *"
+
+
+def _cron_rows(workspace: Path, query: str, *args: str) -> list[tuple[Any, ...]]:
+    """Read-only query to this workspace's own cron database."""
+    db = workspace / "cron" / "jobs.db"
+    if not db.is_file():
+        return []
+    real = db.resolve()
+    if real != workspace.resolve() / "cron" / "jobs.db":
+        print(
+            f"[gateway-manager] cron-db: {workspace.parent.name} jobs.db "
+            "skipped: symlink",
+            flush=True,
+        )
+        return []
+    uri = f"{real.as_uri()}?mode=ro"
+    with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+        return conn.execute(query, args).fetchall()
+
+
+def half_hourly_cron_state(data_root: Path) -> dict[str, object]:
+    """Public: a count and the earliest due time, no users and no job names."""
+    status, due = "ok", []
+    for workspace in volume_janitor.workspace_dirs(data_root):
+        user = workspace.parent.name
+        if user in WARMUP_EXCLUDED_USERS:
+            continue
+        errors: list[Exception] = []
+        try:
+            rows = _cron_rows(
+                workspace,
+                "SELECT next_run FROM cron_jobs WHERE enabled = 1 AND expression = ?",
+                HALF_HOURLY,
+            )
+        except (OSError, sqlite3.Error) as exc:
+            rows, errors = [], [exc]
+        # one bad date must not hide the other jobs of the same database
+        for (next_run,) in rows:
+            try:
+                due.append(datetime.fromisoformat(next_run).astimezone(timezone.utc))
+            except (TypeError, ValueError) as exc:
+                errors.append(exc)
+        for failure in errors:
+            status = "unknown"
+            print(
+                f"[gateway-manager] cron-health: {user} jobs.db unreadable: {failure}",
+                flush=True,
+            )
+    return {
+        "status": status,
+        "half_hourly_jobs": len(due),
+        "oldest_due_at": min(due).isoformat(timespec="seconds") if due else None,
+    }
+
+
 def users_with_enabled_cron(data_root: Path) -> list[str]:
     users: list[str] = []
     # only real tg_<id> dirs: a copy or a link would run the same cron twice
     for workspace in volume_janitor.workspace_dirs(data_root):
         user = workspace.parent.name
-        db = workspace / "cron" / "jobs.db"
         if user in WARMUP_EXCLUDED_USERS:
             continue
         try:
-            if not db.is_file():
-                continue
-            real = db.resolve()
-            if real != workspace.resolve() / "cron" / "jobs.db":
-                print(
-                    f"[gateway-manager] boot-warmup: {user} jobs.db skipped: symlink",
-                    flush=True,
-                )
-                continue
-            uri = f"{real.as_uri()}?mode=ro"
-            with contextlib.closing(
-                sqlite3.connect(uri, uri=True, timeout=5.0)
-            ) as conn:
-                query = "SELECT 1 FROM cron_jobs WHERE enabled = 1 LIMIT 1"
-                if conn.execute(query).fetchone():
-                    users.append(user)
+            if _cron_rows(
+                workspace, "SELECT 1 FROM cron_jobs WHERE enabled = 1 LIMIT 1"
+            ):
+                users.append(user)
         except (OSError, sqlite3.Error) as exc:
             print(
                 f"[gateway-manager] boot-warmup: {user} jobs.db unreadable: {exc}",
