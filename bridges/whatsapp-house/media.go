@@ -67,7 +67,19 @@ func DownloadMedia(ctx context.Context, dl Downloader, msg Event, dir string, ma
 	return downloadMedia(ctx, dl, msg, dir, maxBytes, freeBytes, []time.Duration{0, 2 * time.Second, 10 * time.Second})
 }
 func downloadMedia(ctx context.Context, dl Downloader, msg Event, dir string, maxBytes int64, freeBytes func() uint64, delays []time.Duration) Event {
+	return downloadMediaAt(ctx, dl, msg, dir, maxBytes, freeBytes, delays, time.Now)
+}
+
+// Retention counts from the original send time; copies and retries never extend it.
+func expiredMedia(sent, now time.Time) bool { return now.After(sent.Add(90 * 24 * time.Hour)) }
+
+func downloadMediaAt(ctx context.Context, dl Downloader, msg Event, dir string, maxBytes int64, freeBytes func() uint64, delays []time.Duration, now func() time.Time) Event {
 	out := Event{Kind: "media", ChatJID: msg.ChatJID, TargetID: msg.MsgID, MediaMime: msg.MediaMime, MediaStatus: "failed", Source: msg.Source}
+	date, err := time.Parse(time.RFC3339, msg.SentAt)
+	if err == nil && expiredMedia(date, now()) {
+		out.MediaStatus = "expired"
+		return out
+	}
 	if msg.MediaBytes < 0 || msg.MediaBytes > maxBytes {
 		out.MediaStatus = "too_large"
 		return out
@@ -80,7 +92,6 @@ func downloadMedia(ctx context.Context, dl Downloader, msg Event, dir string, ma
 	if body == nil {
 		return out
 	}
-	date, err := time.Parse(time.RFC3339, msg.SentAt)
 	if err != nil {
 		return out
 	}
@@ -95,6 +106,10 @@ func downloadMedia(ctx context.Context, dl Downloader, msg Event, dir string, ma
 		case <-ctx.Done():
 			return out
 		case <-time.After(delay):
+		}
+		if expiredMedia(date, now()) {
+			out.MediaStatus = "expired"
+			return out
 		}
 		f, err := os.CreateTemp(filepath.Dir(path), ".download-*")
 		if err != nil {
@@ -117,6 +132,11 @@ func downloadMedia(ctx context.Context, dl Downloader, msg Event, dir string, ma
 			if info.Size() > maxBytes {
 				os.Remove(f.Name())
 				out.MediaStatus = "too_large"
+				return out
+			}
+			if expiredMedia(date, now()) {
+				os.Remove(f.Name())
+				out.MediaStatus = "expired"
 				return out
 			}
 			if os.Rename(f.Name(), path) == nil {
