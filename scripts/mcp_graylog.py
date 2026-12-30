@@ -609,6 +609,12 @@ def _diagnose_microsoft_html(text: str) -> str:
     return f"<title>{title}</title>  {hint}"
 
 
+def _check_authorize_status(status: int, step: str) -> None:
+    """Throttling or an outage at Microsoft says nothing about the session: retry later."""
+    if status == 429 or 500 <= status < 600:
+        raise SilentSSOFailure(f"{step}: status={status}")
+
+
 async def _silent_pomerium_refresh(
     *,
     client: httpx.AsyncClient,
@@ -678,6 +684,7 @@ async def _silent_pomerium_refresh(
         },
     )
     if r.status_code != 302:
+        _check_authorize_status(r.status_code, "pomerium step3")
         diagnosis = f"pomerium step3: status={r.status_code}"
         ms_session.mark_expired(diagnosis)
         raise MSSessionExpired(diagnosis)
@@ -739,6 +746,9 @@ async def _silent_pomerium_refresh(
                 f"pomerium step4: access denied (403) on "
                 f"{p_loc.hostname!r}: {_redact_url(loc)}"
             )
+        if 400 <= st < 600:
+            # An error response may still set a cookie: never publish it.
+            raise SilentSSOFailure(f"pomerium step4: status={st}")
         harvested = _harvest_pomerium_cookies(client.cookies, base_host)
         if harvested:
             break
@@ -857,6 +867,7 @@ async def silent_sso_refresh(
         r = await client.get(authorize_url, headers={**_SILENT_SSO_HEADERS,
                                                        "Referer": f"{base}/"})
         if r.status_code != 302:
+            _check_authorize_status(r.status_code, "step2")
             diagnosis = _diagnose_microsoft_html(r.text) if r.text.startswith("<") else \
                         f"non-redirect status={r.status_code}"
             ms_session.mark_expired(diagnosis)
@@ -970,11 +981,13 @@ class SilentSSORefresh:
                 timeout=self.ITERATION_TIMEOUT_S,
             )
         except MSSessionExpired as exc:
+            self._callback_denied = False
             self.status = "expired"
             self.last_error = str(exc)
             await self._maybe_alert(str(exc))
             return
         except PerimeterUnsupported as exc:
+            self._callback_denied = False
             self.status = "perimeter_unsupported"
             self.last_error = str(exc)
             try:
@@ -993,6 +1006,7 @@ class SilentSSORefresh:
                 pass
             return
         except SilentSSOFailure as exc:
+            self._callback_denied = False
             self.status = "network_error"
             self.last_error = str(exc)
             try:
@@ -1001,6 +1015,7 @@ class SilentSSORefresh:
                 pass
             return
         except (httpx.ConnectError, httpx.TimeoutException, httpx.RemoteProtocolError) as exc:
+            self._callback_denied = False
             self.status = "network_error"
             self.last_error = f"network: {exc}"
             try:
@@ -1010,6 +1025,7 @@ class SilentSSORefresh:
             return
         except Exception as exc:  # noqa: BLE001 - anything else kills the thread
             # ReadError/WriteError/ProxyError/hung iteration (TimeoutError) etc.
+            self._callback_denied = False
             self.status = "network_error"
             self.last_error = f"{type(exc).__name__}: {exc}"
             try:

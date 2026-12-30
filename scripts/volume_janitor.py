@@ -57,7 +57,8 @@ class Rule:
     kind: str  # "file" | "dir"
     patterns: tuple[str, ...]
     max_age_days: float
-    guard: Callable[[Path], bool] | None = None
+    # (workspace, match)
+    guard: Callable[[Path, Path], bool] | None = None
     # other paths that stay or leave together with a match
     group: Callable[[Path], list[Path]] | None = None
 
@@ -201,7 +202,7 @@ def _verdict(
         for entry in match.rglob("*")
     ):
         return "denied"
-    if rule.guard is not None and not rule.guard(match):
+    if rule.guard is not None and not rule.guard(workspace, match):
         return "guard"
     return None
 
@@ -261,27 +262,13 @@ def jira_run_is_delivered(run_dir: Path) -> bool:
 REPLICATE_CLOSED_STATUSES = frozenset({"delivered", "failed", "expired"})
 REPLICATE_MAX_AGE_DAYS = 30.0
 
+# `task ask` saves the --mux-video path unquoted, so a name with spaces is only here
+_MUX_VIDEO_RE = re.compile(r"--mux-video (.+) --confirm-")
+
 # File names come from workspace/skills/catalog-db/scripts/ads_bulk_edit.py.
 _BULK_EDIT_ID_RE = re.compile(
     r"^(?:plan|apply|batch)-(\d{8}T\d{6}Z-[0-9a-f]{8})[-.]"
 )
-
-
-def _workspace_and_replicate_rel(path: Path) -> tuple[Path, str] | None:
-    """Locate the workspace root for a path under uploads/replicate/."""
-    if path.is_absolute():
-        ancestors = list(path.parents)
-    else:
-        ancestors = [Path(*path.parts[:i]) for i in range(len(path.parts) - 1, -1, -1)]
-    for ancestor in ancestors:
-        try:
-            rel = path.relative_to(ancestor)
-        except ValueError:
-            continue
-        parts = rel.parts
-        if len(parts) >= 3 and parts[0] == "uploads" and parts[1] == "replicate":
-            return ancestor, "/".join(parts)
-    return None
 
 
 def _safe_ref_id(value: object) -> str | None:
@@ -314,22 +301,22 @@ def _named_paths(workspace: Path, value: object) -> Iterator[str]:
         # the whole string, and each word of a saved command line
         for word in {value, *value.split()}:
             ref = word.removeprefix("@path:").removeprefix("@data:")
-            if "/" in ref and len(ref) <= 4096:
+            # a bare name counts too: it may be a symlink in the workspace root
+            if len(ref) <= 4096:
                 yield os.path.realpath(os.path.join(workspace, ref))
 
 
-def _replicate_use(workspace: Path) -> tuple[list[str], list[str], set[str]] | None:
-    """What Replicate tasks still need: (dirs of long closed tasks, dirs of live
-    tasks, files named by live tasks). None means it cannot be told.
+def _replicate_use(workspace: Path) -> tuple[list[str], set[str]] | None:
+    """What live Replicate tasks still need: (their dirs, files they name).
+    None means it cannot be told.
 
     Live is open or closed less than REPLICATE_MAX_AGE_DAYS ago. `input_file` is
     a JSON that names the media, only `dub` keeps the media path itself there.
     """
     root = workspace / "state" / "replicate"
     tasks_dir = root / "tasks"
-    closed: list[str] = []
     live: list[str] = []
-    sources: list[dict[str, object]] = []
+    sources: list[object] = []
     now = time.time()
     cutoff = now - REPLICATE_MAX_AGE_DAYS * 86_400.0
     if tasks_dir.is_symlink():
@@ -355,7 +342,6 @@ def _replicate_use(workspace: Path) -> tuple[list[str], list[str], set[str]] | N
             if task_id := _safe_ref_id(task.get("task_id")):
                 dirs.append(f"uploads/replicate/dub/{task_id}/")
             if status in REPLICATE_CLOSED_STATUSES and changed_at <= cutoff:
-                closed += dirs
                 continue
             live += dirs
             sources.append(task)
@@ -364,6 +350,7 @@ def _replicate_use(workspace: Path) -> tuple[list[str], list[str], set[str]] | N
             ]
             if isinstance(pending := task.get("pending"), dict):
                 inputs.append(pending.get("input_file"))
+                sources.append(_MUX_VIDEO_RE.findall(str(pending.get("command"))))
             named = [workspace / name for name in inputs if isinstance(name, str)]
             named += [root / "runs" / run_id / "run.json" for run_id in run_ids]
             sources += [_read_object(path) for path in named]
@@ -386,43 +373,34 @@ def _replicate_use(workspace: Path) -> tuple[list[str], list[str], set[str]] | N
         used = {path for item in sources for path in _named_paths(workspace, item)}
     except (OSError, ValueError, TypeError):
         return None
-    return closed, live, used
+    return live, used
 
 
-def replicate_upload_is_deletable(path: Path) -> bool:
+def replicate_upload_is_deletable(workspace: Path, path: Path) -> bool:
     """Fail-closed guard for uploads/replicate/**.
 
-    Deletable only when the file lies in the output directory of a task closed
-    long enough ago and no live task made or names it. Files without a task
-    stay: the owner allowed closed tasks only.
+    Deletable unless a live task made or names it. Files without a task go too
+    (owner, 2026-12-30).
     """
-    located = _workspace_and_replicate_rel(path)
-    if located is None:
-        return False
-    workspace, rel_posix = located
     use = _replicate_use(workspace)
     if use is None:
         return False
-    closed, live, used = use
+    live, used = use
+    rel = path.relative_to(workspace).as_posix()
+    return not rel.startswith(tuple(live)) and not _is_held(path.resolve(), "file", used)
+
+
+def youtube_run_is_deletable(workspace: Path, run_dir: Path) -> bool:
+    """Any status goes (owner, 2026-12-30), but not while a Replicate task needs it.
+
+    A run with a symlink inside stays: a task may read its file through that name.
+    """
+    use = _replicate_use(workspace)
     return (
-        rel_posix.startswith(tuple(closed))
-        and not rel_posix.startswith(tuple(live))
-        and not _is_held(path.resolve(), "file", used)
+        use is not None
+        and not _is_held(run_dir.resolve(), "dir", use[1])
+        and not any(entry.is_symlink() for entry in run_dir.rglob("*"))
     )
-
-
-def youtube_run_is_deletable(run_dir: Path) -> bool:
-    """Only `delivered` goes, and not while a Replicate task needs the video."""
-    try:
-        data = _read_object(run_dir / "result.json")
-    except (OSError, ValueError):
-        return False
-    # the receipt names its own run: a linked or copied one proves nothing
-    own = f"uploads/youtube/{run_dir.parent.name}/{run_dir.name}/result.json"
-    if data.get("status") != "delivered" or data.get("receipt_path") != own:
-        return False
-    use = _replicate_use(run_dir.parents[3])
-    return use is not None and not _is_held(run_dir.resolve(), "dir", use[2])
 
 
 def bulk_edit_set(path: Path) -> list[Path]:
@@ -462,7 +440,7 @@ RULES: tuple[Rule, ...] = (
         "dir",
         ("state/jira_tasks/*/runs/*",),
         30.0,
-        guard=jira_run_is_delivered,
+        guard=lambda _workspace, run_dir: jira_run_is_delivered(run_dir),
     ),
     Rule("commits-digest-state", "dir", ("state/lalafo_commits_digest/*",), 30.0),
     Rule(

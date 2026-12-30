@@ -15,16 +15,21 @@ from contextlib import closing
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
+from itertools import chain
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 import argparse
+import ast
 import hashlib
 import fcntl
 import time
 import unicodedata
+import warnings
 import json
 import os
+import posixpath
 import re
 import shlex
 import sqlite3
@@ -461,7 +466,20 @@ def _is_grep_no_match(command: object, output: object, error: object) -> bool:
     return not message or bool(status and status[1] == "1" and status.end() == len(message))
 
 
-def _offer_gate_reason(user: str, command: object, output: object, error: object) -> str | None:
+_RUN_NO_TARGETS_RE = re.compile(
+    r"exit status 7: Юзер [0-9]+ · (?:stage|prod) · уровень [2-9]\n"
+    r"❌ ОТКАЗ, гейты: \['no_targets'\]\nНичего не отправлялось\.\n?"
+)
+
+
+def _run_gate_reason(output: object, error: object) -> str | None:
+    # stderr пуст — shell переносит stdout в error, output остаётся пустой строкой.
+    if output != "" or not isinstance(error, str):
+        return None
+    return "run_no_targets" if _RUN_NO_TARGETS_RE.fullmatch(error.replace("\r\n", "\n")) else None
+
+
+def _micromarket_gate_reason(user: str, command: object, output: object, error: object) -> str | None:
     if (not isinstance(command, str) or not re.fullmatch(r"""[\w ./=+'"-]+""", command)
             or not isinstance(error, str)):
         return None
@@ -470,10 +488,12 @@ def _offer_gate_reason(user: str, command: object, output: object, error: object
     except ValueError:
         return None
     workspace = f"/zeroclaw-data/workspaces/{user}/workspace/"
-    if (len(argv) < 3 or argv[0] != "python3" or argv[2] != "offer"
+    if (len(argv) < 3 or argv[0] != "python3" or argv[2] not in ("offer", "run")
             or argv[1].removeprefix(workspace).removeprefix("./")
             != "skills/micromarket-db/scripts/micromarket_levels.py"):
         return None
+    if argv[2] == "run":
+        return _run_gate_reason(output, error)
     lines = _EXIT_STATUS_RE.sub("", error, count=1).splitlines()
     prefix = "RETRO_TOOL_OUTCOME "
     if len(lines) != 2 or not lines[1].startswith(prefix):
@@ -562,7 +582,7 @@ def normalize_trace_row(row: dict, user: str) -> Incident | None:
         gate, gate_reason = True, "no_match"
     if (native and not gate and kind == "tool_failure" and tool == "shell"
             and row.get("message") == "tool failed: shell" and diagnostic is None):
-        gate_reason = _offer_gate_reason(user, command, attrs.get("output"), attrs.get("error"))
+        gate_reason = _micromarket_gate_reason(user, command, attrs.get("output"), attrs.get("error"))
         gate = gate_reason is not None
     if not gate and kind == "provider_failure" and clipped_error.strip() == _CANCELLED_BY_USER:
         gate, gate_reason = True, "cancelled"
@@ -1322,6 +1342,426 @@ def _tool_arguments(attrs: dict) -> dict:
     return {}
 
 
+# --- Аудит чтения: видимые в трассе попытки читать чужие данные. Это не песочница.
+
+_PATH_FIELDS = {
+    "file_read": "path", "content_search": "path", "image_info": "path",
+    "glob_search": "pattern", "lalafo-db__query_file": "sql_file", "shell": "command",
+}
+_PATH_ARG_LIMIT = 65536
+_PATH_LIMIT = 4096
+_SAFE_PATH_RE = re.compile(r"[\w .\-/*]+")
+_PATH_HINT_RE = re.compile(r"/|\.\.|zeroclaw-data|\\|file:")
+_HEREDOC_RE = re.compile(r"""<<-?[ \t]*(['"]?)((?!\d)[\w-]+)\1""")
+_SHELL_PREFIXES = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "time", "sudo",
+                   "nohup", "timeout"}
+_WRITE_ONLY = {"mkdir", "touch", "rm", "rmdir", "tee", "chmod", "chown"}
+# у curl файл в этих значениях только после @ или <; в следующих файла нет вовсе
+_CURL_DATA = {"-d", "-F", "-H", "--data", "--data-ascii", "--data-binary", "--data-urlencode",
+              "--form", "--header", "--json"}
+_CURL_TEXT = {"-A", "-X", "-o", "-u", "--data-raw", "--form-string", "--output", "--user-agent",
+              "--request", "--user"}
+_AUDIT_FIELDS = {"kind", "id", "ts", "user", "tool", "path", "evidence"}
+
+
+def _unsafe_path(path: str) -> bool:
+    return (len(path) > _PATH_LIMIT or not _SAFE_PATH_RE.fullmatch(path) or _scrub(path) != path
+            or any(part != part.strip() for part in path.split("/")))
+
+
+def _protected_path(user: str, raw: str) -> tuple[str | None, bool]:
+    """Защищённый путь и признак «небезопасен»: тогда вместо него ближайший безопасный каталог."""
+    if raw.startswith("file:"):
+        url = urlsplit(raw)
+        if url.netloc not in ("", "localhost"):
+            return None, False
+        raw = url.path
+    elif "://" in raw:
+        return None, False
+    if not raw:
+        return None, False
+    home = f"/zeroclaw-data/workspaces/{user}/workspace"
+    path = "/" + posixpath.normpath(posixpath.join(home, raw)).lstrip("/")
+    parts = path.split("/")[1:]
+    if len(parts) < 2 or parts[0] != "zeroclaw-data":
+        return None, False
+    if parts[1] == "workspaces":
+        # Любая маска или переменная на месте пользователя может попасть в чужой каталог.
+        if len(parts) > 2 and (parts[2] == user or not re.search(r"^tg_[0-9]+$|[*?\[{$]", parts[2])):
+            return None, False
+    elif parts[1] not in ("shared-auth", "whatsapp"):
+        return None, False
+    unsafe = _unsafe_path(path)
+    while _unsafe_path(path):
+        path = posixpath.dirname(path)
+    return path, unsafe
+
+
+def _flatten_shell(command: str) -> tuple[str, list[str]]:
+    """Убрать комментарии и тела heredoc, переводы строк сделать разделителями.
+
+    Второе значение — тела подстановок из двойных кавычек: для shlex они часть одного слова.
+    """
+    out: list[str] = []
+    substitutions: list[str] = []
+    tick = -1
+    heredocs: list[str] = []
+    quote = ""
+    i = 0
+    while i < len(command):
+        ch = command[i]
+        if ch == "\\" and quote != "'":
+            if command[i + 1:i + 2] != "\n":
+                out.append(command[i:i + 2])
+            i += 2
+            continue
+        if quote == '"' and command.startswith("$(", i) and not command.startswith("$((", i):
+            level = 0
+            for end in range(i + 1, len(command)):
+                level += (command[end] == "(") - (command[end] == ")")
+                if not level:
+                    substitutions.append(command[i + 2:end])
+                    break
+        if ch == "`" and quote == '"':
+            if tick < 0:
+                tick = i + 1
+            else:
+                substitutions.append(command[tick:i])
+                tick = -1
+        if ch == "`" and not quote:
+            out.append(";")
+            i += 1
+            continue
+        if quote:
+            quote = "" if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif command.startswith("<<", i) and not command.startswith("<<<", i) and command[i - 1:i] != "<":
+            heredoc = _HEREDOC_RE.match(command, i)
+            if heredoc:
+                heredocs.append(heredoc[2])
+                i = heredoc.end()
+                continue
+        elif ch == "#" and (not out or out[-1][-1] in " \t;|&()"):
+            end = command.find("\n", i)
+            i = len(command) if end < 0 else end
+            continue
+        elif ch == "\n":
+            i += 1
+            while heredocs and i < len(command):
+                end = command.find("\n", i)
+                end = len(command) if end < 0 else end
+                if command[i:end].strip() == heredocs[0]:
+                    heredocs.pop(0)
+                i = end + 1
+            out.append(";")
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out), substitutions
+
+
+def _shell_operands(command: str, depth: int = 0) -> Iterable[str | None]:
+    """Файловые операнды; None — часть команды разобрать не удалось, остальное идёт дальше."""
+    flat, substitutions = _flatten_shell(command)
+    if not depth:
+        for inner in substitutions:
+            yield from _shell_operands(inner, 1)
+    lexer = shlex.shlex(flat, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    words: list[str] = []
+    redirect = ""
+    try:
+        for token in chain(lexer, [";"]):
+            if token and set(token) <= set("();<>|&"):
+                if ("<" in token or ">" in token) and "(" not in token:
+                    if words and words[-1].isdigit():
+                        words.pop()
+                    redirect = token
+                else:
+                    yield from _segment_operands(words, depth)
+                    words, redirect = [], ""
+            elif redirect:
+                if redirect == "<":
+                    yield token
+                redirect = ""
+            else:
+                words.append(token)
+    except ValueError:  # незакрытая кавычка
+        yield None
+
+
+def _option_operands(args: list[str], outputs: tuple[str, ...] = ()) -> Iterable[str]:
+    skipped = ("--workspaces-root", "--output", "--message", *outputs)
+    rest = iter(args)
+    for arg in rest:
+        if not arg.startswith("-") or len(arg) == 1:
+            yield arg
+            continue
+        option, assigned, value = arg.partition("=")
+        if option in skipped:
+            if not assigned:
+                next(rest, None)
+        elif assigned:
+            yield value
+
+
+def _filtered_operands(
+    args: list[str], *, inline: str, valued: tuple[str, ...] = (), named: tuple[str, ...] = (),
+) -> Iterable[str]:
+    """grep, sed, jq: первый позиционный аргумент — шаблон или программа, не файл."""
+    # -e/-f в связке, значение слитно или следующим аргументом; перед ними только флаги без значения
+    short = re.compile(rf"-(?:(?![ABCDdgmt])[A-Za-z])*?([{inline}f])(.*)", re.S)
+    positional: list[str] = []
+    explicit = False
+    rest = iter(args)
+    for arg in rest:
+        option, assigned, value = arg.partition("=")
+        flag = short.fullmatch(arg)
+        if arg == "--":
+            positional.extend(rest)
+        elif option in ("--regexp", "--expression"):
+            explicit = True
+            if not assigned:
+                next(rest, None)
+        elif option in ("--file", "--from-file"):
+            explicit = True
+            yield value if assigned else next(rest, "")
+        elif flag:
+            explicit = True
+            value = flag[2] or next(rest, "")
+            if flag[1] == "f":
+                yield value
+        elif arg in named:  # --slurpfile имя файл
+            next(rest, None)
+            yield next(rest, "")
+        elif arg in ("--arg", "--argjson"):
+            next(rest, None)
+            next(rest, None)
+        elif arg in valued:
+            next(rest, None)
+        elif arg.startswith("-") and len(arg) > 1:
+            if assigned:
+                yield value
+        else:
+            positional.append(arg)
+    yield from positional[0 if explicit else 1:]
+
+
+def _grep_operands(args: list[str]) -> Iterable[str]:
+    return _filtered_operands(args, inline="e",
+                              valued=("-A", "-B", "-C", "-m", "-d", "-D", "-g", "-t"))
+
+
+def _curl_operands(args: list[str]) -> Iterable[str]:
+    plain: list[str] = []
+    rest = iter(args)
+    for arg in rest:
+        # короткая опция в связке с флагами без значения: -sSd @файл, -so файл
+        short = re.fullmatch(r"-[sSfgikLNv]*([dFHTo])(.*)", arg, re.S)
+        option, assigned, value = arg.partition("=")
+        if short:
+            option, value = "-" + short[1], short[2]
+        value = value if value or assigned else None
+        if option in _CURL_TEXT:
+            if value is None:
+                next(rest, None)
+        elif option in _CURL_DATA:
+            value = next(rest, "") if value is None else value
+            upload = re.match(r"(?:[^=@/]*=)?[@<]", value)
+            if upload:
+                yield value[upload.end():].split(";")[0]
+        elif option in ("-T", "--upload-file"):
+            yield next(rest, "") if value is None else value
+        else:
+            plain.append(arg)
+    yield from _option_operands(plain)
+
+
+def _segment_operands(words: list[str], depth: int) -> Iterable[str | None]:
+    start = 0
+    while start < len(words) and (words[start] in _SHELL_PREFIXES
+                                  or re.match(r"[A-Za-z_]\w*=|\d+[smh]?$", words[start])):
+        start += 1
+    if start == len(words):
+        return
+    head, args = words[start], words[start + 1:]
+    name = posixpath.basename(head)
+    if name in ("echo", "printf") or name in _WRITE_ONLY:
+        return
+    yield head
+    if name in ("sh", "bash"):
+        for index, arg in enumerate(args[:-1]):
+            if re.fullmatch(r"-[a-z]*c", arg):
+                if not depth:
+                    yield from _shell_operands(args[index + 1], 1)
+                return
+        yield from _option_operands(args)
+    elif re.fullmatch(r"python[0-9.]*", name):
+        for index, arg in enumerate(args):
+            if not arg.startswith("-"):
+                break
+            if re.fullmatch(r"-[A-Za-z]*c", arg):
+                code = args[index + 1] if index + 1 < len(args) else ""
+                try:
+                    yield from list(_python_reads(code))
+                except (ValueError, SyntaxError, RecursionError):
+                    yield None
+                if "argv" in code:  # иначе аргументы после -c программа не читает
+                    yield from _option_operands(args[index + 2:], ("-o",))
+                return
+        yield from _option_operands(args, ("-o",))
+    elif name == "rg" and "--files" in args:  # шаблона нет, все операнды — пути
+        yield from _option_operands(args)
+    elif name in ("grep", "egrep", "fgrep", "rg"):
+        yield from _grep_operands(args)
+    elif name == "sed":
+        yield from _filtered_operands(args, inline="e")
+    elif name == "jq":
+        yield from _filtered_operands(args, inline="", valued=("--indent",),
+                                      named=("--slurpfile", "--rawfile"))
+    elif name == "git":
+        rest = iter(args)
+        for arg in rest:
+            if arg == "-C":
+                yield next(rest, "")
+            elif arg == "-c":
+                next(rest, None)
+            elif not arg.startswith("-"):
+                tail = list(rest)
+                if arg == "grep":
+                    yield from _grep_operands(tail)
+                else:
+                    yield from _option_operands(tail, ("-m",))
+    elif name == "curl":
+        yield from _curl_operands(args)
+    elif name == "uniq":  # второй операнд — файл вывода
+        yield from list(_option_operands(args, ("-f", "-s", "-w")))[:1]
+    elif name in ("cp", "mv"):
+        yield from list(_option_operands(args))[:-1]
+    else:
+        yield from _option_operands(args, ("-o",) if name in ("sort", "wget") else ())
+
+
+def _python_reads(code: str) -> Iterable[str]:
+    """Только литеральные чтения; код разбирается и не исполняется."""
+    def literal(node: ast.expr | None) -> str | None:
+        value = node.value if isinstance(node, ast.Constant) else None
+        return value if isinstance(value, str) else None
+
+    with warnings.catch_warnings():  # иначе чужой "\d" пишет в stderr менеджера на каждом проходе
+        warnings.simplefilter("ignore", SyntaxWarning)
+        tree = ast.parse(code)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        keywords = {word.arg: word.value for word in node.keywords}
+        first = node.args[0] if node.args else keywords.get("file") or keywords.get("database")
+        if isinstance(func, ast.Name) and func.id == "open":
+            mode = literal(node.args[1] if len(node.args) > 1 else keywords.get("mode")) or "r"
+            path = literal(first)
+            if path and ("+" in mode or not set(mode) & set("wax")):
+                yield path
+        elif not isinstance(func, ast.Attribute):
+            continue
+        elif func.attr in ("read_text", "read_bytes") and isinstance(func.value, ast.Call):
+            inner = func.value.func
+            parts = [literal(arg) for arg in func.value.args]
+            if getattr(inner, "id", getattr(inner, "attr", None)) == "Path" and parts and all(parts):
+                yield posixpath.join(*parts)
+        elif func.attr == "connect" and getattr(func.value, "id", None) == "sqlite3":
+            path = literal(first)
+            if path:
+                yield path
+
+
+def _read_operands(tool: str, args: dict) -> Iterable[str | None]:
+    value = args[_PATH_FIELDS[tool]]
+    if tool != "shell":
+        yield value
+    elif _PATH_HINT_RE.search(value):
+        yield from _shell_operands(value)
+
+
+def _path_reads(row: dict, user: str) -> tuple[list[dict], bool]:
+    """Защищённые пути одной строки трассы и признак «разобрать не удалось»."""
+    message = row.get("message")
+    source = row.get("attributes")
+    field_name, evidence = "arguments", "attempt"
+    if message == "tool_call_start":
+        pass
+    elif row.get("event_type") == "tool_call_start":
+        source = row.get("payload")
+    elif isinstance(message, str) and message.startswith(("tool failed: ", "tool error: ")):
+        event = row.get("event")
+        if not isinstance(event, dict) or event.get("outcome") != "failure":
+            return [], False
+        field_name, evidence = "input", "failed"
+    else:
+        return [], False
+    if not isinstance(source, dict):
+        return [], False
+    tool = source.get("tool")
+    if not isinstance(tool, str) or tool not in _PATH_FIELDS:
+        return [], False
+    if evidence == "failed" and message.split(": ", 1)[1] != tool:
+        return [], False
+    args = source.get(field_name)
+    if isinstance(args, str):
+        if len(args) > _PATH_ARG_LIMIT:
+            return [], True
+        try:
+            args = json.loads(args)
+        except (ValueError, RecursionError):
+            return [], True
+    if args is None:
+        return [], False
+    if not isinstance(args, dict):
+        return [], True
+    value = args.get(_PATH_FIELDS[tool])
+    if value is None or value == "":
+        return [], False
+    if not isinstance(value, str) or len(value) > _PATH_ARG_LIMIT:
+        return [], True
+
+    paths: dict[str, None] = {}
+    invalid = False
+    for raw in _read_operands(tool, args):
+        if raw is None:
+            invalid = True
+            continue
+        try:
+            path, unsafe = _protected_path(user, raw)
+        except ValueError:  # urlsplit: битый file:
+            invalid = True
+            continue
+        invalid = invalid or unsafe
+        if path:
+            paths[path] = None
+    if not paths:
+        return [], invalid
+    stamp = _aware_ts(row.get("@timestamp") or row.get("timestamp"))
+    if stamp is None:
+        return [], True
+
+    def scalar(item: object) -> object:
+        return item if isinstance(item, (str, int)) and item != "" else None
+
+    turn = scalar(row.get("trace_id") or row.get("turn_id") or source.get("trace_id"))
+    ident = scalar(row.get("id"))
+    if evidence == "attempt" and turn is not None:
+        key = ["turn", turn]
+    elif ident is not None:
+        key = ["event", ident]
+    else:
+        key = ["fallback", _utc_iso(stamp), turn, scalar(source.get("iteration")),
+               scalar(source.get("tool_call_id"))]
+    return [{"ts": stamp, "tool": tool, "path": path, "evidence": evidence, "key": key}
+            for path in paths], invalid
+
+
 def _as_int(value: object) -> int:
     try:
         return int(str(value))
@@ -1928,6 +2368,114 @@ def _collect_questions(data_root: Path, now: datetime, timezone_name: str,
     return dict(malformed_by_user)
 
 
+class PathAudit:
+    """Дневной журнал `observability/path-audit/`, отдельный от инцидентов и их квот."""
+
+    def __init__(
+        self, data_root: Path, now: datetime, tz: ZoneInfo, *,
+        retention_days: int, max_per_day: int, apply: bool,
+    ) -> None:
+        self._dir = data_root / "observability" / "path-audit"
+        self._tz = tz
+        self._today = now.astimezone(tz).date()
+        self._cutoff = self._today - timedelta(days=retention_days)
+        self._limit = max_per_day
+        self._apply = apply
+        self._days: dict[str, tuple[set[str] | None, set[str]]] = {}
+        self.summary = {"found": 0, "appended": 0, "invalid": 0, "errors": 0, "truncated": False}
+
+    def observe(self, row: dict, user: str) -> bool:
+        """True — событие инициатора учтено в invalid."""
+        invalid = False
+        try:
+            records, invalid = _path_reads(row, user)
+            for record in records:
+                if record["ts"].astimezone(self._tz).date() > self._today:
+                    invalid = True
+                else:
+                    self._add(user, record)
+            self.summary["invalid"] += int(invalid)
+        except Exception:  # аудит не должен мешать сбору инцидентов
+            self.summary["errors"] += 1
+        return invalid
+
+    def _history(self, path: Path) -> set[str] | None:
+        try:
+            if self._dir.is_symlink() or path.is_symlink():
+                raise ValueError
+            if not path.exists():
+                return set()
+            if not path.is_file():
+                raise ValueError
+            text = path.read_text(encoding="utf-8")
+            if text and not text.endswith("\n"):  # короткая запись: дозапись склеила бы строки
+                raise ValueError
+            rows = [json.loads(line) for line in text.splitlines()]
+            if not all(isinstance(row, dict) and set(row) == _AUDIT_FIELDS
+                       and re.fullmatch(r"[0-9a-f]{64}", str(row["id"])) for row in rows):
+                raise ValueError
+            return {row["id"] for row in rows}
+        except (OSError, ValueError, RecursionError):
+            self.summary["errors"] += 1
+            return None
+
+    def _add(self, user: str, record: dict) -> None:
+        date = record["ts"].astimezone(self._tz).date()
+        if date < self._cutoff:
+            return
+        day = date.isoformat()
+        identity = [day, user, record["tool"], record["path"], record["evidence"], record["key"]]
+        ident = hashlib.sha256(
+            json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+        path = self._dir / f"{day}.jsonl"
+        if day not in self._days:
+            self._days[day] = (self._history(path), set())
+        history, seen = self._days[day]
+        if ident in seen:
+            return
+        known = history is not None and ident in history
+        if not known and len(seen if history is None else history) >= self._limit:
+            self.summary["truncated"] = True
+            return
+        seen.add(ident)
+        self.summary["found"] += 1
+        if known or history is None:
+            return
+        history.add(ident)
+        if not self._apply:
+            return
+        row = {"kind": "path_read", "id": ident, "ts": _utc_iso(record["ts"]), "user": user,
+               "tool": record["tool"], "path": record["path"], "evidence": record["evidence"]}
+        data = (json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n").encode()
+        try:
+            self._dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            handle = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            try:
+                if os.write(handle, data) != len(data):
+                    raise OSError("short write")
+            finally:
+                os.close(handle)
+        except OSError:
+            self.summary["errors"] += 1
+            self._days[day] = (None, seen)  # после сбоя записи вслепую не дописываем
+            return
+        self.summary["appended"] += 1
+
+    def prune(self) -> None:
+        if not self._apply:
+            return
+        try:
+            if self._dir.is_symlink() or not self._dir.is_dir():
+                return
+            for path in self._dir.iterdir():
+                match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})\.jsonl", path.name)
+                if (match and match[1] < self._cutoff.isoformat()
+                        and path.is_file() and not path.is_symlink()):
+                    path.unlink()
+        except OSError:
+            self.summary["errors"] += 1
+
+
 def sweep(
     data_root: Path,
     now: datetime,
@@ -2054,6 +2602,8 @@ def sweep(
         errors.append(f"workspace_dirs: {type(exc).__name__}")
         workspaces = []
     previous_seen = _previous_sources_seen(out_dir)
+    path_audit = PathAudit(data_root, now, tz, retention_days=retention_days,
+                           max_per_day=max_per_day, apply=apply)
     question_observed: dict[str, dict] = {}
     for workspace in workspaces:
         user = workspace.parent.name
@@ -2061,7 +2611,7 @@ def sweep(
             question_observed[user] = {"workspace": workspace}
         state: dict = {
             "trace": False, "cron": False, "delegate": False,
-            "earliest_trace_ts": None, "trace_malformed_lines": 0,
+            "earliest_trace_ts": None, "trace_malformed_lines": 0, "path_audit_invalid": 0,
             "source_status": {}, "sources_seen": sorted(previous_seen.get(user, set())),
             "episode_ok": True,
         }
@@ -2107,6 +2657,8 @@ def sweep(
                         if not isinstance(row, dict):
                             malformed += 1
                             continue
+                        if path_audit.observe(row, user):
+                            state["path_audit_invalid"] += 1
                         stamp = row.get("@timestamp") or row.get("timestamp")
                         if stamp and state["earliest_trace_ts"] is None:
                             state["earliest_trace_ts"] = str(stamp)
@@ -2191,6 +2743,7 @@ def sweep(
             errors.append(f"{user}: {type(exc).__name__}")
         sources[user] = state
 
+    path_audit.prune()
     receipt = {
         "kind": "sweep",
         "ts": now.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -2200,6 +2753,7 @@ def sweep(
         "episodes_appended": episodes_appended,
         "errors": errors,
         "sources": sources,
+        "path_audit": path_audit.summary,
     }
     if apply:
         try:

@@ -25,7 +25,9 @@ import select
 import unicodedata
 import secrets
 import signal
+import socket
 import shutil
+import sqlite3
 import stat
 import ssl
 import subprocess
@@ -3097,7 +3099,7 @@ class GatewayManagerServer:
         if expected_secret and headers.get("x-webhook-secret") != expected_secret:
             return 403, {"error": "missing or invalid webhook secret"}
 
-        exclude: set[str] = {"tg_99999"}
+        exclude: set[str] = set(WARMUP_EXCLUDED_USERS)
         if body:
             try:
                 payload = json.loads(body.decode())
@@ -6653,6 +6655,10 @@ def _start_metrics_exporter(
     return exporter
 
 
+REJECTED_LINGER_SECS = 2.0
+REJECTED_LINGER_MAX = 64
+
+
 class _RuntimeHTTPServer(ThreadingHTTPServer):
     def __init__(
         self,
@@ -6676,6 +6682,8 @@ class _RuntimeHTTPServer(ThreadingHTTPServer):
             max(1, int(max_concurrent_requests))
         )
         self.body_read_deadline_secs = float(body_read_deadline_secs)
+        # (deadline, socket); touched only by the serve_forever thread
+        self._lingering: deque[tuple[float, Any]] = deque()
         super().__init__(server_address, _RuntimeRequestHandler)
 
     def process_request(self, request: Any, client_address: Any) -> None:
@@ -6724,12 +6732,27 @@ class _RuntimeHTTPServer(ThreadingHTTPServer):
         try:
             request.settimeout(1.0)
             request.sendall(response)
+            request.shutdown(socket.SHUT_WR)
         except OSError:
             pass
-        try:
-            self.shutdown_request(request)
-        except OSError:
-            pass
+        # Closing now, with the request unread, resets the connection and can
+        # lose the 503. No thread and no wait here: this is the accept loop.
+        self._lingering.append((time.monotonic() + REJECTED_LINGER_SECS, request))
+        self._close_lingering(time.monotonic())
+
+    def _close_lingering(self, now: float) -> None:
+        while self._lingering and (
+            self._lingering[0][0] <= now or len(self._lingering) > REJECTED_LINGER_MAX
+        ):
+            self.close_request(self._lingering.popleft()[1])
+
+    def service_actions(self) -> None:
+        super().service_actions()
+        self._close_lingering(time.monotonic())
+
+    def server_close(self) -> None:
+        self._close_lingering(math.inf)
+        super().server_close()
 
 
 class _RuntimeRequestHandler(BaseHTTPRequestHandler):
@@ -7067,6 +7090,67 @@ class _RuntimeRequestHandler(BaseHTTPRequestHandler):
             )
 
 
+WARMUP_EXCLUDED_USERS = frozenset({"tg_99999"})
+
+
+def users_with_enabled_cron(data_root: Path) -> list[str]:
+    users: list[str] = []
+    # only real tg_<id> dirs: a copy or a link would run the same cron twice
+    for workspace in volume_janitor.workspace_dirs(data_root):
+        user = workspace.parent.name
+        db = workspace / "cron" / "jobs.db"
+        if user in WARMUP_EXCLUDED_USERS:
+            continue
+        try:
+            if not db.is_file():
+                continue
+            real = db.resolve()
+            if real != workspace.resolve() / "cron" / "jobs.db":
+                print(
+                    f"[gateway-manager] boot-warmup: {user} jobs.db skipped: symlink",
+                    flush=True,
+                )
+                continue
+            uri = f"{real.as_uri()}?mode=ro"
+            with contextlib.closing(
+                sqlite3.connect(uri, uri=True, timeout=5.0)
+            ) as conn:
+                query = "SELECT 1 FROM cron_jobs WHERE enabled = 1 LIMIT 1"
+                if conn.execute(query).fetchone():
+                    users.append(user)
+        except (OSError, sqlite3.Error) as exc:
+            print(
+                f"[gateway-manager] boot-warmup: {user} jobs.db unreadable: {exc}",
+                flush=True,
+            )
+    return users
+
+
+def warm_cron_users(
+    registry: GatewayRegistry, data_root: Path, stop: threading.Event
+) -> None:
+    """Start daemons that own cron jobs, one at a time, retrying failures once."""
+    pending = users_with_enabled_cron(data_root)
+    print(f"[gateway-manager] boot-warmup: users={len(pending)}", flush=True)
+    for attempt in (1, 2):
+        failed: list[str] = []
+        for user in pending:
+            if stop.is_set():
+                return
+            try:
+                registry.ensure_instance(user)
+            except Exception as exc:
+                failed.append(user)
+                print(
+                    f"[gateway-manager] boot-warmup: {user} failed "
+                    f"attempt={attempt}: {exc}",
+                    flush=True,
+                )
+            else:
+                print(f"[gateway-manager] boot-warmup: {user} ready", flush=True)
+        pending = failed
+
+
 def main() -> int:
     settings = ManagerSettings.from_env()
     app = build_default_server(settings)
@@ -7078,11 +7162,21 @@ def main() -> int:
 
     server = _RuntimeHTTPServer((settings.manager_host, settings.manager_port), app)
     install_shutdown_signal_handlers()
+    stop_warmup = threading.Event()
+    # Only on Fly: a local stack would run a real user's cron a second time.
+    if app.registry is not None and os.environ.get("FLY_MACHINE_ID"):
+        threading.Thread(
+            target=warm_cron_users,
+            args=(app.registry, settings.data_root, stop_warmup),
+            name="boot-warmup",
+            daemon=True,
+        ).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        stop_warmup.set()
         server.server_close()
         registry = app.registry
         if registry is not None and hasattr(registry, "stop_all"):
