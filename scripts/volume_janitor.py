@@ -26,7 +26,7 @@ MIN_AGE_SECS = 86_400.0
 
 # /zeroclaw-data/code-repos: shared clones, only measured and never swept.
 CODE_REPOS_WARN_BYTES = 6 * 1024**3
-CODE_REPOS_TIMEOUT_SECONDS = 30
+CODE_REPOS_TIMEOUT_SECONDS = 60
 
 _USER_DIR_RE = re.compile(r"^tg_\d+$")
 
