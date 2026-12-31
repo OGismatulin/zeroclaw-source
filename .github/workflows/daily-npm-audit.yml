@@ -53,8 +53,11 @@ jobs:
           const githubOutput = process.env.GITHUB_OUTPUT;
           try {
             const report = JSON.parse(fs.readFileSync(output, 'utf8'));
-            const counts = report.metadata?.vulnerabilities ?? {};
-            const highCritical = (counts.high ?? 0) + (counts.critical ?? 0);
+            const { high, critical } = report.metadata.vulnerabilities;
+            const highCritical = high + critical;
+            if (![high, critical, highCritical].every((n) => Number.isSafeInteger(n) && n >= 0)) {
+              throw new Error('invalid vulnerability counts');
+            }
             fs.appendFileSync(githubOutput, `audit_parse_ok=true\nhigh_critical_count=${highCritical}\n`);
           } catch (_) {
             fs.appendFileSync(githubOutput, 'audit_parse_ok=false\nhigh_critical_count=0\n');
@@ -69,68 +72,36 @@ jobs:
 
       - name: Open issue on npm audit findings
         id: npm_audit_issue
-        if: steps.audit.outputs.high_critical_count != '0'
+        if: steps.audit.outputs.audit_exit_code != '' && steps.audit.outputs.audit_parse_ok == 'true' && steps.audit.outputs.high_critical_count != '' && steps.audit.outputs.high_critical_count != '0'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          issues_enabled=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.has_issues')
-          if [[ "$issues_enabled" != "true" ]]; then
-            echo "issue_url=" >> "$GITHUB_OUTPUT"
-            echo "::notice::Repository issues are disabled; skipping npm audit issue creation."
-            exit 0
-          fi
-
-          existing_url=$(gh issue list \
-            --repo "$GITHUB_REPOSITORY" \
-            --label "security" \
-            --label "dependencies" \
-            --state open \
-            --search "npm audit failed in:title" \
-            --json url \
-            --jq '.[0].url // ""')
-
-          if [[ -n "$existing_url" ]]; then
-            echo "issue_url=$existing_url" >> "$GITHUB_OUTPUT"
-            echo "An open npm audit issue already exists: $existing_url"
-            exit 0
-          fi
-
-          audit_output=$(head -c 60000 "${{ runner.temp }}/npm-audit-output.json")
-
-          {
-            printf '## npm audit failed\n\n'
-            printf 'Workflow run: %s\n\n' "${RUN_URL}"
-            printf 'High/critical findings: %s\n\n' "${{ steps.audit.outputs.high_critical_count }}"
-            printf '```json\n%s\n```\n\n' "${audit_output}"
-            printf 'Review `web/package-lock.json` and update affected npm packages.\n'
-          } > "${{ runner.temp }}/issue-body.md"
-
-          issue_url=$(gh issue create \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "ci: npm audit failed — $(date -u +%Y-%m-%d)" \
-            --label "security" \
-            --label "dependencies" \
-            --label "risk:high" \
-            --body-file "${{ runner.temp }}/issue-body.md")
-          echo "issue_url=$issue_url" >> "$GITHUB_OUTPUT"
+          REPORT_FILE: ${{ runner.temp }}/npm-audit-output.json
+          ISSUE_BODY: ${{ runner.temp }}/issue-body.md
+          HIGH_CRITICAL_COUNT: ${{ steps.audit.outputs.high_critical_count }}
+        run: python3 .github/scripts/dependency_issue.py npm
 
       - name: Propagate npm audit failure
-        if: steps.audit.outputs.audit_exit_code != '0'
+        if: >-
+          always() && !cancelled() &&
+          (steps.audit.outcome == 'success' || steps.audit.outcome == 'failure') &&
+          (steps.audit.outcome == 'failure' || steps.audit.outputs.audit_exit_code != '0' ||
+          steps.audit.outputs.audit_parse_ok != 'true' || steps.audit.outputs.high_critical_count != '0')
         env:
           ISSUE_URL: ${{ steps.npm_audit_issue.outputs.issue_url }}
+          AUDIT_EXIT_CODE: ${{ steps.audit.outputs.audit_exit_code }}
           AUDIT_PARSE_OK: ${{ steps.audit.outputs.audit_parse_ok }}
           HIGH_CRITICAL_COUNT: ${{ steps.audit.outputs.high_critical_count }}
         run: |
-          if [[ "$HIGH_CRITICAL_COUNT" != "0" ]]; then
+          if [[ -z "$AUDIT_EXIT_CODE" || "$AUDIT_PARSE_OK" != "true" || ! "$HIGH_CRITICAL_COUNT" =~ ^(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::npm audit failed before producing a parseable report; inspect this workflow log for details."
+          elif [[ "$HIGH_CRITICAL_COUNT" != "0" ]]; then
             if [[ -n "$ISSUE_URL" ]]; then
               echo "::error::npm audit found high/critical vulnerabilities. See $ISSUE_URL for details."
             else
-              echo "::error::npm audit found high/critical vulnerabilities. Repository issues are disabled or issue creation was skipped; inspect this workflow log for details."
+              echo "::error::npm audit found high/critical vulnerabilities. Inspect this workflow log for details."
             fi
-          elif [[ "$AUDIT_PARSE_OK" != "true" ]]; then
-            echo "::error::npm audit failed before producing a parseable report; inspect this workflow log for details."
           else
             echo "::error::npm audit failed without high/critical findings; inspect this workflow log for details."
           fi

@@ -100,47 +100,21 @@ jobs:
 
       - name: Open issue on outdated dependencies
         id: outdated_issue
-        if: steps.scan.outputs.scan_result == 'outdated'
+        if: steps.scan.outputs.scan_result == 'outdated' && steps.report.outcome == 'success'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           ARTIFACT_URL: ${{ steps.report.outputs.artifact-url }}
-        run: |
-          issues_enabled=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.has_issues')
-          if [[ "$issues_enabled" != "true" ]]; then
-            echo "::notice::Repository issues are disabled; skipping issue creation."
-            exit 0
-          fi
-
-          # Avoid duplicate while one is still open — link to the existing one.
-          existing_url=$(gh issue list \
-            --repo "$GITHUB_REPOSITORY" \
-            --label "dependencies" \
-            --state open \
-            --search "Outdated dependencies found in:title" \
-            --json url \
-            --jq '.[0].url // ""')
-
-          if [[ -n "$existing_url" ]]; then
-            echo "issue_url=$existing_url" >> "$GITHUB_OUTPUT"
-            echo "An open outdated-dependency issue already exists: $existing_url"
-            exit 0
-          fi
-
-          OUTPUT_FILE="${{ runner.temp }}/outdated-output.txt"
-          bash scripts/ci/monthly_outdated_result.sh issue-body \
-            "$OUTPUT_FILE" "$RUN_URL" "$ARTIFACT_URL" > "${{ runner.temp }}/issue-body.md"
-
-          issue_url=$(gh issue create \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "ci: Outdated dependencies found — $(date -u +%Y-%m-%d)" \
-            --label "dependencies" \
-            --body-file "${{ runner.temp }}/issue-body.md")
-          echo "issue_url=$issue_url" >> "$GITHUB_OUTPUT"
+          REPORT_FILE: ${{ runner.temp }}/outdated-output.txt
+          ISSUE_BODY: ${{ runner.temp }}/issue-body.md
+        run: python3 .github/scripts/dependency_issue.py outdated
 
       - name: Propagate scan failure
-        if: steps.scan.outputs.scan_result != 'clean'
+        if: >-
+          always() && !cancelled() &&
+          (steps.scan.outcome == 'success' || steps.scan.outcome == 'failure') &&
+          (steps.scan.outcome == 'failure' || steps.scan.outputs.scan_result != 'clean')
         env:
           ISSUE_URL: ${{ steps.outdated_issue.outputs.issue_url }}
           SCAN_RESULT: ${{ steps.scan.outputs.scan_result }}
@@ -150,9 +124,9 @@ jobs:
             if [[ -n "$ISSUE_URL" ]]; then
               echo "::error::Outdated dependencies detected. See $ISSUE_URL for details."
             else
-              echo "::error::Outdated dependencies detected. Repository issues are disabled or issue creation was skipped; inspect this workflow log for details."
+              echo "::error::Outdated dependencies detected. Inspect this workflow log for details."
             fi
           else
-            echo "::error::cargo outdated failed with exit code $SCANNER_EXIT_CODE. Inspect the scan step log for details."
+            echo "::error::cargo outdated failed with exit code ${SCANNER_EXIT_CODE:-unknown}. Inspect the scan step log for details."
           fi
           exit 1
