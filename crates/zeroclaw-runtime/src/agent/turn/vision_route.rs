@@ -1960,6 +1960,294 @@ model = "vision-model"
         );
         server.abort();
     }
+
+    /// A tool round recorded by another model reaches Argon with a filler
+    /// signature, and a picture declared by a tool arrives with its result.
+    #[tokio::test]
+    async fn argon_vision_dispatch_replays_foreign_call_with_image() {
+        use crate::agent::turn::history_append::append_tool_round_to_history;
+        use crate::agent::turn::parse_response::build_native_assistant_history;
+        use crate::agent::turn::results_collect::ToolRoundResult;
+        use base64::Engine as _;
+        use serde_json::{Value, json};
+        use std::sync::{Arc, Mutex};
+        use zeroclaw_api::media::{MarkerKind, RenderedMarker};
+
+        type Captured = Arc<Mutex<Vec<(String, axum::http::HeaderMap, Value)>>>;
+
+        struct NonVisionPrimary;
+        #[async_trait]
+        impl ModelProvider for NonVisionPrimary {
+            async fn chat_with_system(
+                &self,
+                _system_prompt: Option<&str>,
+                _message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                Ok(String::new())
+            }
+        }
+        impl Attributable for NonVisionPrimary {
+            fn role(&self) -> Role {
+                Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+            }
+            fn alias(&self) -> &str {
+                "NonVisionPrimary"
+            }
+        }
+
+        async fn dispatch(
+            config: &Config,
+            multimodal: &MultimodalConfig,
+            history: &[ChatMessage],
+            tool: &str,
+        ) {
+            let (resolved, degrade) = resolve_vision_provider(
+                Some(config),
+                &NonVisionPrimary,
+                history,
+                multimodal,
+                "primary",
+                "primary-model",
+                "primary-model",
+                None,
+                None,
+            )
+            .await
+            .expect("the opencode.argon alias must build");
+            let resolved = resolved.expect("the vision route must be selected");
+            assert!(!degrade);
+            assert_eq!(resolved.provider_name, "opencode.argon");
+            assert_eq!(resolved.model, "gemini-4-argon");
+
+            let prepared = prepare_messages_for_iteration(history, multimodal, degrade, None)
+                .await
+                .expect("history prepares");
+            let tools = [zeroclaw_api::tool::ToolSpec::new(
+                tool,
+                "Reads a file",
+                json!({
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"]
+                }),
+            )];
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                zeroclaw_providers::ProviderDispatch::from_ref(resolved.provider.as_ref()).chat(
+                    zeroclaw_providers::ChatRequest {
+                        messages: &prepared.messages,
+                        tools: Some(&tools),
+                        thinking: None,
+                    },
+                    &resolved.model,
+                    None,
+                ),
+            )
+            .await
+            .expect("the local server answers")
+            .expect("Argon accepts the replayed history");
+            assert_eq!(response.text.as_deref(), Some("red"));
+        }
+
+        // A real 1x1 PNG: undecodable bytes are dropped before dispatch.
+        let png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xC9, 0xFE, 0x92,
+            0xEF, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(png);
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("shot.png");
+        std::fs::write(&path, png).unwrap();
+
+        let captured: Captured = Arc::default();
+        let seen = captured.clone();
+        let app = axum::Router::new().fallback(
+            move |uri: axum::http::Uri,
+                  headers: axum::http::HeaderMap,
+                  axum::Json(body): axum::Json<Value>| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock()
+                        .unwrap()
+                        .push((uri.path().to_string(), headers, body));
+                    axum::Json(json!({
+                        "candidates": [{"content": {"role": "model", "parts": [{"text": "red"}]}}]
+                    }))
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test provider");
+        let addr = listener.local_addr().expect("test provider address");
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("test provider serves");
+        });
+
+        let config: Config = toml::from_str(&format!(
+            r#"
+schema_version = 4
+[providers.models.opencode.argon]
+model = "gemini-4-argon"
+uri = "http://{addr}/inference/go/v1"
+api_key = "test-router-key"
+wire_api = "gemini"
+"#
+        ))
+        .expect("config parses");
+        let multimodal = MultimodalConfig {
+            vision_model_provider: Some("opencode.argon".into()),
+            ..Default::default()
+        };
+
+        let rows = [
+            (
+                format!("look [IMAGE:{}]", path.display()),
+                "file_read",
+                "ticket text",
+                Vec::new(),
+            ),
+            (
+                "look".to_string(),
+                "image_info",
+                "File: shot.png",
+                vec![RenderedMarker {
+                    target: path.display().to_string(),
+                    kind: MarkerKind::Image,
+                }],
+            ),
+            (
+                "look".to_string(),
+                "image_info",
+                "File: gone.png",
+                vec![RenderedMarker {
+                    target: temp.path().join("gone.png").display().to_string(),
+                    kind: MarkerKind::Image,
+                }],
+            ),
+        ];
+        // Collected per row so one difference does not hide another.
+        let mut problems: Vec<String> = Vec::new();
+        for (question, tool, output, attachments) in rows {
+            let call = zeroclaw_providers::ToolCall {
+                id: "foreign-1".into(),
+                name: tool.into(),
+                arguments: r#"{"path":"ticket.md"}"#.into(),
+                extra_content: None,
+            };
+            let calls = [call];
+            let mut history = vec![ChatMessage::user(question)];
+            append_tool_round_to_history(
+                &mut history,
+                build_native_assistant_history("", &calls, None),
+                &calls,
+                &[ToolRoundResult {
+                    tool_call_id: Some("foreign-1".into()),
+                    output: output.into(),
+                    attachments,
+                }],
+                "",
+                true,
+            );
+            let snapshot = serde_json::to_value(&history).unwrap();
+
+            dispatch(&config, &multimodal, &history, tool).await;
+            assert_eq!(serde_json::to_value(&history).unwrap(), snapshot);
+
+            let posts: Vec<_> = captured.lock().unwrap().drain(..).collect();
+            assert_eq!(posts.len(), 1, "{tool}");
+            let (uri, headers, body) = &posts[0];
+            assert_eq!(
+                uri,
+                "/inference/go/v1/models/gemini-4-argon:generateContent"
+            );
+            for header in ["x-goog-api-key", "x-opencode-session", "user-agent"] {
+                assert!(headers.contains_key(header), "{tool}: {header} is missing");
+            }
+            assert_eq!(
+                body["tools"][0]["functionDeclarations"][0]["parameters"]["required"],
+                json!(["path"])
+            );
+            let contents = &body["contents"];
+            for (index, role) in ["user", "model", "user"].iter().enumerate() {
+                assert_eq!(contents[index]["role"], *role, "{tool}");
+            }
+            let mut check = |what: &str, actual: &Value, expected: Value| {
+                if *actual != expected {
+                    problems.push(format!("{tool}: {what}: got {actual}, want {expected}"));
+                }
+            };
+            check(
+                "function call",
+                &contents[1]["parts"][0],
+                json!({
+                    "functionCall": {"name": tool, "args": {"path": "ticket.md"}, "id": "foreign-1"},
+                    "thoughtSignature": "skip_thought_signature_validator"
+                }),
+            );
+            let response_part = json!({"functionResponse": {
+                "name": tool, "id": "foreign-1", "response": {"result": output}
+            }});
+            let picture = json!({"inline_data": {"mime_type": "image/png", "data": png_b64}});
+            if tool == "file_read" {
+                check("question picture", &contents[0]["parts"][1], picture);
+                check(
+                    "tool results",
+                    &contents[2]["parts"],
+                    json!([response_part]),
+                );
+            } else if output == "File: gone.png" {
+                let noted = format!("{output}\n\nNote: 1 attached image(s) could not be loaded.");
+                check(
+                    "tool results",
+                    &contents[2]["parts"],
+                    json!([{"functionResponse": {
+                        "name": tool, "id": "foreign-1", "response": {"result": noted}
+                    }}]),
+                );
+            } else {
+                check("question", &contents[0]["parts"], json!([{"text": "look"}]));
+                check(
+                    "tool results",
+                    &contents[2]["parts"],
+                    json!([response_part, picture]),
+                );
+
+                // The next turn brings its own picture; the old one is not resent.
+                let next_png = [png, &[0]].concat();
+                let next_path = temp.path().join("next.png");
+                std::fs::write(&next_path, &next_png).unwrap();
+                history.push(ChatMessage::assistant("red"));
+                history.push(ChatMessage::user(format!(
+                    "and this [IMAGE:{}]",
+                    next_path.display()
+                )));
+                dispatch(&config, &multimodal, &history, tool).await;
+                let posts: Vec<_> = captured.lock().unwrap().drain(..).collect();
+                let contents = &posts[0].2["contents"];
+                check(
+                    "old tool picture",
+                    &contents[2]["parts"],
+                    json!([response_part]),
+                );
+                check(
+                    "next picture",
+                    &contents[4]["parts"][1]["inline_data"]["data"],
+                    json!(base64::engine::general_purpose::STANDARD.encode(&next_png)),
+                );
+            }
+        }
+        server.abort();
+        let _ = server.await;
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
     /// DECISIVE, no-vision route: a tool-result carrier with one declared
     /// attachment and marker-looking body text. The degrade strips exactly
     /// the declared attachment; the body — including its literal marker —
