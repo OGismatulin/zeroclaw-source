@@ -15,6 +15,7 @@ import concurrent.futures
 import datetime
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -52,6 +53,16 @@ EMPTY_SEARCH = (
     "0 results from the Teams search index for these parameters. This does not prove "
     "that such a message does not exist. For a known chat or DM call "
     "m365__teams_read_chat; for a word also try the other form (bare or \"quoted\")."
+)
+SHORT_WORDS_HINT = (
+    " Teams search can silently return nothing for a mix of short and long words: repeat "
+    "it once without the short ones, query: {query}. A shorter query also finds other "
+    "messages, so check the text of what it returns."
+)
+ROOT_INSTEAD_OF_REPLY = (
+    "Microsoft returned the thread root instead of the reply. Call "
+    "m365__teams_list_channel_messages with parentMessageId and read the uri it returns "
+    "for that reply."
 )
 LOCAL_NOTES: dict[str, str] = {
     "read_resource": (
@@ -251,11 +262,31 @@ def _call_upstream(key: str, name: str, args: Mapping[str, Any],
     return result
 
 
+def _short_words_hint(query: object) -> str:
+    # Операторы, поля и «-слово» без разбора KQL не трогаем: подсказка изменила бы смысл.
+    if not isinstance(query, str) or re.search(
+            r"\b(?:AND|OR|NOT|NEAR)\b|:|(?<!\S)[-+]", query):
+        return ""
+    words = re.findall(r"\w+(?:[-./@]\w+)*\*?", query)
+    longer = [word for word in words if len(word.rstrip("*")) > 2]
+    if not longer or len(longer) == len(words):
+        return ""
+    return SHORT_WORDS_HINT.format(query=" ".join(longer))
+
+
+def _root_instead_of_reply(uri: object, result: Mapping[str, Any]) -> bool:
+    asked = re.search(r"/messages/([^/?]+)/replies(?:[/?]|$)", str(uri))
+    items = _items(result)[0] if asked else []
+    return bool(asked and items) and str(items[0].get("id")) == asked[1]
+
+
 def _forward(key: str, name: str, args: Mapping[str, Any], rid: object) -> dict[str, Any]:
     result = _call_upstream(key, name, args, rid)
     if name == "chat_message_search" and not result.get("isError") \
             and not result.get("content"):
-        return _text(EMPTY_SEARCH)
+        return _text(EMPTY_SEARCH + _short_words_hint(args.get("query")))
+    if name == "read_resource" and _root_instead_of_reply(args.get("uri"), result):
+        return _text(ROOT_INSTEAD_OF_REPLY, True)
     return _cap(result)
 
 
