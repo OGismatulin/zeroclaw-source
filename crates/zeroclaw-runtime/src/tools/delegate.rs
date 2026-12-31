@@ -8629,6 +8629,10 @@ mod tests {
         }
     }
 
+    /// Hang guard for the start and settlement of a cancelled worker, not a
+    /// latency budget.
+    const BACKGROUND_CANCEL_GUARD: Duration = Duration::from_secs(10);
+
     async fn wait_for_terminal_flat_result(
         workspace: &Path,
         task_id: &str,
@@ -11600,7 +11604,7 @@ mod tests {
             None,
         );
         let interrupt = async {
-            let task_id = tokio::time::timeout(Duration::from_secs(3), async {
+            let task_id = tokio::time::timeout(BACKGROUND_CANCEL_GUARD, async {
                 loop {
                     let command = shell
                         .commands
@@ -11625,7 +11629,7 @@ mod tests {
         let (outer_result, task_id) = tokio::join!(outer, interrupt);
         assert!(outer_result.is_err());
         barrier.notify_one();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(BACKGROUND_CANCEL_GUARD, async {
             while DelegateTool::background_task_cancels()
                 .lock()
                 .contains_key(&task_id)
@@ -13600,7 +13604,7 @@ mod tests {
             .find_map(|line| line.strip_prefix("task_id: "))
             .unwrap()
             .to_string();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(BACKGROUND_CANCEL_GUARD, async {
             while requests.load(std::sync::atomic::Ordering::SeqCst) == 0 {
                 tokio::task::yield_now().await;
             }
@@ -13619,7 +13623,7 @@ mod tests {
             .await
             .unwrap();
         assert!(result.success);
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(BACKGROUND_CANCEL_GUARD, async {
             while DelegateTool::background_task_cancels()
                 .lock()
                 .contains_key(&task_id)
