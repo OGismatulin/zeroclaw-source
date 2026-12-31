@@ -47,18 +47,27 @@ proc exit_shell {} {
     close_shell
 }
 
-proc transitions {} {
+proc mark_phase {name} {
+    puts $name
+    flush stdout
+}
+
+proc foreground_transition {} {
     global env expect_out spawn_id timeout
     open_shell $env(PTY_FOREGROUND_SHELL)
     send -- "$env(PTY_FOREGROUND_COMMAND)\r"
     require_output "daemon startup" -exact "daemon starting"
     send -- "\032"
     require_output "daemon suspend" -re {Stopped}
-    send -- "bg\r"
+    prompt
+    # The marker must not appear when the job could not be resumed.
+    send -- "bg %1 && printf 'PTY_BG_%s\\n' RESUMED\r"
+    require_output "background resume" -exact "PTY_BG_RESUMED"
     prompt
     if {$env(PTY_FAULT) ne "endpoint"} {
         file delete $env(PTY_FOREGROUND_OBSTRUCTION)
     }
+    mark_phase PTY_PHASE_ENDPOINT
     send -- "$env(PTY_PROBE_COMMAND)\r"
     set timeout [remaining_timeout]
     expect {
@@ -82,7 +91,10 @@ proc transitions {} {
     send -- "wait %1\r"
     prompt
     exit_shell
+}
 
+proc background_transition {} {
+    global env expect_out spawn_id timeout
     open_shell $env(PTY_BACKGROUND_SHELL)
     if {$env(PTY_FAULT) eq "banner-eof"} {
         send -- "exit\r"
@@ -95,10 +107,25 @@ proc transitions {} {
         file delete $env(PTY_BACKGROUND_OBSTRUCTION)
     }
     set limit [expr {$env(PTY_FAULT) eq "banner-timeout" ? 1 : 15}]
+    mark_phase PTY_PHASE_BANNER
     require_output "foreground ready banner" -exact "daemon ready" $limit
     send -- "\003"
     prompt
     exit_shell
+}
+
+proc transitions {} {
+    global env
+    switch -- $env(PTY_FAULT) {
+        "" {
+            foreground_transition
+            background_transition
+        }
+        endpoint { foreground_transition }
+        banner-timeout -
+        banner-eof { background_transition }
+        default { error "unknown PTY_FAULT: $env(PTY_FAULT)" }
+    }
 }
 
 log_user 1

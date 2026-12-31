@@ -156,8 +156,8 @@
 
 # ---------------------------------------------------------------------------
 # Governance, release, CI (high-risk)
-# Listed before the security section so narrower /.github/codeql/** and
-# /.github/dependabot.yml rules below can override the broader /.github/**.
+# Listed before the security section so the narrower /.github/codeql/** rule
+# below can override the broader /.github/**.
 # Review-routing control paths stay paired for review-request continuity.
 # Note: CODEOWNERS itself accepts any one listed owner's approval; the
 # required-approval count is enforced by branch protection, not by pairing.
@@ -196,7 +196,6 @@
 /src/security/**                         @Audacity88 @tidux @JordanTheJet
 /crates/zeroclaw-security/**             @Audacity88 @tidux @JordanTheJet
 /.github/codeql/**                       @Audacity88 @tidux @JordanTheJet
-/.github/dependabot.yml                  @Audacity88 @tidux @JordanTheJet
 
 # ---------------------------------------------------------------------------
 # Cargo manifests at any depth (legacy stewardship, Jordan)

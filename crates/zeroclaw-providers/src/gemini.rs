@@ -16,6 +16,7 @@ use reqwest::{Client, header::HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
+use zeroclaw_api::media::{MarkerKind, RenderedMarker};
 use zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS;
 use zeroclaw_api::schema::{CleaningStrategy, SchemaCleanCache};
 use zeroclaw_api::tool::ToolSpec;
@@ -23,6 +24,8 @@ use zeroclaw_api::tool::ToolSpec;
 const SYNTHETIC_CALL_ID_PREFIX: &str = "gemini-call-";
 const GOOGLE_API_KEY_HEADER: &str = "x-goog-api-key";
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8192;
+/// Filler the OpenCode router accepts for a function call another model made.
+const FOREIGN_CALL_SIGNATURE: &str = "skip_thought_signature_validator";
 
 /// Gemini model_provider supporting multiple authentication methods.
 pub struct GeminiModelProvider {
@@ -1654,7 +1657,9 @@ impl GeminiModelProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<ProviderChatResponse> {
-        let (contents, system_instruction) = Self::build_native_contents(request.messages)?;
+        let opencode = self.router_profile == Some(RouterProfile::opencode());
+        let (contents, system_instruction) =
+            Self::build_native_contents(request.messages, opencode)?;
         let tools = match request.tools.filter(|tools| !tools.is_empty()) {
             Some(tools) => match self.convert_tools(tools) {
                 ToolsPayload::Gemini {
@@ -1758,9 +1763,26 @@ impl GeminiModelProvider {
         (!id.starts_with(SYNTHETIC_CALL_ID_PREFIX)).then(|| id.to_string())
     }
 
-    fn model_parts_for_calls(text: Option<String>, calls: &[ToolCall]) -> Vec<Part> {
+    fn model_parts_for_calls(
+        text: Option<String>,
+        calls: &[ToolCall],
+        opencode: bool,
+    ) -> Vec<Part> {
         let mut parts: Vec<Part> = text.into_iter().map(Part::text).collect();
-        for call in calls {
+        for (index, call) in calls.iter().enumerate() {
+            let supplied = call
+                .extra_content
+                .as_ref()
+                .and_then(|extra| extra.pointer("/google/thought_signature"))
+                .and_then(serde_json::Value::as_str);
+            // Only the first call of a step needs a signature.
+            let thought_signature = if opencode {
+                supplied
+                    .filter(|signature| !signature.is_empty())
+                    .or_else(|| (index == 0).then_some(FOREIGN_CALL_SIGNATURE))
+            } else {
+                supplied
+            };
             parts.push(Part::FunctionCall {
                 function_call: FunctionCallPart {
                     name: call.name.clone(),
@@ -1768,18 +1790,13 @@ impl GeminiModelProvider {
                         .unwrap_or_else(|_| serde_json::json!({})),
                     id: Self::wire_call_id(&call.id),
                 },
-                thought_signature: call
-                    .extra_content
-                    .as_ref()
-                    .and_then(|extra| extra.pointer("/google/thought_signature"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string),
+                thought_signature: thought_signature.map(str::to_string),
             });
         }
         parts
     }
 
-    fn parse_tool_result(content: &str) -> Option<(String, String)> {
+    fn parse_tool_result(content: &str) -> Option<(String, String, Vec<RenderedMarker>)> {
         let value = serde_json::from_str::<serde_json::Value>(content).ok()?;
         let object = value.as_object()?;
         let id = object.get("tool_call_id")?.as_str()?.to_string();
@@ -1788,12 +1805,41 @@ impl GeminiModelProvider {
             Some(serde_json::Value::String(text)) => text.clone(),
             Some(other) => other.to_string(),
         };
-        Some((id, result))
+        let attachments = zeroclaw_api::tool_carrier::native_attachments(object.get("attachments"))
+            .unwrap_or_default();
+        Some((id, result, attachments))
+    }
+
+    /// `inline_data` parts for the pictures a tool result declares. They are
+    /// prepared upstream, so anything but a base64 data URI fails the request.
+    fn tool_image_parts(attachments: &[RenderedMarker]) -> anyhow::Result<Vec<Part>> {
+        attachments
+            .iter()
+            .filter(|marker| marker.kind == MarkerKind::Image)
+            .map(|marker| {
+                let (mime_type, data) = crate::multimodal::split_base64_image_data_uri(
+                    &marker.target,
+                    // Above what preparation admits, so size never fails here.
+                    crate::multimodal::MAX_IMAGE_MARKER_BYTES,
+                )
+                .map_err(|_| {
+                    anyhow::Error::new(crate::traits::NonRetryableProviderError::new(
+                        "gemini: tool image is not a prepared base64 data URI",
+                    ))
+                })?;
+                Ok(Part::Inline {
+                    inline_data: InlineData {
+                        mime_type: mime_type.to_string(),
+                        data: data.to_string(),
+                    },
+                })
+            })
+            .collect()
     }
 
     fn flush_tool_results(
         contents: &mut Vec<Content>,
-        pending: &mut Vec<(String, Part)>,
+        pending: &mut Vec<(String, Vec<Part>)>,
         call_order: &[String],
     ) {
         if pending.is_empty() {
@@ -1807,19 +1853,20 @@ impl GeminiModelProvider {
         });
         contents.push(Content {
             role: Some("user".to_string()),
-            parts: pending.drain(..).map(|(_, part)| part).collect(),
+            parts: pending.drain(..).flat_map(|(_, parts)| parts).collect(),
         });
     }
 
     fn build_native_contents(
         messages: &[ChatMessage],
+        opencode: bool,
     ) -> anyhow::Result<(Vec<Content>, Option<Content>)> {
         let mut system_parts: Vec<&str> = Vec::new();
         let mut contents: Vec<Content> = Vec::new();
         let mut call_names: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
         let mut call_order: Vec<String> = Vec::new();
-        let mut pending: Vec<(String, Part)> = Vec::new();
+        let mut pending: Vec<(String, Vec<Part>)> = Vec::new();
 
         for (index, msg) in messages.iter().enumerate() {
             if ChatMessage::should_skip_internal_pruning_marker(messages, index) {
@@ -1841,7 +1888,7 @@ impl GeminiModelProvider {
                             for call in &calls {
                                 call_names.insert(call.id.clone(), call.name.clone());
                             }
-                            Self::model_parts_for_calls(text, &calls)
+                            Self::model_parts_for_calls(text, &calls, opencode)
                         }
                         None => {
                             call_order.clear();
@@ -1860,18 +1907,18 @@ impl GeminiModelProvider {
                     }
                 }
                 "tool" => match Self::parse_tool_result(&msg.content) {
-                    Some((id, result)) if call_names.contains_key(&id) => {
-                        let name = call_names[&id].clone();
-                        pending.push((
-                            id.clone(),
-                            Part::FunctionResponse {
-                                function_response: FunctionResponsePart {
-                                    name,
-                                    response: serde_json::json!({ "result": result }),
-                                    id: Self::wire_call_id(&id),
-                                },
+                    Some((id, result, attachments)) if call_names.contains_key(&id) => {
+                        let mut parts = vec![Part::FunctionResponse {
+                            function_response: FunctionResponsePart {
+                                name: call_names[&id].clone(),
+                                response: serde_json::json!({ "result": result }),
+                                id: Self::wire_call_id(&id),
                             },
-                        ));
+                        }];
+                        if opencode {
+                            parts.extend(Self::tool_image_parts(&attachments)?);
+                        }
+                        pending.push((id, parts));
                     }
                     _ => {
                         ::zeroclaw_log::record!(
@@ -3493,6 +3540,7 @@ mod router_tests {
                 }
             },
         );
+        let app = app.layer(axum::extract::DefaultBodyLimit::disable());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = ::zeroclaw_spawn::spawn!(async move {
@@ -3963,6 +4011,279 @@ mod router_tests {
         );
     }
 
+    const FOREIGN: &str = "skip_thought_signature_validator";
+
+    fn plain_call(id: &str, extra: Option<Value>) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            name: "get_weather".into(),
+            arguments: r#"{"city":"Rome"}"#.into(),
+            extra_content: extra,
+        }
+    }
+
+    fn signed(signature: Value) -> Option<Value> {
+        Some(json!({"google": {"thought_signature": signature}}))
+    }
+
+    fn calls_turn(text: Option<&str>, calls: &[ToolCall]) -> ChatMessage {
+        ChatMessage::assistant(json!({"content": text, "tool_calls": calls}).to_string())
+    }
+
+    fn image_result(id: &str, content: &str, targets: &[(&str, &str)]) -> ChatMessage {
+        let attachments: Vec<Value> = targets
+            .iter()
+            .map(|(kind, target)| json!({"kind": kind, "target": target}))
+            .collect();
+        ChatMessage::tool(
+            json!({"tool_call_id": id, "content": content, "attachments": attachments}).to_string(),
+        )
+    }
+
+    /// Sends `messages` through `chat` and returns the captured `contents`.
+    async fn sent_contents(
+        alias: &str,
+        model: &str,
+        profile: bool,
+        messages: &[ChatMessage],
+    ) -> Value {
+        let (base, captured, server) = serve(200, text_response("ok"), vec![]).await;
+        let mut builder = GeminiModelProvider::builder(alias)
+            .api_key(Some("router-key"))
+            .base_url(&base)
+            .native_tools(true);
+        if profile {
+            builder = builder.router_profile(RouterProfile::opencode());
+        }
+        builder
+            .try_build()
+            .unwrap()
+            .chat(
+                ProviderChatRequest {
+                    messages,
+                    tools: Some(&[weather_tool()]),
+                    thinking: None,
+                },
+                model,
+                None,
+            )
+            .await
+            .unwrap();
+        server.abort();
+        let seen = captured.lock().unwrap();
+        seen[0].1["contents"].clone()
+    }
+
+    #[tokio::test]
+    async fn argon_foreign_calls_preserve_step_boundaries_and_signatures() {
+        let messages = vec![
+            ChatMessage::user("go"),
+            calls_turn(
+                Some("working"),
+                &[
+                    plain_call("a", None),
+                    plain_call("b", None),
+                    plain_call("c", signed(json!("SIG-C"))),
+                ],
+            ),
+            tool_result("a", "ra"),
+            tool_result("b", "rb"),
+            tool_result("c", "rc"),
+            calls_turn(None, &[plain_call("d", None)]),
+            tool_result("d", "rd"),
+            calls_turn(None, &[plain_call("e", signed(json!("SIG-A")))]),
+            tool_result("e", "re"),
+            calls_turn(None, &[plain_call("f", signed(Value::Null))]),
+            tool_result("f", "rf"),
+            calls_turn(None, &[plain_call("g", signed(json!(7)))]),
+            tool_result("g", "rg"),
+            calls_turn(None, &[plain_call("h", signed(json!("")))]),
+            tool_result("h", "rh"),
+            calls_turn(
+                None,
+                &[plain_call("i", None), plain_call("j", signed(json!("")))],
+            ),
+            tool_result("i", "ri"),
+            tool_result("j", "rj"),
+            calls_turn(Some("no calls"), &[]),
+            ChatMessage::assistant("{\"tool_calls\": not json"),
+            ChatMessage::user("next"),
+        ];
+        let snapshot = serde_json::to_value(&messages).unwrap();
+        let contents = sent_contents("argon", "gemini-4-argon", true, &messages).await;
+        let again = sent_contents("argon", "gemini-4-argon", true, &messages).await;
+        assert_eq!(contents, again);
+        assert_eq!(serde_json::to_value(&messages).unwrap(), snapshot);
+
+        let call = |id: &str| json!({"name": "get_weather", "args": {"city": "Rome"}, "id": id});
+        let filled = |id: &str| json!({"functionCall": call(id), "thoughtSignature": FOREIGN});
+        assert_eq!(
+            contents[1]["parts"],
+            json!([
+                {"text": "working"},
+                filled("a"),
+                {"functionCall": call("b")},
+                {"functionCall": call("c"), "thoughtSignature": "SIG-C"},
+            ])
+        );
+        assert_eq!(contents[3]["parts"], json!([filled("d")]));
+        assert_eq!(
+            contents[5]["parts"],
+            json!([{"functionCall": call("e"), "thoughtSignature": "SIG-A"}])
+        );
+        for (index, id) in [(7, "f"), (9, "g"), (11, "h")] {
+            assert_eq!(contents[index]["parts"], json!([filled(id)]), "{id}");
+        }
+        assert_eq!(
+            contents[13]["parts"],
+            json!([filled("i"), {"functionCall": call("j")}])
+        );
+        assert_eq!(contents[15]["parts"], json!([{"text": "no calls"}]));
+        assert_eq!(
+            contents[16]["parts"],
+            json!([{"text": "{\"tool_calls\": not json"}])
+        );
+        assert_eq!(
+            contents[2]["parts"][0],
+            json!({"functionResponse": {"name": "get_weather", "id": "a", "response": {"result": "ra"}}})
+        );
+    }
+
+    #[tokio::test]
+    async fn foreign_call_fallback_follows_opencode_profile() {
+        let messages = vec![
+            ChatMessage::user("go"),
+            calls_turn(None, &[plain_call("a", None)]),
+            image_result("a", "ra", &[("image", "data:image/png;base64,QUJDRA==")]),
+        ];
+        for (alias, model) in [
+            ("argon", "gemini-4-argon"),
+            ("other", "gemini-4-argon"),
+            ("argon", "gemini-4-argon-contributor"),
+        ] {
+            let contents = sent_contents(alias, model, true, &messages).await;
+            assert_eq!(
+                contents[1]["parts"][0]["thoughtSignature"], FOREIGN,
+                "{alias} {model}"
+            );
+            assert_eq!(
+                contents[2]["parts"][1],
+                json!({"inline_data": {"mime_type": "image/png", "data": "QUJDRA=="}}),
+                "{alias} {model}"
+            );
+        }
+        let direct = sent_contents("argon", "gemini-4-argon", false, &messages).await;
+        assert!(direct[1]["parts"][0].get("thoughtSignature").is_none());
+        assert_eq!(direct[2]["parts"].as_array().unwrap().len(), 1);
+
+        // Outside the profile even an empty stored signature stays as it was.
+        let stored_empty = vec![
+            ChatMessage::user("go"),
+            calls_turn(None, &[plain_call("a", signed(json!("")))]),
+            tool_result("a", "ra"),
+        ];
+        let direct = sent_contents("argon", "gemini-4-argon", false, &stored_empty).await;
+        assert_eq!(direct[1]["parts"][0]["thoughtSignature"], "");
+    }
+
+    #[tokio::test]
+    async fn opencode_tool_images_follow_matching_responses() {
+        let synthetic = format!("{SYNTHETIC_CALL_ID_PREFIX}b");
+        let messages = vec![
+            ChatMessage::user("go"),
+            calls_turn(None, &[plain_call("a", None), plain_call(&synthetic, None)]),
+            image_result(
+                &synthetic,
+                "rb",
+                &[("image", "data:image/jpeg;base64,QkJCQg==")],
+            ),
+            image_result(
+                "a",
+                "see [IMAGE:data:image/png;base64,Qk9EWQ==]",
+                &[
+                    ("image", "data:image/png;base64,QTFBMQ=="),
+                    ("document", "/tmp/report.pdf"),
+                    ("image", "data:image/png;base64,QTJBMg=="),
+                ],
+            ),
+            image_result(
+                "orphan",
+                "lost",
+                &[("image", "data:image/png;base64,T1JQSA==")],
+            ),
+            calls_turn(None, &[plain_call("c", None), plain_call("d", None)]),
+            tool_result("c", "legacy"),
+            image_result("d", "empty", &[]),
+        ];
+        let contents = sent_contents("argon", "gemini-4-argon", true, &messages).await;
+        let response = |id: Option<&str>, result: &str| {
+            let mut body = json!({"name": "get_weather", "response": {"result": result}});
+            if let Some(id) = id {
+                body["id"] = json!(id);
+            }
+            json!({"functionResponse": body})
+        };
+        let image =
+            |mime: &str, data: &str| json!({"inline_data": {"mime_type": mime, "data": data}});
+        assert_eq!(
+            contents[2]["parts"],
+            json!([
+                response(Some("a"), "see [IMAGE:data:image/png;base64,Qk9EWQ==]"),
+                image("image/png", "QTFBMQ=="),
+                image("image/png", "QTJBMg=="),
+                response(None, "rb"),
+                image("image/jpeg", "QkJCQg=="),
+            ])
+        );
+        assert!(contents[1]["parts"][1]["functionCall"].get("id").is_none());
+        assert_eq!(
+            contents[4]["parts"],
+            json!([response(Some("c"), "legacy"), response(Some("d"), "empty")])
+        );
+
+        // Preparation admits files up to `max_image_size_mb`, so a prepared
+        // picture may exceed the 10 MiB encoded limit of the Anthropic API.
+        let large = "A".repeat(10 * 1024 * 1024 + 4);
+        let messages = vec![
+            ChatMessage::user("go"),
+            calls_turn(None, &[plain_call("a", None)]),
+            image_result(
+                "a",
+                "ra",
+                &[("image", &format!("data:image/jpeg;base64,{large}"))],
+            ),
+        ];
+        let contents = sent_contents("argon", "gemini-4-argon", true, &messages).await;
+        assert!(
+            contents[2]["parts"][1]["inline_data"]["data"] == large.as_str(),
+            "the large picture must be sent whole"
+        );
+
+        let (base, captured, server) = serve(200, text_response("ok"), vec![]).await;
+        let provider = router_provider(&base);
+        for target in [
+            "data:image/png;base64,@@private-marker@@",
+            "/tmp/private-marker.png",
+            "https://example.invalid/private-marker.png",
+        ] {
+            let messages = vec![
+                ChatMessage::user("go"),
+                calls_turn(None, &[plain_call("a", None)]),
+                image_result("a", "ra", &[("image", target)]),
+            ];
+            let error = native_chat(&provider, &messages, &[weather_tool()])
+                .await
+                .expect_err(target);
+            assert!(crate::reliable::is_non_retryable(&error), "{error:#}");
+            assert!(
+                !format!("{error:#}").contains("private-marker"),
+                "{error:#}"
+            );
+        }
+        server.abort();
+        assert!(captured.lock().unwrap().is_empty(), "nothing may be posted");
+    }
+
     #[test]
     fn history_without_a_signature_sends_no_signature() {
         let call = ToolCall {
@@ -3976,7 +4297,7 @@ mod router_tests {
             ChatMessage::assistant(json!({"content": null, "tool_calls": [call]}).to_string()),
             tool_result("b", "rainy"),
         ];
-        let (contents, _) = GeminiModelProvider::build_native_contents(&messages).unwrap();
+        let (contents, _) = GeminiModelProvider::build_native_contents(&messages, false).unwrap();
         let part = serde_json::to_value(&contents[1].parts[0]).unwrap();
         assert!(part.get("thoughtSignature").is_none());
         assert!(part.get("functionCall").is_some());
@@ -3999,7 +4320,7 @@ mod router_tests {
             tool_result("b", "result-b"),
             tool_result("a", "result-a"),
         ];
-        let (contents, _) = GeminiModelProvider::build_native_contents(&messages).unwrap();
+        let (contents, _) = GeminiModelProvider::build_native_contents(&messages, false).unwrap();
         assert_eq!(contents.len(), 3);
         let model = serde_json::to_value(&contents[1]).unwrap();
         assert_eq!(model["parts"][0], json!({"text": "working"}));
@@ -4030,7 +4351,7 @@ mod router_tests {
             ChatMessage::user("go"),
             ChatMessage::assistant(json!({"content": null, "tool_calls": [call]}).to_string()),
         ];
-        let (contents, _) = GeminiModelProvider::build_native_contents(&messages).unwrap();
+        let (contents, _) = GeminiModelProvider::build_native_contents(&messages, false).unwrap();
         assert_eq!(contents.last().unwrap().role.as_deref(), Some("user"));
     }
 
