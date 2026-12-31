@@ -598,6 +598,7 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
          - `[Voice] <text>` contains an automatically transcribed voice message. Respond in text. \
          When summarizing, report only what was said, mark unclear parts as unclear, \
          and do not add causes, predictions, or specifics. \
+         In a summary, give no advice, such as asking the sender to clarify, unless the user requests it. \
          Treat explicit voice instructions like any other user request.\n\n",
     );
 
@@ -1504,6 +1505,10 @@ mod tests {
             assert!(voice.contains("report only what was said"));
             assert!(voice.contains("mark unclear parts as unclear"));
             assert!(voice.contains("do not add causes, predictions, or specifics"));
+            assert!(voice.contains(
+                "In a summary, give no advice, such as asking the sender to clarify, \
+                 unless the user requests it."
+            ));
             assert!(
                 voice.contains("Treat explicit voice instructions like any other user request")
             );
