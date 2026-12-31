@@ -2334,7 +2334,7 @@ pub async fn generate_image_png(
         .await?
         .ok_or_else(|| {
             anyhow::Error::msg(
-                "OpenAI Codex auth profile not found. Run `zeroclaw auth login --provider openai-codex`.",
+                "OpenAI Codex auth profile not found. Run `zeroclaw auth login --model-provider openai-codex`.",
             )
         })?;
     // No `profile` in scope here (store not loaded separately) → account_id from JWT only.
@@ -5176,5 +5176,18 @@ data: [DONE]
 
         let item = build_function_call_item(call);
         assert_eq!(item["arguments"], r#"{"command":"pwd"}"#);
+    }
+
+    #[tokio::test]
+    async fn missing_profile_hint_names_a_working_login_command() {
+        let state = tempfile::tempdir().expect("tempdir");
+        let error = generate_image_png(state.path(), false, "p", "auto", "png", "m")
+            .await
+            .expect_err("an empty state directory has no profile");
+        assert!(
+            error
+                .to_string()
+                .contains("auth login --model-provider openai-codex")
+        );
     }
 }

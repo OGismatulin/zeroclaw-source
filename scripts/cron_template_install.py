@@ -204,9 +204,12 @@ def compute_next_run(expression: str, now: datetime | None = None) -> datetime:
     if croniter is None:
         # Fallback for daily expressions like "0 3 * * *"
         parts = expression.split()
-        if len(parts) != 5 or parts[2:] != ["*", "*", "*"]:
+        if (len(parts) != 5 or parts[2:] != ["*", "*", "*"]
+                or not (parts[0].isdecimal() and parts[1].isdecimal())):
             raise ValueError(
-                f"without croniter, only daily expressions supported: {expression!r}"
+                f"without croniter, only daily expressions supported: {expression!r}; "
+                "run it in the project environment: uv run python "
+                "scripts/cron_template_install.py ..."
             )
         minute, hour = int(parts[0]), int(parts[1])
         target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
@@ -531,6 +534,10 @@ def main() -> int:
                 "the daemon creates it with the first cron job",
                 file=sys.stderr,
             )
+            rc = 2
+        elif result.status == "owner_missing":
+            print(f"ERROR: owner_missing: {result.error}, nothing installed",
+                  file=sys.stderr)
             rc = 2
 
     if args.json:

@@ -35,7 +35,7 @@ tool blocks the PR. What actually fails each tool differs by category:
 - **`cargo audit`** (bare, no `--deny warnings`): vulnerability
   advisories are errors (exit 1); informational and unmaintained
   advisories are reported as allowed warnings and exit 0.
-- **`cargo deny check advisories`**: vulnerability *and* unmaintained advisories for crates in the resolved graph are errors (exit 1). That is why the live unmaintained exceptions for `rustls-pemfile`, `anymap2`, `pin-utils`, `chrono` and `chrono-tz` remain in `deny.toml`. A stale graph-ignore instead emits `advisory-not-detected`, which is a warning (exit 0); it is never triggered by removing an entry from `.cargo/audit.toml`.
+- **`cargo deny check advisories`**: vulnerability *and* unmaintained advisories for crates in the resolved graph are errors (exit 1). That is why the live unmaintained exceptions for `rustls-pemfile`, `pin-utils`, `chrono` and `chrono-tz` remain in `deny.toml`. A stale graph-ignore instead emits `advisory-not-detected`, which is a warning (exit 0); it is never triggered by removing an entry from `.cargo/audit.toml`.
 
 An audit-only ignore is needed by `cargo audit` but not by `cargo deny`
 under its configured graph. That describes tool scope, not advisory
@@ -92,9 +92,13 @@ is replaced (e.g. GTK3 → GTK4).
 
 Live, deny+audit (both files):
 
-- **`rustls-pemfile` (`RUSTSEC-2025-0134`)**: unmaintained;
-  transitive dep awaiting upstream migration to `rustls-pki-types`.
-  Present in both `deny.toml` and `audit.toml`.
+- **`rustls-pemfile` (`RUSTSEC-2025-0134`)**: unmaintained. Present in
+  both `deny.toml` and `audit.toml`. It is locked through
+  `rustls-native-certs` 0.7.3 and `tcp-stream` 0.28.0, and directly
+  through five workspace crates: `zeroclaw-channels`, `zeroclaw-runtime`,
+  `zeroclaw-tls`, `zerocode` and `zerorelay`. Remove the exception once
+  releases of both third-party crates drop it and the five workspace
+  crates have moved to `rustls-pki-types`.
 
 `bitmaps` (`RUSTSEC-2026-0247`) and `proc-macro-error2`
 (`RUSTSEC-2026-0173`) were both live here until the `matrix-sdk` 0.19
@@ -104,7 +108,6 @@ any more, so the visible `bitmaps` unsoundness warning
 
 Live, deny-only:
 
-- **`anymap2` (`RUSTSEC-2026-0319`)**: unmaintained; `matrix-sdk 0.19.1` still depends on it, with no replacement SDK release available. The advisory recommends `anymap3`. Only `deny.toml` needs an exception because the configured `cargo audit` invocation treats this maintenance advisory as an allowed warning. Remove the exception once the resolved dependency graph no longer includes an affected `anymap2`. Tracking #11429.
 - **`pin-utils` (`RUSTSEC-2026-0441`)**: unmaintained; its only path is `async-imap` 0.11.3, used by `zeroclaw-channels` and `zeroclaw-tools`, and the latest release, `async-imap` 0.12.0, still depends on it, so no upgrade removes it today. Only `deny.toml` needs an exception because the configured `cargo audit` invocation treats this maintenance advisory as an allowed warning. Remove the exception once the resolved dependency graph no longer includes `pin-utils`, through an `async-imap` release without it or a move off `async-imap`. Tracking #12252.
 - **`chrono` (`RUSTSEC-2026-0543`)**: unmaintained; all versions are affected and the advisory lists no patched release, so no version satisfies `cargo deny`. `chrono` 0.4.45 is a direct dependency of 11 workspace crates and also comes in through `async-imap` 0.11.3, `cron` 0.15.0, `oauth2` 5.0.0 and `chrono-tz`. The advisory recommends `jiff` or `time`. Only `deny.toml` needs an exception because the configured `cargo audit` invocation treats this maintenance advisory as an allowed warning. This is a temporary waiver, not a fix: remove it when the replacement lands. Where a third-party crate still brings `chrono` in after the workspace moves off it, the exception stays until that path is gone too. Tracking #12505.
 - **`chrono-tz` (`RUSTSEC-2026-0555`)**: unmaintained; all versions are affected and the advisory lists no patched release. `chrono-tz` 0.10.4 is used only by `zeroclaw-runtime`. Only `deny.toml` needs an exception, for the same reason as `chrono`. Remove it with the `chrono` exception, when the replacement lands. Tracking #12505.
@@ -118,36 +121,30 @@ Live, audit-only (`cargo deny`'s resolved graph no longer pulls these
 in, but they remain in `Cargo.lock` and `cargo audit` reads the whole
 lockfile — remove from `audit.toml` only once the crate is either
 dropped from `Cargo.lock` entirely, e.g. via `cargo update` or a
-dependency bump, or every locked version of it is patched/unaffected
-per the advisory):
+dependency bump, every locked version of it is patched/unaffected
+per the advisory, or the advisory itself is withdrawn):
 
 - **`lru` (`RUSTSEC-2026-0253`)**: informational unsoundness in the
   retained 0.16 Nostr cache dependency, outside the current default
   cargo-deny graph. Track the dependency migration in #9602; remove
   the ignore when the affected retained copy is repaired or removed.
-- **GTK3 stack (11 entries, `RUSTSEC-2024-0411..-0420`, `-0429`)**:
-  `gdk`/`gtk`/`atk`-family gtk-rs bindings and `glib`. Present in
-  `Cargo.lock` — `zeroclaw-desktop` (Tauri) was removed in PR #8544
-  and reintroduced in PR #8565 — but not needed by `cargo deny`'s
-  current default-target resolved graph (`cargo deny check bans` and
-  `check advisories` both pass clean without these ignores). Do not
-  assume this means the crates are gone from the tree; re-check with
-  `grep '^name = "<crate>"$' Cargo.lock` before removing from
-  `audit.toml`. Tracking #8519.
-- **`unic-*` (5 entries, `RUSTSEC-2025-0075`, `-0080`, `-0081`,
-  `-0098`, `-0100`)**: Unicode data tables, previously transitive via
-  `pulldown-cmark` and `mime_guess`. Same drift as above; tracking
-  #8519.
 - **macro / font helpers (1 entry, `RUSTSEC-2024-0388`)**:
-  `derivative`. Same drift; tracking #8519.
-- **`bincode` (`RUSTSEC-2025-0141`)**: previously transitive via
-  `probe-rs builtin-targets`. Same drift; tracking #8519.
+  `derivative` 2.2.0 is unmaintained, with no patched release. Its
+  lockfile path is `matrix_indexed_db_futures` 0.7.0 to
+  `wasm_evt_listener` 0.1.0, used by browser builds only. Revisit when
+  that path leaves the lockfile. Tracking #8519.
+- **`bincode` (`RUSTSEC-2025-0141`)**: `bincode` 2.0.1 is unmaintained,
+  with no patched release. Lockfile parents are `probe-rs` 0.32.0 and
+  `probe-rs-target` 0.32.0. Revisit when they leave the lockfile or
+  migrate off `bincode`. Tracking #8519.
 - **`instant` (`RUSTSEC-2024-0384`)**: informational-only unmaintained
-  advisory. Same drift; tracking #8519.
+  advisory. Lockfile parents are `fastrand` 1.9.0 and `nostr` 0.44.8.
+  Revisit with the Nostr 0.45 migration in #9602, once `fastrand` 1.x is
+  gone too. Tracking #8519.
 
 Resolved (safe to drop from both files — either the crate is gone
-from `Cargo.lock` entirely, or every locked version is patched /
-unaffected by the advisory):
+from `Cargo.lock` entirely, every locked version is patched /
+unaffected by the advisory, or the advisory itself was withdrawn):
 
 - **`rand` (`RUSTSEC-2026-0097`)**: re-entrancy unsoundness in a
   custom global logger. `Cargo.lock` still resolves `rand` 0.8.6,
@@ -155,6 +152,14 @@ unaffected by the advisory):
   [advisory](https://rustsec.org/advisories/RUSTSEC-2026-0097.html)
   marks all three of those versions as patched, so no locked copy is
   affected and the ignore is no longer needed.
+- **GTK3 stack (11 entries, `RUSTSEC-2024-0411..-0420`, `-0429`)**:
+  the ten gtk-rs GTK3 unmaintained advisories were withdrawn on
+  2026-08-14. `glib` 0.22.11 is patched for `RUSTSEC-2024-0429`. The
+  crates remain in `Cargo.lock` through the desktop stack, but
+  `cargo audit` no longer reports these IDs.
+- **`unic-*` (5 entries, `RUSTSEC-2025-0075`, `-0080`, `-0081`,
+  `-0098`, `-0100`)**: the five crates are absent from `Cargo.lock`.
+  `unic-langid` remains locked and is a different crate family.
 
 **Process for this category:**
 
@@ -168,13 +173,14 @@ unaffected by the advisory):
   and it can change on the next dependency bump or feature change
   without the crate leaving `Cargo.lock`. It only drops out of
   `audit.toml` once the crate is either gone from `Cargo.lock`
-  entirely or every locked version of it is patched/unaffected per the
-  advisory. Removing an audit-only entry while a still-affected
-  version remains locked reports the finding again: vulnerability
-  advisories fail the audit, while maintenance/informational findings
-  remain allowed warnings under the configured bare invocation. Always
-  check `Cargo.lock` and the advisory's patched-version range directly,
-  not just `cargo deny`'s last result.
+  entirely, every locked version of it is patched/unaffected per the
+  advisory, or the advisory itself is withdrawn. Removing an audit-only
+  entry while a still-affected version remains locked reports the
+  finding again: vulnerability advisories fail the audit, while
+  maintenance/informational findings remain allowed warnings under the
+  configured bare invocation. Always check `Cargo.lock`, the advisory's
+  patched-version range, and whether the advisory is withdrawn, not just
+  `cargo deny`'s last result.
 
 ---
 
@@ -183,22 +189,18 @@ unaffected by the advisory):
 - **#8519**: *Reconcile cargo-audit ignores and remediate wasmtime-wasi
   CVEs.* Master issue for the audit/deny drift. The wasmtime-wasi CVE
   bundle is fully remediated (PR #8542, then PR #9589) and no longer
-  needs an ignore in either file. The GTK3 stack, unic-*, macro/font
-  helpers, `bincode`, and `instant` are no longer needed in
-  `deny.toml` (removed from the resolved dependency graph) but remain
-  audit-only ignores in `.cargo/audit.toml` until they're gone from
-  `Cargo.lock`. `rand` is removed from both files because every
-  locked version (0.8.6, 0.9.4, 0.10.1) is patched per the advisory,
-  not because the crate left `Cargo.lock`. Remaining deny+audit live
-  ignores: `rustls-pemfile`. The audit-only ignores are listed with their
-  reasons in `.cargo/audit.toml`.
+  needs an ignore in either file. The GTK3 and `unic-*` entries are
+  resolved (withdrawn, patched or absent from `Cargo.lock`). What remains
+  audit-only is `lru` (tracked in #9602), `derivative`, `bincode` and
+  `instant`, each with its path and removal condition above. The only
+  deny+audit ignore left is `rustls-pemfile`.
 - **#9899**: *Remove the `matrix-sdk -> imbl` advisory waivers.* Closed by
   the `matrix-sdk` 0.19 bump. The resolved graph and `Cargo.lock` no longer
   contain `bitmaps` or an affected `imbl-sized-chunks`, so
   `RUSTSEC-2026-0247`, `RUSTSEC-2026-0292`, and the separate visible
   `RUSTSEC-2025-0167` warning are all gone, and the waiver text is out of
   both tool files and this document.
-- **#11429**: *Remove the `anymap2` maintenance exception after Matrix migrates.* The RUSTSEC-2026-0319 exception is present only in `deny.toml`. Keep this issue open until the Matrix dependency update removes the affected crate from the resolved graph, then remove the exception and update this inventory.
+- **#11429**: *Remove the `anymap2` maintenance exception after Matrix migrates.* Closed by the Matrix SDK 0.20.1 upgrade: `anymap2` left `Cargo.lock`, and the `RUSTSEC-2026-0319` exception is out of both tool files.
 - **#12252**: *Accept the `pin-utils` maintenance advisory (RUSTSEC-2026-0441) until `async-imap` moves off it.* The RUSTSEC-2026-0441 exception is present only in `deny.toml`. Keep this issue open until the email dependency update removes `pin-utils` from the resolved graph, then remove the exception and update this inventory.
 - **#12505**: *Track replacement of unmaintained chrono and chrono-tz dependencies.* Owns the `chrono` (RUSTSEC-2026-0543) and `chrono-tz` (RUSTSEC-2026-0555) exceptions, both present only in `deny.toml`. It stays open until the workspace and its dependencies no longer pull either crate into the resolved graph; that change removes both exceptions and updates this inventory.
 - **#8059**: *Policy cleanup: deny.toml ignored-advisory tracking,
@@ -225,8 +227,18 @@ If `cargo audit` reports an error-class advisory that is not on the ignore
 list, either add a temporary ignore with rationale and tracking or fix the
 underlying dependency. An informational advisory may remain an unignored
 warning only when its acceptance, owner, and revisit/removal condition are
-documented. No advisory is currently accepted under that rule;
-`RUSTSEC-2025-0167` was, until `bitmaps` left `Cargo.lock`.
+documented. Seven warnings are currently accepted under that rule; the
+maintainers running the Security job own them:
+
+| Warning | Path | Revisit or remove when |
+| --- | --- | --- |
+| `pin-utils`, `RUSTSEC-2026-0441` | `async-imap` 0.11.3 | an `async-imap` release drops it |
+| `chrono`, `RUSTSEC-2026-0543` | workspace crates, `async-imap`, `cron`, `oauth2`, `whatsapp-rust` | the replacement in #12505 lands and third-party releases drop it |
+| `chrono-tz`, `RUSTSEC-2026-0555` | `zeroclaw-runtime` | the replacement in #12505 lands |
+| `nostr-relay-pool`, `RUSTSEC-2026-0243` | `nostr-sdk` 0.44 | the Nostr 0.45 migration in #9602 |
+| `zvariant`, `RUSTSEC-2026-0370` | `tauri-plugin-single-instance` 2.5.5, desktop only | the plugin moves to zbus 6 |
+| `zbus_names`, `RUSTSEC-2026-0371` | `tauri-plugin-single-instance` 2.5.5, desktop only | the plugin moves to zbus 6 |
+| `zvariant_derive`, `RUSTSEC-2026-0372` | `tauri-plugin-single-instance` 2.5.5, desktop only | the plugin moves to zbus 6 |
 
 If `cargo deny` reports an advisory that `cargo audit` does not, the
 two tools have drifted again. Open or update the tracking issue.
@@ -235,6 +247,16 @@ two tools have drifted again. Open or update the tracking issue.
 
 ## Change log
 
+- 2027-01-01: Upgraded Matrix SDK to 0.20.1 and removed the vendored
+  `matrix-sdk-sqlite` 0.19.1 copy with its path patch. Removed seven advisory
+  exceptions: `RUSTSEC-2026-0699` to `-0704` and `RUSTSEC-2026-0319`
+  (`anymap2`).
+  In the same change, removed every other stale ignore: `rand`, `glib`,
+  `ruzstd`, `webpki-roots`, the GTK3 and `unic-*` entries and
+  `RUSTSEC-2026-0724` (`zbus` 5.19.2 is patched); dropped from
+  `deny.toml` the entries its graph no longer matches and from
+  `audit.toml` the ones it only warns about. Updated the yanked
+  `field-offset` 0.3.6 to 0.3.8.
 - 2026-12-23: Merged upstream v0.9.1. This fork already ships rusqlite
   0.41.1 and a vendored `webdriver` 0.53.0, so it does not carry the
   upstream `RUSTSEC-2026-0459` and `RUSTSEC-2026-0594` waivers; the
@@ -249,8 +271,8 @@ two tools have drifted again. Open or update the tracking issue.
   required RustCrypto generations and Windows API generations;
   vulnerabilities are not suppressed by those version skips.
   The temporary SQLite store patch is checkout-only and must not be
-  used for crates.io publication; see
-  [patch provenance](../../vendor/matrix-sdk-sqlite-0.19.1/ZEROCLAW-PATCH.md).
+  used for crates.io publication;
+  the vendored copy was removed with the Matrix SDK 0.20.1 upgrade.
 
 - 2026-11-23: Updated `cookie` 0.18.1 to 0.18.3 and added `RUSTSEC-2026-0594`
   (`cookie` 0.16.2) to `.cargo/audit.toml` only, with its category 1 entry

@@ -438,12 +438,12 @@ onboard-openai-auth-api-key = API 密钥
 onboard-openai-auth-codex = Codex 订阅
 onboard-openai-codex-followup =
     Codex 订阅身份验证使用您的 ChatGPT 账户。
-    在启动代理之前，运行 `zeroclaw auth login --provider openai-codex` 进行身份验证。
+    在启动代理之前，运行 `zeroclaw auth login --model-provider openai-codex` 进行身份验证。
 cli-web-dist-dir-reason-tilde = 以不会被展开的 `~` 开头
 cli-web-dist-dir-reason-dollar = 包含不会被展开的 `$`
 cli-doctor-web-dist-dir-expansion-warning = gateway.web_dist_dir = "{$path}" — {$reason}；gateway.web_dist_dir 按原样读取，请自行展开该值（例如使用绝对路径）
 cli-doctor-codex-auth-profile-no-slot = OpenAI Codex 凭据已登录，但没有模型提供方槽位使用它们。请在 OpenAI 提供方槽位上设置 `requires_openai_auth = true`，并将 agent 的 `model_provider` 指向它，或运行 `zeroclaw quickstart`。
-cli-doctor-codex-auth-slot-no-profile = OpenAI 槽位 {$slots} 已设置 `requires_openai_auth = true`，但没有 OpenAI Codex 凭据登录。请运行 `zeroclaw auth login --provider openai-codex`。
+cli-doctor-codex-auth-slot-no-profile = OpenAI 槽位 {$slots} 已设置 `requires_openai_auth = true`，但没有 OpenAI Codex 凭据登录。请运行 `zeroclaw auth login --model-provider openai-codex`。
 cli-doctor-codex-auth-ok = OpenAI Codex 凭据已登录，并由模型提供方槽位引用。
 cli-doctor-bootstrap-file-truncated-compact = [{$alias}] {$file}：在注入该文件的智能体循环与通道轮次中，每文件上限保留 {$total} 个字符中的 {$retained} 个（丢弃 {$discarded} 个，先于整个提示词预算）。该智能体的 compact_context 为开启状态，每个引导文件的上限为 {$limit} 个字符。请在 `[runtime_profiles.{$profile}]` 中设置 `compact_context = false`，或缩短该文件。
 cli-doctor-bootstrap-file-truncated-compact-no-profile = [{$alias}] {$file}：在注入该文件的智能体循环与通道轮次中，每文件上限保留 {$total} 个字符中的 {$retained} 个（丢弃 {$discarded} 个，先于整个提示词预算）。该智能体的 compact_context 为开启状态（默认值，未分配 runtime profile），每个引导文件的上限为 {$limit} 个字符。请添加一个带 `compact_context = false` 的 `[runtime_profiles.<name>]`，并在该智能体上设置 `runtime_profile = "<name>"`，或缩短该文件。
