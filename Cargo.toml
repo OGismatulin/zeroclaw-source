@@ -51,7 +51,7 @@ members = [
   "xtask",
   "tests/fixtures/runtime-composition-consumer",
 ]
-exclude = ["vendor/crossterm-0.29.0", "vendor/matrix-sdk-sqlite-0.19.1", "vendor/webdriver-0.53.0"]
+exclude = ["vendor/crossterm-0.29.0", "vendor/webdriver-0.53.0"]
 resolver = "2"
 
 [workspace.package]
@@ -678,7 +678,6 @@ name = "agent_benchmarks"
 harness = false
 
 [patch.crates-io]
-matrix-sdk-sqlite = { path = "vendor/matrix-sdk-sqlite-0.19.1" }
 webdriver = { path = "vendor/webdriver-0.53.0" }
 # Temporary upstream terminal EOF/error backport. See vendor/crossterm-0.29.0/PATCH.md.
 crossterm = { path = "vendor/crossterm-0.29.0" }
