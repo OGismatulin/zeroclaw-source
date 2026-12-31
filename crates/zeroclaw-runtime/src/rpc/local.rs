@@ -1919,6 +1919,47 @@ mod tests {
         }
     }
 
+    /// Owns a scratch directory for `test`'s socket at `suffix`. A scratch root
+    /// too long for `sun_path` re-runs the test from inside it with a relative
+    /// `TMPDIR`, and returns `None` once that run has passed.
+    #[cfg(unix)]
+    async fn socket_fixture(
+        test: &str,
+        suffix: &str,
+    ) -> Option<(tempfile::TempDir, std::path::PathBuf)> {
+        let tmp = tempfile::tempdir().unwrap();
+        let relative = std::env::temp_dir() == std::path::Path::new(".");
+        let root = if relative {
+            std::path::PathBuf::from(tmp.path().file_name().unwrap())
+        } else {
+            tmp.path().to_path_buf()
+        };
+        let Err(too_long) = platform::require_bindable_path(&root.join(suffix)) else {
+            assert_eq!(
+                std::fs::canonicalize(&root).unwrap(),
+                std::fs::canonicalize(tmp.path()).unwrap()
+            );
+            return Some((tmp, root));
+        };
+        assert!(!relative, "{too_long:#}");
+        let name = format!("rpc::local::tests::{test}");
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([name.as_str(), "--exact", "--test-threads=1"])
+            .current_dir(tmp.path())
+            .env("TMPDIR", ".")
+            .env_remove("ZEROCLAW_SOCKET")
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(&name) && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        None
+    }
+
     /// Set on the re-executed child so `endpoint_lock_is_held_through_guard_cleanup`
     /// runs its real assertions instead of relaunching itself again.
     #[cfg(unix)]
@@ -2065,8 +2106,15 @@ mod tests {
         // The /tmp shape a documented external ZEROCLAW_SOCKET override can
         // point into: world-writable, but the sticky bit restricts unlink
         // and rename to the entry owner, so the lock inode is stable.
-        let tmp = tempfile::tempdir().unwrap();
-        let shared = tmp.path().join("shared");
+        let Some((_tmp, root)) = socket_fixture(
+            "endpoint_lock_supports_sticky_shared_directory",
+            "shared/daemon.sock",
+        )
+        .await
+        else {
+            return;
+        };
+        let shared = root.join("shared");
         std::fs::create_dir(&shared).unwrap();
         std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
         let sock_path = shared.join("daemon.sock");
@@ -2083,39 +2131,71 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stale_socket_cleanup() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ctx = test_ctx(tmp.path());
+        let Some((_tmp, root)) = socket_fixture("stale_socket_cleanup", "daemon.sock").await else {
+            return;
+        };
+        let ctx = test_ctx(&root);
         let sock_path = ctx.config.read().data_dir.join("daemon.sock");
+        assert_eq!(socket_path(&ctx.config.read()), sock_path);
 
         let stale_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
         drop(stale_listener);
         assert!(sock_path.exists());
+        wait_for_stale_socket(&sock_path).await;
 
         let cancel = CancellationToken::new();
+        let (ready_tx, mut ready_rx) = tokio::sync::watch::channel(false);
+        let readiness = crate::daemon::SocketReadinessReporter::new(move || {
+            let _ = ready_tx.send(true);
+        });
         let server_cancel = cancel.clone();
         let server_ctx = ctx.clone();
-        let handle = zeroclaw_spawn::spawn!(async move {
-            run_local_listener(server_ctx, server_cancel, test_client_count(), None).await
+        let mut handle = zeroclaw_spawn::spawn!(async move {
+            run_local_listener(
+                server_ctx,
+                server_cancel,
+                test_client_count(),
+                Some(readiness),
+            )
+            .await
         });
 
-        for _ in 0..50 {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            if tokio::net::UnixStream::connect(&sock_path).await.is_ok() {
-                break;
+        // Outcomes are kept until the listener is gone, so a failure names its
+        // phase together with what the listener itself returned.
+        let limit = Duration::from_secs(5);
+        let ready = match tokio::time::timeout(limit, ready_rx.wait_for(|ready| *ready)).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(_)) => Err("listener ended before reporting ready"),
+            Err(_) => Err("timed out"),
+        };
+        let connected = match ready {
+            Err(_) => Err("not attempted".to_string()),
+            Ok(()) => {
+                match tokio::time::timeout(limit, tokio::net::UnixStream::connect(&sock_path)).await
+                {
+                    Ok(Ok(_stream)) => Ok(()),
+                    Ok(Err(error)) => Err(format!(
+                        "{:?}, os error {:?}",
+                        error.kind(),
+                        error.raw_os_error()
+                    )),
+                    Err(_) => Err("timed out".to_string()),
+                }
             }
-        }
-
-        let stream = tokio::net::UnixStream::connect(&sock_path).await;
-        assert!(
-            stream.is_ok(),
-            "should be able to connect after stale cleanup"
-        );
-
+        };
         cancel.cancel();
-        handle.await.unwrap().unwrap();
+        let Ok(joined) = tokio::time::timeout(limit, &mut handle).await else {
+            handle.abort();
+            let _ = handle.await;
+            panic!("join: listener did not stop, ready={ready:?} connect={connected:?}");
+        };
+        let outcome = format!("ready={ready:?} connect={connected:?} listener={joined:?}");
+        assert!(ready.is_ok(), "ready: {outcome}");
+        assert!(connected.is_ok(), "connect: {outcome}");
+        assert!(matches!(joined, Ok(Ok(()))), "join: {outcome}");
         assert!(
             !sock_path.exists(),
-            "the listener should remove its own socket"
+            "cleanup: the listener should remove its own socket"
         );
     }
 
