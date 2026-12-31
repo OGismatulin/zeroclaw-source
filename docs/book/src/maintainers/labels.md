@@ -42,11 +42,13 @@ Some legacy labels may remain live during a staged migration. New or manual appl
 
 ## Automation contract
 
+In this fork `pr-path-labeler.yml`, `pr-size-labeler.yml` and `pr-risk-labeler.yml` are switched off in the repository settings, so no PR is labelled automatically.
+
 Live PR label automation is split by source. `pr-path-labeler.yml` runs `actions/labeler` from `.github/labeler.yml` on PR open, reopen, and every pushed update, for PRs that target `master`. Because that workflow uses `sync-labels: true`, labels owned by `.github/labeler.yml` are recalculated from the current PR file set: matching path labels are added, and path labels that no longer match are removed.
 
 `pr-size-labeler.yml` owns canonical `size:*` labels. It runs on PR open, reopen, and every pushed update, reads GitHub PR file metadata from the API, and applies the one canonical size label that matches the effective changed-line count. The workflow fetches the classifier script from the trusted workflow/default-branch revision; it must not check out, build, import, source, or execute pull-request code in its elevated label-writing context.
 
-Dependabot also seeds configured labels on its own PRs from `.github/dependabot.yml`: Cargo updates get `dependencies`; GitHub Actions and Docker updates get `ci` and `dependencies`. Those labels are initial Dependabot PR metadata, not the synchronized path-labeler contract.
+This fork has no `.github/dependabot.yml`: dependency updates are made by hand and carry no Dependabot labels.
 
 Today `.github/labeler.yml` owns only path and scope labels such as `docs`, `ci`, `channel`, `provider:openai`, and `tool:file`. It does not own `risk:*`, `type:*`, contributor-tier, status, resolution, stale, or pickup labels.
 
@@ -109,7 +111,7 @@ Applied automatically by `pr-path-labeler.yml`. Globs live in `.github/labeler.y
 | Label | Matches |
 |---|---|
 | `docs` | `docs/**`, `**/*.md`, `**/*.mdx`, `LICENSE`, `.markdownlint-cli2.yaml` |
-| `dependencies` | `Cargo.toml`, `**/Cargo.toml`, `Cargo.lock`, `**/Cargo.lock`, `deny.toml`, `.github/dependabot.yml` |
+| `dependencies` | `Cargo.toml`, `**/Cargo.toml`, `Cargo.lock`, `**/Cargo.lock`, `deny.toml` |
 | `ci` | `.github/codeql/**`, `.github/workflows/**`, `.github/*.yaml`, `.github/*.yml`, `.github/*.json`, `.githooks/**` |
 | `core` | `src/*.rs` |
 | `cli` | `src/main.rs`, `src/lib.rs`, `src/commands/**`, `src/alias_cli/**`, `src/cli_input.rs`, `src/memory/cli.rs` (the `zeroclaw memory` command), `crates/zeroclaw-commands/**`, `crates/zeroclaw-infra/src/cli_input.rs` |
