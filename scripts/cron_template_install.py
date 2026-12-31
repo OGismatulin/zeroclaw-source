@@ -525,6 +525,13 @@ def main() -> int:
         except (ValueError, TemplateLoadError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
+        if result.status == "no_jobs_db":
+            print(
+                f"ERROR: no_jobs_db: tg_{args.user} has no cron/jobs.db, nothing installed; "
+                "the daemon creates it with the first cron job",
+                file=sys.stderr,
+            )
+            rc = 2
 
     if args.json:
         print(json.dumps(result.__dict__, default=str))

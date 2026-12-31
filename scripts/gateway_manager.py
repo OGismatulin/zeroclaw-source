@@ -5268,6 +5268,14 @@ _GO_KEY_TEMPLATES = dict(
         "Когда активный дойдёт до {switch_at}%, переключаться будет не на что.\n\n"
         "{action}"
     ),
+    reserve_silent=(
+        "⚠️ **OpenCode Go: резерв не отвечает**\n\n"
+        "- Активный: слот {slot} (`{mask}`) — {reason}\n"
+        "- Резервы: {reserves}\n"
+        "- Проверок подряд, где ответили не все резервы: {count}\n\n"
+        "Когда активный дойдёт до {switch_at}%, переключиться может быть не на что. "
+        "Проверить слоты вручную: `make opencode-usage`."
+    ),
     reserve_unhealthy=(
         "⚠️ **OpenCode Go: резервный ключ неисправен**\n\n"
         "{lines}\n\n"
@@ -5520,6 +5528,7 @@ class GoKeyWatcher:
         if self._state.get("active_fingerprint", fingerprint) != fingerprint:
             self._close("no_reserve")
             self._state["probe_alive_streak"] = 0
+            self._state["reserve_silent_streak"] = 0
         self._state["active_fingerprint"] = fingerprint
         usage_state, windows, usage_detail = self._usage(active)
         probe_state, probe_detail = self._probe(active)
@@ -5536,6 +5545,8 @@ class GoKeyWatcher:
         self._state["last_peak"] = peak
         self._state["last_check_at"] = self._clock()
         reserves = {n: self._reserve(key) for n, key in sorted(slots.items()) if key != active}
+        silent = self._state["reserve_silent_streak"] + 1 if self._unverified(reserves) else 0
+        self._state["reserve_silent_streak"] = silent
         try:
             outcome = self._decide(mode, slots, reserves, active, active_slot, state, f"{state}: {detail}", windows)
         finally:
@@ -5569,26 +5580,31 @@ class GoKeyWatcher:
             return state
         self._close("probe_misconfigured")
         roomy = self._eligible(reserves, self._candidate_max)
-        if roomy or (peak is not None and peak < self._candidate_max - GO_KEY_DISARM_MARGIN):
+        silent = self._state["reserve_silent_streak"]
+        # A flapping reserve must not reopen its own warning: only a drop of the active key closes it.
+        flapping = self._state["episodes"].get("reserve_thin") == "silent"
+        if (roomy and not flapping) or (peak is not None and peak < self._candidate_max - GO_KEY_DISARM_MARGIN):
             self._close("reserve_thin")
         elif (
             state == "alive"
             and peak is not None
             and peak >= self._candidate_max
             and "no_reserve" not in self._state["episodes"]
-            and not self._unverified(reserves)
+            and (silent == 0 or silent >= self._unknown_after)
         ):
             self._episode(
                 "reserve_thin",
                 go_key_message(
-                    "reserve_thin",
+                    "reserve_silent" if silent else "reserve_thin",
                     slot=label,
                     mask=mask,
                     reason=reason,
                     reserves=self._reserves_text(slots, reserves),
                     switch_at=f"{self._switch_at:g}",
                     action=self._reserve_action(reserves),
+                    count=str(silent),
                 ),
+                level="silent" if silent else "open",
             )
         if state == "alive":
             if peak is not None and peak < self._switch_at - GO_KEY_DISARM_MARGIN:
@@ -5925,7 +5941,7 @@ class GoKeyWatcher:
         for name, kind in (("episodes", dict), ("slots", dict), ("switches", list)):
             if not isinstance(data.get(name), kind):
                 data[name] = kind()
-        for name in ("unknown_streak", "error_streak", "probe_alive_streak"):
+        for name in ("unknown_streak", "error_streak", "probe_alive_streak", "reserve_silent_streak"):
             if not isinstance(data.get(name), int):
                 data[name] = 0
         return data
