@@ -11,35 +11,18 @@ yanked = "deny"
 # deps we cannot easily replace, and vulnerabilities whose fix is published
 # but unreachable because an intermediate crate pins the vulnerable version.
 ignore = [
-    # bincode -- unmaintained advisory (informational only, no CVE); team ceased
-    # development after a doxxing/harassment incident; advisory affects all
-    # versions including 2.x. In our tree, bincode is pulled in only via
-    # probe-rs 0.31's `builtin-targets` feature (precompiled chip definitions)
-    # behind the optional `probe` cargo feature on zeroclaw-tools and
-    # zeroclaw-hardware. probe-rs is the de facto Rust embedded debug toolchain
-    # with no alternative; replacing builtin-targets requires runtime Registry
-    # construction (separate work). Not in any default build path.
-    { id = "RUSTSEC-2025-0141", reason = "bincode unmaintained (informational, no CVE); transitive via probe-rs `builtin-targets`; behind optional `probe` feature; awaiting probe-rs upstream serialization migration" },
-    # rand -- re-entrancy unsoundness via custom global logger; fixed in rand 0.8.6
-    # for the 0.8.x copy in our tree; the 0.7.x copy predates rand::rng() entirely
-    # and is not affected; the 0.9.x copy is outside the advisory's affected range
-    { id = "RUSTSEC-2026-0097", reason = "rand re-entrancy unsoundness; 0.8.6 copy is patched; 0.7.x copy predates rand::rng() and is not affected" },
-    # lru -- LruCache::pop() is not panic-safe: a panicking Drop on the key skips
-    # detach(), leaving a dangling node that a later eviction dereferences.
-    # Fixed in lru 0.18.2, but 0.16.4 stays in the tree regardless: nostr-database
-    # 0.44 pins a range that excludes 0.18, so bumping our own direct deps does not
-    # remove the affected copy. Not reachable here -- the advisory needs
-    # catch_unwind together with a key type whose Drop can panic, and every
-    # LruCache in this tree is keyed by String/integer ids, whose Drop cannot panic.
-    # Removing it for real means bumping nostr-sdk; tracked separately.
-    { id = "RUSTSEC-2026-0253", reason = "lru LruCache::pop() panic-safety unsoundness; affected 0.16.4 copy is transitive via nostr-database 0.44 which excludes the patched 0.18.2; unreachable without catch_unwind plus a panicking key Drop, and all keys here are String/integer" },
-    { id = "RUSTSEC-2026-0441", reason = "pin-utils unmaintained (no CVE, no safe upgrade); async-imap 0.11.x still depends on it; same waiver upstream (#12252)" },
-    # chrono / chrono-tz marked unmaintained (RUSTSEC-2026-0543 / -0555, no CVE, no safe upgrade in chrono 0.4.x).
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (no CVE); already on 0.4.44 and used across workspace; migrating to jiff is separate work" },
-    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained (no CVE, no safe upgrade); paired with chrono in runtime" },
     # rustls-pemfile -- unmaintained, functionality moved to rustls-pki-types;
     # transitive dep, upstream migration tracked
     { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile unmaintained; transitive dep awaiting upstream migration to rustls-pki-types" },
+    { id = "RUSTSEC-2026-0441", reason = "pin-utils unmaintained; async-imap 0.11.3 (and 0.12.0) still depend on it with no release without it; remove after upstream migration, tracked in #12252" },
+    # chrono and chrono-tz -- unmaintained, every version affected, and neither
+    # advisory lists a patched release, so no version satisfies this check.
+    # chrono 0.4.45 is a direct dependency of 11 workspace crates and also comes
+    # in through async-imap 0.11.3, cron 0.15.0, oauth2 5.0.0 and chrono-tz.
+    # chrono-tz 0.10.4 is used only by zeroclaw-runtime. A temporary waiver, not
+    # a fix: drop both entries when the replacement tracked in #12505 lands.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, all versions affected, no patched release; direct dependency of 11 workspace crates, also via async-imap, cron, oauth2 and chrono-tz; temporary until the replacement lands, tracked in #12505" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained, all versions affected, no patched release; used only by zeroclaw-runtime; temporary until the replacement lands, tracked in #12505" },
 ]
 
 [licenses]
