@@ -437,12 +437,12 @@ onboard-openai-auth-api-key = APIキー
 onboard-openai-auth-codex = Codexサブスクリプション
 onboard-openai-codex-followup =
     Codexサブスクリプションの認証はChatGPTアカウントを使用します。
-    エージェントを起動する前に `zeroclaw auth login --provider openai-codex` を実行して認証してください。
+    エージェントを起動する前に `zeroclaw auth login --model-provider openai-codex` を実行して認証してください。
 cli-web-dist-dir-reason-tilde = 展開されない `~` で始まっています
 cli-web-dist-dir-reason-dollar = 展開されない `$` が含まれています
 cli-doctor-web-dist-dir-expansion-warning = gateway.web_dist_dir = "{$path}" — {$reason}。gateway.web_dist_dir はそのまま読み込まれるため、値を自分で展開してください（例: 絶対パス）
 cli-doctor-codex-auth-profile-no-slot = OpenAI Codex 認証情報にサインインしていますが、それを使用するモデルプロバイダースロットがありません。OpenAI プロバイダースロットで `requires_openai_auth = true` を設定し、エージェントの `model_provider` をそこへ向けるか、`zeroclaw quickstart` を実行してください。
-cli-doctor-codex-auth-slot-no-profile = OpenAI スロット {$slots} は `requires_openai_auth = true` を設定していますが、OpenAI Codex 認証情報にサインインしていません。`zeroclaw auth login --provider openai-codex` を実行してください。
+cli-doctor-codex-auth-slot-no-profile = OpenAI スロット {$slots} は `requires_openai_auth = true` を設定していますが、OpenAI Codex 認証情報にサインインしていません。`zeroclaw auth login --model-provider openai-codex` を実行してください。
 cli-doctor-codex-auth-ok = OpenAI Codex 認証情報にサインインしており、モデルプロバイダースロットから参照されています。
 cli-doctor-bootstrap-file-truncated-compact = [{$alias}] {$file}：このファイルを注入するエージェントループおよびチャンネルのターンでは、ファイルごとの上限により {$total} 文字中 {$retained} 文字が保持されます（{$discarded} 文字を破棄、プロンプト全体の予算より前の段階）。このエージェントでは compact_context が有効です。各ブートストラップファイルは {$limit} 文字に制限されます。`[runtime_profiles.{$profile}]` で `compact_context = false` を設定するか、ファイルを短くしてください。
 cli-doctor-bootstrap-file-truncated-compact-no-profile = [{$alias}] {$file}：このファイルを注入するエージェントループおよびチャンネルのターンでは、ファイルごとの上限により {$total} 文字中 {$retained} 文字が保持されます（{$discarded} 文字を破棄、プロンプト全体の予算より前の段階）。このエージェントでは compact_context が有効です（既定値、ランタイムプロファイルは未割り当て）。各ブートストラップファイルは {$limit} 文字に制限されます。`compact_context = false` を指定した `[runtime_profiles.<name>]` を追加し、エージェントに `runtime_profile = "<name>"` を設定してください。またはファイルを短くしてください。

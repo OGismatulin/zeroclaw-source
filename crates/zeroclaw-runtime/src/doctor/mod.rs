@@ -3888,6 +3888,11 @@ mod tests {
             "slot warning should name the offending slot; got: {:?}",
             items[0].message
         );
+        assert!(
+            items[0]
+                .message
+                .contains("auth login --model-provider openai-codex")
+        );
     }
 
     #[test]
