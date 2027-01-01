@@ -179,12 +179,14 @@ mod tests {
         SendMessage::new("**Q?**", "")
     }
 
-    fn question_events(path: &std::path::Path) -> Vec<serde_json::Value> {
+    fn question_events(path: &std::path::Path, session_id: &str) -> Vec<serde_json::Value> {
         std::fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
             .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-            .filter(|ev| ev["event_type"] == "ask_user_question")
+            .filter(|ev| {
+                ev["event_type"] == "ask_user_question" && ev["payload"]["session_id"] == session_id
+            })
             .collect()
     }
 
@@ -238,17 +240,17 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let trace = install_trace(tmp.path());
         let asks: WebhookAsks = Arc::default();
-        let first = WebhookAskChannel::new(asks.clone(), "tg_user_1".into());
-        let second = WebhookAskChannel::new(asks.clone(), "tg_user_1".into());
+        let first = WebhookAskChannel::new(asks.clone(), "tg_user_second".into());
+        let second = WebhookAskChannel::new(asks.clone(), "tg_user_second".into());
         first.send(&question()).await.unwrap();
         assert!(second.send(&question()).await.is_err());
-        let published = question_events(&trace);
+        let published = question_events(&trace, "tg_user_second");
         assert_eq!(
             published.len(),
             1,
             "a rejected question must not be published"
         );
-        assert_eq!(published[0]["payload"]["session_id"], "tg_user_1");
+        assert_eq!(published[0]["payload"]["session_id"], "tg_user_second");
         assert_eq!(published[0]["payload"]["text"], "**Q?**");
     }
 
@@ -260,7 +262,7 @@ mod tests {
         let asks: WebhookAsks = Arc::default();
         let senders: Vec<_> = (0..8)
             .map(|_| {
-                let ch = WebhookAskChannel::new(asks.clone(), "tg_user_1".into());
+                let ch = WebhookAskChannel::new(asks.clone(), "tg_user_concurrent".into());
                 zeroclaw_spawn::spawn!(async move { ch.send(&question()).await.is_ok() })
             })
             .collect();
@@ -271,7 +273,7 @@ mod tests {
             }
         }
         assert_eq!(accepted, 1);
-        assert_eq!(question_events(&trace).len(), 1);
+        assert_eq!(question_events(&trace, "tg_user_concurrent").len(), 1);
     }
 
     #[tokio::test]

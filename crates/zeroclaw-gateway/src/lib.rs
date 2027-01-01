@@ -824,6 +824,8 @@ pub struct WebhookTurnSlot {
     id: u64,
     steer_tx: tokio::sync::mpsc::Sender<zeroclaw_runtime::agent::SteeringInput>,
     waiters: Vec<SteerWaiter>,
+    holds_session: bool,
+    stopped: tokio_util::sync::CancellationToken,
 }
 
 pub(crate) enum Claim {
@@ -861,9 +863,14 @@ pub(crate) fn claim_webhook_turn(
         return Claim::Queued(ack_rx);
     }
     let cancel_handle = register_webhook_cancel_token(state, session_id);
-    if let Some(old) = map.remove(session_id) {
-        cancel_waiters(old.waiters);
-    }
+    // A superseding message inherits it, so `/stop` reaches every queued turn of the session.
+    let stopped = map
+        .remove(session_id)
+        .map(|old| {
+            cancel_waiters(old.waiters);
+            old.stopped
+        })
+        .unwrap_or_default();
     let (steer_tx, steer_rx) = tokio::sync::mpsc::channel(STEER_QUEUE_CAP);
     let id = cancel_handle.0;
     map.insert(
@@ -872,6 +879,8 @@ pub(crate) fn claim_webhook_turn(
             id,
             steer_tx,
             waiters: Vec::new(),
+            holds_session: false,
+            stopped: stopped.clone(),
         },
     );
     Claim::Owner(OwnedTurn {
@@ -880,6 +889,7 @@ pub(crate) fn claim_webhook_turn(
         id,
         steer_rx,
         cancel_handle,
+        stopped,
         released: false,
     })
 }
@@ -892,6 +902,7 @@ pub(crate) fn stop_webhook_turn(state: &AppState, session_id: &str) {
     let (_, token) = register_webhook_cancel_token(state, session_id);
     cas_remove_cancel_token(state, session_id, &token);
     if let Some(old) = map.remove(session_id) {
+        old.stopped.cancel();
         cancel_waiters(old.waiters);
     }
 }
@@ -902,6 +913,7 @@ pub(crate) struct OwnedTurn {
     pub(crate) id: u64,
     pub(crate) steer_rx: tokio::sync::mpsc::Receiver<zeroclaw_runtime::agent::SteeringInput>,
     pub(crate) cancel_handle: WebhookCancelHandle,
+    stopped: tokio_util::sync::CancellationToken,
     released: bool,
 }
 
@@ -960,12 +972,42 @@ impl Drop for OwnedTurn {
     }
 }
 
+type TurnMap = HashMap<String, WebhookTurnSlot>;
+
+fn webhook_turn_map(state: &AppState) -> std::sync::MutexGuard<'_, TurnMap> {
+    state
+        .webhook_turns
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn mark_session_holder(
+    state: &AppState,
+    session_id: Option<&str>,
+    handle: Option<&WebhookCancelHandle>,
+) {
+    if let (Some(sid), Some((id, _))) = (session_id, handle)
+        && let Some(slot) = webhook_turn_map(state).get_mut(sid)
+        && slot.id == *id
+    {
+        slot.holds_session = true;
+    }
+}
+
+// Waiters also own a slot, so only the marked turn counts as the holder.
+fn other_session_holds_lock(state: &AppState, session_id: Option<&str>) -> bool {
+    webhook_turn_map(state)
+        .iter()
+        .any(|(live, slot)| slot.holds_session && Some(live.as_str()) != session_id)
+}
+
 #[derive(Default)]
 pub struct WebhookTurnExtras<'a> {
     pub steering:
         Option<&'a mut tokio::sync::mpsc::Receiver<zeroclaw_runtime::agent::SteeringInput>>,
     pub ask_channel: Option<Arc<dyn zeroclaw_api::channel::Channel>>,
     question: Option<(String, &'static str)>,
+    stopped: tokio_util::sync::CancellationToken,
 }
 
 /// The default agent alias for the gateway's no-`?agent=` listings: the
@@ -4471,7 +4513,8 @@ async fn run_gateway_webhook_agentic_with(
     // working after the v0.8.2 turn-engine consolidation moved the loop's
     // inline record_event calls into upstream's multi-file turn engine.
     let observer: Arc<dyn zeroclaw_runtime::observability::Observer> = Arc::new(
-        zeroclaw_runtime::observability::LegacyTraceObserver::new(observer),
+        zeroclaw_runtime::observability::LegacyTraceObserver::new(observer)
+            .with_session(session_id),
     );
     let runtime: Arc<dyn platform::RuntimeAdapter> =
         Arc::from(platform::create_runtime(&config.runtime)?);
@@ -4710,27 +4753,61 @@ async fn run_gateway_webhook_agentic_with(
     // `session_guard` (async tokio mutex held for this scope), which Drop
     // glue can't async-await over.
     let lock_timeout = std::time::Duration::from_secs(state.webhook_lock_timeout_secs);
-    let mut session_guard =
-        match tokio::time::timeout(lock_timeout, state.webhook_session.lock()).await {
-            Ok(g) => g,
-            Err(_) => {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({"timeout_secs": lock_timeout.as_secs()})),
-                    "webhook_session lock timeout, returning previous_turn_stuck"
-                );
-                // Token was registered in handle_webhook before we got here —
-                // CAS-remove so M3 can register fresh on a future request.
-                if let (Some((_, token)), Some(key)) = (cancel_handle.as_ref(), session_id) {
-                    cas_remove_cancel_token(state, key, token);
-                }
-                return Err(anyhow::Error::new(
-                    zeroclaw_runtime::agent::loop_::PreviousTurnStuck,
-                ));
+    let step = lock_timeout.clamp(
+        std::time::Duration::from_millis(10),
+        std::time::Duration::from_millis(500),
+    );
+    let session_lock = state.webhook_session.lock();
+    tokio::pin!(session_lock);
+    let mut holder_seen = Instant::now();
+    let mut wait_noted = false;
+    let mut session_guard = loop {
+        // The pinned future keeps our place in the queue between steps.
+        if let Ok(guard) = tokio::time::timeout(step, &mut session_lock).await {
+            break guard;
+        }
+        if !std::mem::replace(&mut wait_noted, true) {
+            zeroclaw_runtime::observability::runtime_trace::record_event(
+                "webhook_lock_wait",
+                Some("webhook"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                serde_json::json!({"session_id": session_id}),
+            );
+        }
+        if extras.stopped.is_cancelled() {
+            return Ok(TurnOutcome::Cancelled);
+        }
+        if other_session_holds_lock(state, session_id) {
+            holder_seen = Instant::now();
+        } else if holder_seen.elapsed() >= lock_timeout {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"timeout_secs": lock_timeout.as_secs()})),
+                "webhook_session lock timeout, returning previous_turn_stuck"
+            );
+            // Token was registered in handle_webhook before we got here —
+            // CAS-remove so M3 can register fresh on a future request.
+            if let (Some((_, token)), Some(key)) = (cancel_handle.as_ref(), session_id) {
+                cas_remove_cancel_token(state, key, token);
             }
-        };
+            return Err(anyhow::Error::new(
+                zeroclaw_runtime::agent::loop_::PreviousTurnStuck,
+            ));
+        }
+    };
+    let foreign_history = session_guard
+        .as_ref()
+        .is_some_and(|ws| session_id != Some(ws.session_id.as_str()));
+    if foreign_history && extras.stopped.is_cancelled() {
+        return Ok(TurnOutcome::Cancelled);
+    }
+    mark_session_holder(state, session_id, cancel_handle.as_ref());
 
     let prior_session: Option<WebhookSessionState> = session_guard.take();
     let prior_session_id_matches = prior_session
@@ -6615,6 +6692,10 @@ async fn handle_webhook(
         session_id.as_deref(),
         cancel_handle,
         WebhookTurnExtras {
+            stopped: owned
+                .as_ref()
+                .map(|o| o.stopped.clone())
+                .unwrap_or_default(),
             steering: owned.as_mut().map(|o| &mut o.steer_rx),
             ask_channel,
             question: Some((turn_id, question_state)),
@@ -9013,6 +9094,7 @@ mod tests {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         zeroclaw_log::try_install_capture_subscriber();
+        zeroclaw_log::clear_broadcast_hook();
         let mut receiver = zeroclaw_log::subscribe_or_install();
         while receiver.try_recv().is_ok() {}
         let mut envelopes = Vec::new();
@@ -9380,6 +9462,7 @@ mod tests {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         zeroclaw_log::try_install_capture_subscriber();
+        zeroclaw_log::clear_broadcast_hook();
         let mut receiver = zeroclaw_log::subscribe_or_install();
         while receiver.try_recv().is_ok() {}
 
@@ -9390,13 +9473,15 @@ mod tests {
         assert_eq!(body["incident_id"], incident_id);
 
         let events: Vec<serde_json::Value> = std::iter::from_fn(|| receiver.try_recv().ok())
-            .filter(|event| event["attributes"]["error_role"] == "primary")
+            .filter(|event| {
+                event["attributes"]["error_role"] == "primary"
+                    && event["attributes"]["incident_id"] == incident_id
+            })
             .collect();
         assert_eq!(events.len(), 1, "primary events: {events:?}");
         let event = &events[0];
         assert_eq!(event["event"]["action"], "fail");
         assert_eq!(event["event"]["category"], "agent");
-        assert_eq!(event["attributes"]["incident_id"], incident_id);
         assert_eq!(event["attributes"]["error_code"], "daemon_internal_error");
         assert!(event["attributes"].get("provider").is_none());
         assert!(event["attributes"].get("model").is_none());
@@ -9451,6 +9536,7 @@ mod tests {
 
     #[test]
     fn provider_fallback_event_has_actual_and_requested_identity() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
         use zeroclaw_config::schema::ObservabilityConfig;
         let tmp = tempfile::tempdir().unwrap();
         let cfg = ObservabilityConfig {
@@ -9460,7 +9546,7 @@ mod tests {
                 .join("trace.jsonl")
                 .to_string_lossy()
                 .into_owned(),
-            log_persistence_max_entries: 10,
+            log_persistence_max_entries: 1000,
             ..ObservabilityConfig::default()
         };
         zeroclaw_runtime::observability::runtime_trace::init_from_config(&cfg, tmp.path());
@@ -9474,9 +9560,11 @@ mod tests {
         emit_provider_fallback_event(&fb, Some("tg_user_99999_s_test"));
 
         let raw = std::fs::read_to_string(tmp.path().join("trace.jsonl")).unwrap();
-        let line = raw.lines().rfind(|l| !l.trim().is_empty()).unwrap();
-        let ev: serde_json::Value = serde_json::from_str(line).unwrap();
-        assert_eq!(ev["event_type"], "provider_fallback");
+        let ev = raw
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|row| row["event_type"] == "provider_fallback")
+            .expect("own event in the trace");
         assert_eq!(ev["provider"], "opencode-go"); // legacy column = actual
         assert_eq!(ev["payload"]["requested_provider"], "openai-codex");
         assert_eq!(ev["payload"]["actual_model"], "deepseek-v4-flash");
@@ -9485,6 +9573,7 @@ mod tests {
 
     #[test]
     fn provider_fallback_same_pair_retry_does_not_emit() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
         // reliable.rs records ProviderFallbackInfo on attempt>0 even for same
         // provider+model (a retry/recovery). That MUST NOT produce a degradation
         // event/alert — only a real identity change does.
@@ -9519,6 +9608,7 @@ mod tests {
 
     #[test]
     fn mcp_connect_failure_event_has_server_stage_and_timeout() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
         use zeroclaw_config::schema::ObservabilityConfig;
         let tmp = tempfile::tempdir().unwrap();
         let cfg = ObservabilityConfig {
@@ -9528,7 +9618,7 @@ mod tests {
                 .join("trace.jsonl")
                 .to_string_lossy()
                 .into_owned(),
-            log_persistence_max_entries: 10,
+            log_persistence_max_entries: 1000,
             ..ObservabilityConfig::default()
         };
         zeroclaw_runtime::observability::runtime_trace::init_from_config(&cfg, tmp.path());
@@ -9542,9 +9632,11 @@ mod tests {
         emit_mcp_connect_failure_event(&failure, Some("tg_user_99999_s_test"));
 
         let raw = std::fs::read_to_string(tmp.path().join("trace.jsonl")).unwrap();
-        let line = raw.lines().rfind(|l| !l.trim().is_empty()).unwrap();
-        let ev: serde_json::Value = serde_json::from_str(line).unwrap();
-        assert_eq!(ev["event_type"], "mcp_connect_failure");
+        let ev = raw
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|row| row["event_type"] == "mcp_connect_failure")
+            .expect("own event in the trace");
         assert_eq!(ev["payload"]["server"], "codemap");
         assert_eq!(ev["payload"]["stage"], "boot_connect_timeout");
         assert_eq!(ev["payload"]["timeout_secs"], 10);
@@ -11482,6 +11574,7 @@ path = "{trigger_path}"
             AliasedAgentConfig, McpBundleConfig, McpServerConfig, McpTransport, RiskProfileConfig,
         };
         let _pricing_binding = crate::PRICING_BINDING_TEST_LOCK.lock().await;
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
 
         // Accepts the connection and holds `initialize` for 3s, then fails
         // it: the listing skips the server and the gateway finishes setup.
@@ -11658,6 +11751,7 @@ path = "{trigger_path}"
             return;
         }
         let _pricing_binding = crate::PRICING_BINDING_TEST_LOCK.lock().await;
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         for failed_default in [true, false] {
             let tmp = tempfile::TempDir::new().unwrap();
             let cycle = tmp.path().join("cycle");
@@ -11822,6 +11916,7 @@ path = "{trigger_path}"
         tokio::sync::watch::Sender<bool>,
         tokio::task::JoinHandle<Result<()>>,
     ) {
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         let mut config = Config {
             data_dir: data.join("data"),
             config_path: data.join("config.toml"),
@@ -12108,6 +12203,7 @@ path = "{trigger_path}"
     fn serve_tasks_record_their_lifecycle_below_info() {
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         zeroclaw_log::try_install_capture_subscriber();
+        zeroclaw_log::clear_broadcast_hook();
         let mut receiver = zeroclaw_log::subscribe_or_install();
         let test_case = "serve-tasks-lifecycle-level";
 
@@ -13243,6 +13339,7 @@ path = "{trigger_path}"
         tokio::sync::watch::Sender<bool>,
         tokio::task::JoinHandle<Result<()>>,
     ) {
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         let mut config = Config {
             data_dir: data.join("data"),
             config_path: data.join("config.toml"),
@@ -13592,6 +13689,7 @@ path = "{trigger_path}"
     async fn daemon_startup_gateway_does_not_report_ready_when_tls_setup_fails() {
         // `run_gateway` binds the process-global pricing config handle.
         let _pricing_binding = crate::PRICING_BINDING_TEST_LOCK.lock().await;
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         let tmp = tempfile::TempDir::new().unwrap();
         let mut config = zeroclaw_config::schema::Config {
             data_dir: tmp.path().join("workspace"),
@@ -19248,6 +19346,7 @@ data: [DONE]\n\n";
     fn duplicate_idempotency_log_omits_caller_key() {
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         zeroclaw_log::try_install_capture_subscriber();
+        zeroclaw_log::clear_broadcast_hook();
         let mut receiver = zeroclaw_log::subscribe_or_install();
         while receiver.try_recv().is_ok() {}
 
@@ -19601,6 +19700,7 @@ data: [DONE]\n\n";
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         zeroclaw_log::try_install_capture_subscriber();
+        zeroclaw_log::clear_broadcast_hook();
         let mut receiver = zeroclaw_log::subscribe_or_install();
         while receiver.try_recv().is_ok() {}
 
@@ -19681,7 +19781,10 @@ data: [DONE]\n\n";
         let migrated_final: serde_json::Value = migrated
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .find(|row| row["event"]["action"] == "turn_final_response")
+            .find(|row| {
+                row["event"]["action"] == "turn_final_response"
+                    && row["attributes"]["session_id"] == "tg_user_correlation"
+            })
             .unwrap();
         assert_eq!(migrated_final["trace_id"], turn_id);
         assert_eq!(
@@ -19703,6 +19806,7 @@ data: [DONE]\n\n";
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         zeroclaw_log::try_install_capture_subscriber();
+        zeroclaw_log::clear_broadcast_hook();
         let mut receiver = zeroclaw_log::subscribe_or_install();
         while receiver.try_recv().is_ok() {}
 
@@ -19955,6 +20059,7 @@ data: [DONE]\n\n";
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         zeroclaw_log::try_install_capture_subscriber();
+        zeroclaw_log::clear_broadcast_hook();
         let mut receiver = zeroclaw_log::subscribe_or_install();
         while receiver.try_recv().is_ok() {}
 
@@ -20011,7 +20116,10 @@ data: [DONE]\n\n";
         let markers: Vec<serde_json::Value> = trace
             .lines()
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-            .filter(|row| row["event_type"] == "webhook_question_key_v1")
+            .filter(|row| {
+                row["event_type"] == "webhook_question_key_v1"
+                    && row["payload"]["session_id"] == "s_qa"
+            })
             .collect();
         assert_eq!(markers.len(), 4);
         assert_eq!(turns.len(), 4);
@@ -20043,6 +20151,7 @@ data: [DONE]\n\n";
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         zeroclaw_log::try_install_capture_subscriber();
+        zeroclaw_log::clear_broadcast_hook();
         let mut receiver = zeroclaw_log::subscribe_or_install();
         while receiver.try_recv().is_ok() {}
 
@@ -20163,6 +20272,7 @@ data: [DONE]\n\n";
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         zeroclaw_log::try_install_capture_subscriber();
+        zeroclaw_log::clear_broadcast_hook();
         let mut receiver = zeroclaw_log::subscribe_or_install();
         while receiver.try_recv().is_ok() {}
 
@@ -21012,6 +21122,7 @@ data: [DONE]\n\n";
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         zeroclaw_log::try_install_capture_subscriber();
+        zeroclaw_log::clear_broadcast_hook();
         let mut receiver = zeroclaw_log::subscribe_or_install();
         while receiver.try_recv().is_ok() {}
 
@@ -21054,6 +21165,7 @@ data: [DONE]\n\n";
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         zeroclaw_log::try_install_capture_subscriber();
+        zeroclaw_log::clear_broadcast_hook();
         let mut receiver = zeroclaw_log::subscribe_or_install();
         while receiver.try_recv().is_ok() {}
 
@@ -21066,7 +21178,7 @@ data: [DONE]\n\n";
             &state,
             provider.as_ref(),
             "mock",
-            "test-model",
+            "no-session-model",
             None,
             "hello",
             None,
@@ -21076,7 +21188,10 @@ data: [DONE]\n\n";
         .expect("function-level Result<>");
 
         let events: Vec<serde_json::Value> = std::iter::from_fn(|| receiver.try_recv().ok())
-            .filter(|event| event["message"] == "llm_request")
+            .filter(|event| {
+                event["message"] == "llm_request"
+                    && event["attributes"]["model"] == "no-session-model"
+            })
             .collect();
         zeroclaw_log::clear_broadcast_hook();
         assert!(!events.is_empty(), "no llm_request records captured");
@@ -21205,6 +21320,7 @@ data: [DONE]\n\n";
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         zeroclaw_log::try_install_capture_subscriber();
+        zeroclaw_log::clear_broadcast_hook();
         let mut receiver = zeroclaw_log::subscribe_or_install();
         while receiver.try_recv().is_ok() {}
 
@@ -21238,17 +21354,236 @@ data: [DONE]\n\n";
         );
         let incident_id = body["incident_id"].as_str().unwrap();
         let primary: Vec<serde_json::Value> = std::iter::from_fn(|| receiver.try_recv().ok())
-            .filter(|event| event["attributes"]["error_role"] == "primary")
+            .filter(|event| {
+                event["attributes"]["error_role"] == "primary"
+                    && event["attributes"]["incident_id"] == incident_id
+            })
             .collect();
         assert_eq!(primary.len(), 1, "primary events: {primary:?}");
         assert_eq!(primary[0]["event"]["action"], "fail");
         assert_eq!(primary[0]["event"]["category"], "agent");
-        assert_eq!(primary[0]["attributes"]["incident_id"], incident_id);
         assert_eq!(
             primary[0]["attributes"]["error_code"],
             "previous_turn_stuck"
         );
         zeroclaw_log::clear_broadcast_hook();
+    }
+
+    fn owned_webhook_turn(state: &AppState, session_id: &str) -> OwnedTurn {
+        match claim_webhook_turn(state, session_id, OnBusy::Legacy, "m") {
+            Claim::Owner(turn) => turn,
+            Claim::Queued(_) => panic!("expected owner"),
+        }
+    }
+
+    fn session_lock_state() -> AppState {
+        let mut state =
+            make_test_state(Arc::new(MockModelProvider::default()), Arc::new(MockMemory));
+        state.webhook_lock_timeout_secs = 0;
+        state
+    }
+
+    fn holder_history(session_id: &str) -> WebhookSessionState {
+        WebhookSessionState {
+            session_id: session_id.into(),
+            history: vec![ChatMessage::user("kept")],
+            last_provider: "mock".into(),
+            last_model: "test-model".into(),
+        }
+    }
+
+    fn assert_history_of(session: &Option<WebhookSessionState>, session_id: &str) {
+        let session = session.as_ref().expect("history kept");
+        assert_eq!(session.session_id, session_id);
+        assert_eq!(session.history.len(), 1);
+        assert_eq!(session.history[0].content, "kept");
+    }
+
+    async fn within_five_seconds<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(5), future)
+            .await
+            .expect("the request answers without the session lock")
+    }
+
+    struct WaiterBehindHolder {
+        state: AppState,
+        held: tokio::sync::OwnedMutexGuard<Option<WebhookSessionState>>,
+        _holder: OwnedTurn,
+        waiter: tokio::task::JoinHandle<serde_json::Value>,
+    }
+
+    async fn waiter_behind_holder() -> WaiterBehindHolder {
+        let state = session_lock_state();
+        let mut held = state.webhook_session.clone().lock_owned().await;
+        *held = Some(holder_history("tg_user_1"));
+        let holder = owned_webhook_turn(&state, "tg_user_1");
+        mark_session_holder(&state, Some("tg_user_1"), Some(&holder.cancel_handle));
+        let waiting = state.clone();
+        let waiter = zeroclaw_spawn::spawn!(async move {
+            webhook_json(&waiting, "tg_chat_1_user_1", "hello", None, None).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        WaiterBehindHolder {
+            state,
+            held,
+            _holder: holder,
+            waiter,
+        }
+    }
+
+    #[tokio::test]
+    async fn webhook_waits_while_another_session_turn_is_live() {
+        let state = session_lock_state();
+        let held = state.webhook_session.clone().lock_owned().await;
+        let turn = owned_webhook_turn(&state, "tg_user_1");
+        mark_session_holder(&state, Some("tg_user_1"), Some(&turn.cancel_handle));
+        zeroclaw_spawn::spawn!(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            drop(held);
+        });
+
+        let response = within_five_seconds(test_correlated_webhook(
+            state.clone(),
+            "tg_chat_1_user_1",
+            "hello",
+        ))
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn webhook_own_turn_does_not_extend_the_session_lock_wait() {
+        let state = session_lock_state();
+        let _held = state.webhook_session.clone().lock_owned().await;
+
+        let response =
+            within_five_seconds(test_correlated_webhook(state.clone(), "tg_user_1", "hello")).await;
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn webhook_waiters_do_not_extend_a_stopped_holder() {
+        let state = session_lock_state();
+        let _held = state.webhook_session.clone().lock_owned().await;
+        let turn = owned_webhook_turn(&state, "tg_user_1");
+        mark_session_holder(&state, Some("tg_user_1"), Some(&turn.cancel_handle));
+        stop_webhook_turn(&state, "tg_user_1");
+
+        let (second, third) = within_five_seconds(async {
+            tokio::join!(
+                test_correlated_webhook(state.clone(), "tg_user_2", "hello"),
+                test_correlated_webhook(state.clone(), "tg_user_3", "hello"),
+            )
+        })
+        .await;
+
+        assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(third.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn webhook_stopped_waiter_keeps_the_other_history() {
+        let wait = waiter_behind_holder().await;
+
+        stop_webhook_turn(&wait.state, "tg_chat_1_user_1");
+        let body = within_five_seconds(wait.waiter).await.unwrap();
+
+        assert_eq!(body["status"], "cancelled");
+        assert_history_of(&wait.held, "tg_user_1");
+        drop(wait.held);
+        assert_history_of(&*wait.state.webhook_session.lock().await, "tg_user_1");
+    }
+
+    #[tokio::test]
+    async fn webhook_waiter_stopped_as_the_lock_frees_keeps_the_other_history() {
+        let wait = waiter_behind_holder().await;
+
+        stop_webhook_turn(&wait.state, "tg_chat_1_user_1");
+        drop(wait.held);
+        let body = within_five_seconds(wait.waiter).await.unwrap();
+
+        assert_eq!(body["status"], "cancelled");
+        assert_history_of(&*wait.state.webhook_session.lock().await, "tg_user_1");
+    }
+
+    #[tokio::test]
+    async fn webhook_stop_holds_when_a_new_message_arrives_before_the_waiter_resumes() {
+        let wait = waiter_behind_holder().await;
+
+        stop_webhook_turn(&wait.state, "tg_chat_1_user_1");
+        let _next = owned_webhook_turn(&wait.state, "tg_chat_1_user_1");
+        let body = within_five_seconds(wait.waiter).await.unwrap();
+
+        assert_eq!(body["status"], "cancelled");
+        assert_history_of(&wait.held, "tg_user_1");
+    }
+
+    #[tokio::test]
+    async fn webhook_stop_reaches_a_superseded_waiter() {
+        let wait = waiter_behind_holder().await;
+
+        let _next = owned_webhook_turn(&wait.state, "tg_chat_1_user_1");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !wait.waiter.is_finished(),
+            "superseding alone keeps the turn queued"
+        );
+        stop_webhook_turn(&wait.state, "tg_chat_1_user_1");
+        let body = within_five_seconds(wait.waiter).await.unwrap();
+
+        assert_eq!(body["status"], "cancelled");
+        assert_history_of(&wait.held, "tg_user_1");
+    }
+
+    #[tokio::test]
+    async fn webhook_second_session_waits_for_a_real_turn_whose_tool_rows_name_it() {
+        use zeroclaw_config::schema::{LogPersistence, ObservabilityConfig};
+
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let trace_path = tmp.path().join("trace.jsonl");
+        zeroclaw_runtime::observability::runtime_trace::init_from_config(
+            &ObservabilityConfig {
+                log_persistence: LogPersistence::Rolling,
+                log_persistence_path: trace_path.to_string_lossy().into_owned(),
+                log_persistence_max_entries: 1000,
+                ..ObservabilityConfig::default()
+            },
+            tmp.path(),
+        );
+        let provider = Arc::new(ScriptedToolProvider::new("nonexistent_tool", "{}", 500));
+        let mut state = make_test_state(provider, Arc::new(MockMemory));
+        state.webhook_lock_timeout_secs = 0;
+        let first_state = state.clone();
+        let first = zeroclaw_spawn::spawn!(async move {
+            webhook_json(&first_state, "tg_chat_62_user_62", "m1", None, None).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let second = webhook_json(&state, "tg_user_62", "m2", None, None).await;
+
+        assert_eq!(second["status"], "ok", "{second}");
+        assert_eq!(first.await.unwrap()["status"], "ok");
+        let trace = std::fs::read_to_string(&trace_path).unwrap();
+        let rows: Vec<serde_json::Value> = trace
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|row| row["event_type"] == "tool_call_result"
+                    && row["payload"]["session_id"] == "tg_chat_62_user_62"),
+            "{trace}"
+        );
+        let waited: Vec<_> = rows
+            .iter()
+            .filter(|row| row["event_type"] == "webhook_lock_wait")
+            .map(|row| &row["payload"]["session_id"])
+            .filter(|session| session.as_str().is_some_and(|id| id.ends_with("_62")))
+            .collect();
+        assert_eq!(waited, ["tg_user_62"], "{trace}");
     }
 
     #[tokio::test]
@@ -23257,6 +23592,7 @@ mod accept_error_tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let _pricing_binding = crate::PRICING_BINDING_TEST_LOCK.lock().await;
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         let tmp = tempfile::TempDir::new().unwrap();
         let mut config = zeroclaw_config::schema::Config {
             data_dir: tmp.path().join("workspace"),

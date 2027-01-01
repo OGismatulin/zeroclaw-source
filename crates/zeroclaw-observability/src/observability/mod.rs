@@ -351,12 +351,22 @@ fn warn_otel_content_policy(config: OtelContentConfig) {
 /// `turn_final_response` stay explicit gateway-side emits.
 pub struct LegacyTraceObserver {
     inner: std::sync::Arc<dyn Observer>,
+    session_id: Option<String>,
 }
 
 impl LegacyTraceObserver {
     #[must_use]
     pub fn new(inner: std::sync::Arc<dyn Observer>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            session_id: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_session(mut self, session_id: Option<&str>) -> Self {
+        self.session_id = session_id.map(str::to_string);
+        self
     }
 }
 
@@ -394,7 +404,11 @@ impl Observer for LegacyTraceObserver {
                 turn_id.as_deref(),
                 None,
                 None,
-                serde_json::json!({ "tool": tool, "arguments": arguments }),
+                serde_json::json!({
+                    "tool": tool,
+                    "arguments": arguments,
+                    "session_id": self.session_id,
+                }),
             ),
             ObserverEvent::ToolCall {
                 tool,
@@ -411,7 +425,11 @@ impl Observer for LegacyTraceObserver {
                 turn_id.as_deref(),
                 Some(*success),
                 None,
-                serde_json::json!({ "tool": tool, "output": result }),
+                serde_json::json!({
+                    "tool": tool,
+                    "output": result,
+                    "session_id": self.session_id,
+                }),
             ),
             _ => {}
         }
@@ -957,6 +975,61 @@ mod tests {
             row.get("messages").is_none(),
             "no `messages` key must leak into the legacy row shape"
         );
+    }
+
+    const SESSION_ROW_PROBE_TOOL: &str = "v091-session-row-probe-tool";
+
+    #[test]
+    fn legacy_tool_rows_carry_the_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = ObservabilityConfig {
+            log_persistence: zeroclaw_config::schema::LogPersistence::Rolling,
+            log_persistence_path: tmp
+                .path()
+                .join("trace.jsonl")
+                .to_string_lossy()
+                .into_owned(),
+            log_persistence_max_entries: 1000,
+            ..ObservabilityConfig::default()
+        };
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _trace_guard = runtime_trace::TRACE_TEST_LOCK.blocking_lock();
+        runtime_trace::init_from_config(&cfg, tmp.path());
+
+        let observer = LegacyTraceObserver::new(Arc::new(CountingObserver::default()))
+            .with_session(Some("tg_user_99999_s_row"));
+        observer.record_event(&ObserverEvent::ToolCallStart {
+            tool: SESSION_ROW_PROBE_TOOL.into(),
+            tool_call_id: None,
+            arguments: None,
+            channel: Some("webhook".into()),
+            agent_alias: None,
+            parent_agent_alias: None,
+            turn_id: Some("turn-1".into()),
+        });
+        observer.record_event(&ObserverEvent::ToolCall {
+            tool: SESSION_ROW_PROBE_TOOL.into(),
+            tool_call_id: None,
+            duration: std::time::Duration::from_millis(1),
+            success: true,
+            arguments: None,
+            result: Some("done".into()),
+            channel: Some("webhook".into()),
+            agent_alias: None,
+            parent_agent_alias: None,
+            turn_id: Some("turn-1".into()),
+        });
+
+        let raw = std::fs::read_to_string(tmp.path().join("trace.jsonl")).unwrap();
+        let sessions: Vec<serde_json::Value> = raw
+            .lines()
+            .filter(|line| line.contains(SESSION_ROW_PROBE_TOOL))
+            .map(|line| {
+                let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                row["payload"]["session_id"].clone()
+            })
+            .collect();
+        assert_eq!(sessions, ["tg_user_99999_s_row", "tg_user_99999_s_row"]);
     }
 
     #[test]
