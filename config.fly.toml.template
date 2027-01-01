@@ -394,6 +394,14 @@ allowed_domains = ["*"]
 max_response_size = 100000
 timeout_secs = 30
 
+# Google Workspace (gws CLI). Личный OAuth-файл пользователя; без файла вызов
+# отвечает ошибкой входа. docs/setup/google-workspace.md
+[google_workspace]
+enabled = true
+credentials_path = "__USER_WORKSPACE__/state/google_workspace/credentials.json"
+audit_log = true
+timeout_secs = 60
+
 # ── Jira tool ───────────────────────────────────────────────────────────────
 [jira]
 enabled = true
