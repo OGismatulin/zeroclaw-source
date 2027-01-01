@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["OPENCODE_SESSION_HEADER","OPENCODE_USER_AGENT"],"fn":["is_opencode_target","operator_pinned_session","redirect_policy","restrict_redirects","session_token"],"struct":["RouterProfile"]};
