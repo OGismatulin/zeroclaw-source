@@ -313,6 +313,15 @@ RUN curl -fsSL "https://gitlab.com/gitlab-org/cli/-/releases/v${GLAB_VERSION}/do
  && install -m 0755 /tmp/bin/glab /usr/local/bin/glab \
  && rm -rf /tmp/glab.tgz /tmp/bin \
  && glab --version
+# Google Workspace CLI for the native google_workspace tool.
+ARG GWS_VERSION=0.22.5
+ARG GWS_SHA256=de78ecdbd2f1a84cca0063a7ecbc440240fc14b6ebccbb17f4646b792a8c5c1f
+RUN curl -fsSL "https://github.com/googleworkspace/cli/releases/download/v${GWS_VERSION}/google-workspace-cli-x86_64-unknown-linux-gnu.tar.gz" \
+      -o /tmp/gws.tgz \
+ && echo "${GWS_SHA256}  /tmp/gws.tgz" | sha256sum -c - \
+ && tar -xzf /tmp/gws.tgz -C /usr/local/bin ./gws \
+ && rm /tmp/gws.tgz \
+ && gws --version
 COPY --from=ppcli /out/ /usr/local/bin/
 RUN for b in techmeme arxiv yahoo-finance digg news-rss; do "$b-pp-cli" --version; done
 # git push to github.com uses gh as credential helper (token stays out of URLs/logs).
