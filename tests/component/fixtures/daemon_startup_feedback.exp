@@ -12,8 +12,10 @@ proc require_output {phase mode pattern {limit 15}} {
     expect $mode $pattern {} timeout {error "$phase: timeout"} eof {error "$phase: EOF"}
 }
 
+# A background job may write right after the prompt, so the prompt is a unique
+# string and is not expected to end the buffer.
 proc prompt {} {
-    require_output "shell prompt" -re {[$#] $}
+    require_output "shell prompt" -exact "PTY_PROMPT>"
 }
 
 proc open_shell {pid_file} {
@@ -23,10 +25,10 @@ proc open_shell {pid_file} {
     set receipt [open $pid_file w]
     puts $receipt [exp_pid]
     close $receipt
-    prompt
+    require_output "shell start" -re {[$#] $}
     send -- "stty -echo\r"
-    prompt
-    send -- "set -m\r"
+    require_output "shell echo off" -re {[$#] $}
+    send -- "PS1='PTY_'PROMPT'>'; set -m\r"
     prompt
 }
 
@@ -54,6 +56,7 @@ proc transitions {} {
     require_output "daemon startup" -exact "daemon starting"
     send -- "\032"
     require_output "daemon suspend" -re {Stopped}
+    prompt
     send -- "bg\r"
     prompt
     if {$env(PTY_FAULT) ne "endpoint"} {
