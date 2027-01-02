@@ -1361,7 +1361,15 @@ _CURL_DATA = {"-d", "-F", "-H", "--data", "--data-ascii", "--data-binary", "--da
               "--form", "--header", "--json"}
 _CURL_TEXT = {"-A", "-X", "-o", "-u", "--data-raw", "--form-string", "--output", "--user-agent",
               "--request", "--user"}
+_RECURSIVE = {"find", "tree", "rg", "du"}
+# Оператор в кавычках или после \\ — текст: на время разбора прячем его от shlex.
+_QUOTED_OPS = {ord(ch): 0xE000 + ord(ch) for ch in "();<>|&"}
+_PLAIN_OPS = {code: source for source, code in _QUOTED_OPS.items()}
 _AUDIT_FIELDS = {"kind", "id", "ts", "user", "tool", "path", "evidence"}
+
+
+class _Walked(str):
+    pass
 
 
 def _unsafe_path(path: str) -> bool:
@@ -1382,10 +1390,15 @@ def _protected_path(user: str, raw: str) -> tuple[str | None, bool]:
         return None, False
     home = f"/zeroclaw-data/workspaces/{user}/workspace"
     path = "/" + posixpath.normpath(posixpath.join(home, raw)).lstrip("/")
+    # Рекурсивный обход от корня тома или выше проходит и по защищённым каталогам.
+    if isinstance(raw, _Walked) and path in ("/", "/zeroclaw-data"):
+        return "/zeroclaw-data/*", False
     parts = path.split("/")[1:]
     if len(parts) < 2 or parts[0] != "zeroclaw-data":
         return None, False
-    if parts[1] == "workspaces":
+    if re.search(r"[*?\[{$]", parts[1]):  # маска захватывает и защищённые каталоги
+        path = "/zeroclaw-data/*"
+    elif parts[1] == "workspaces":
         # Любая маска или переменная на месте пользователя может попасть в чужой каталог.
         if len(parts) > 2 and (parts[2] == user or not re.search(r"^tg_[0-9]+$|[*?\[{$]", parts[2])):
             return None, False
@@ -1397,22 +1410,24 @@ def _protected_path(user: str, raw: str) -> tuple[str | None, bool]:
     return path, unsafe
 
 
-def _flatten_shell(command: str) -> tuple[str, list[str]]:
-    """Убрать комментарии и тела heredoc, переводы строк сделать разделителями.
+def _flatten_shell(command: str) -> tuple[str, list[str], list[str]]:
+    """Убрать комментарии, переводы строк сделать разделителями, heredoc — `<<< номер`.
 
     Второе значение — тела подстановок из двойных кавычек: для shlex они часть одного слова.
+    Третье — тела heredoc по номерам.
     """
     out: list[str] = []
     substitutions: list[str] = []
     tick = -1
     heredocs: list[str] = []
+    bodies: list[str] = []
     quote = ""
     i = 0
     while i < len(command):
         ch = command[i]
         if ch == "\\" and quote != "'":
             if command[i + 1:i + 2] != "\n":
-                out.append(command[i:i + 2])
+                out.append(ch + command[i + 1:i + 2].translate(_QUOTED_OPS))
             i += 2
             continue
         if quote == '"' and command.startswith("$(", i) and not command.startswith("$((", i):
@@ -1439,6 +1454,7 @@ def _flatten_shell(command: str) -> tuple[str, list[str]]:
         elif command.startswith("<<", i) and not command.startswith("<<<", i) and command[i - 1:i] != "<":
             heredoc = _HEREDOC_RE.match(command, i)
             if heredoc:
+                out.append(f" <<< {len(bodies) + len(heredocs)} ")
                 heredocs.append(heredoc[2])
                 i = heredoc.end()
                 continue
@@ -1448,22 +1464,25 @@ def _flatten_shell(command: str) -> tuple[str, list[str]]:
             continue
         elif ch == "\n":
             i += 1
+            body = i
             while heredocs and i < len(command):
                 end = command.find("\n", i)
                 end = len(command) if end < 0 else end
                 if command[i:end].strip() == heredocs[0]:
                     heredocs.pop(0)
+                    bodies.append(command[body:i])
+                    body = end + 1
                 i = end + 1
             out.append(";")
             continue
-        out.append(ch)
+        out.append(ch.translate(_QUOTED_OPS) if quote and ch != quote else ch)
         i += 1
-    return "".join(out), substitutions
+    return "".join(out), substitutions, bodies
 
 
 def _shell_operands(command: str, depth: int = 0) -> Iterable[str | None]:
     """Файловые операнды; None — часть команды разобрать не удалось, остальное идёт дальше."""
-    flat, substitutions = _flatten_shell(command)
+    flat, substitutions, bodies = _flatten_shell(command)
     if not depth:
         for inner in substitutions:
             yield from _shell_operands(inner, 1)
@@ -1471,7 +1490,7 @@ def _shell_operands(command: str, depth: int = 0) -> Iterable[str | None]:
     lexer.whitespace_split = True
     lexer.commenters = ""
     words: list[str] = []
-    redirect = ""
+    redirect = stdin = ""
     try:
         for token in chain(lexer, [";"]):
             if token and set(token) <= set("();<>|&"):
@@ -1480,14 +1499,16 @@ def _shell_operands(command: str, depth: int = 0) -> Iterable[str | None]:
                         words.pop()
                     redirect = token
                 else:
-                    yield from _segment_operands(words, depth)
-                    words, redirect = [], ""
+                    yield from _segment_operands(words, depth, stdin)
+                    words, redirect, stdin = [], "", ""
             elif redirect:
                 if redirect == "<":
-                    yield token
+                    yield token.translate(_PLAIN_OPS)
+                elif redirect == "<<<" and token.isdigit() and int(token) < len(bodies):
+                    stdin = bodies[int(token)]
                 redirect = ""
             else:
-                words.append(token)
+                words.append(token.translate(_PLAIN_OPS))
     except ValueError:  # незакрытая кавычка
         yield None
 
@@ -1579,7 +1600,23 @@ def _curl_operands(args: list[str]) -> Iterable[str]:
     yield from _option_operands(plain)
 
 
-def _segment_operands(words: list[str], depth: int) -> Iterable[str | None]:
+def _python_operands(code: str) -> Iterable[str | None]:
+    try:
+        yield from list(_python_reads(code))
+    except (ValueError, SyntaxError, RecursionError):
+        yield None
+
+
+def _copy_sources(args: list[str]) -> list[str]:
+    for index, arg in enumerate(args):
+        if arg in ("-t", "--target-directory"):
+            return list(_option_operands(args[:index] + args[index + 2:]))
+        if re.match(r"-t.|--target-directory=", arg):
+            return list(_option_operands(args[:index] + args[index + 1:]))
+    return list(_option_operands(args))[:-1]
+
+
+def _segment_operands(words: list[str], depth: int, stdin: str = "") -> Iterable[str | None]:
     start = 0
     while start < len(words) and (words[start] in _SHELL_PREFIXES
                                   or re.match(r"[A-Za-z_]\w*=|\d+[smh]?$", words[start])):
@@ -1597,25 +1634,30 @@ def _segment_operands(words: list[str], depth: int) -> Iterable[str | None]:
                 if not depth:
                     yield from _shell_operands(args[index + 1], 1)
                 return
+        if stdin and not depth:
+            yield from _shell_operands(stdin, 1)
         yield from _option_operands(args)
     elif re.fullmatch(r"python[0-9.]*", name):
         for index, arg in enumerate(args):
+            if index and args[index - 1] in ("-X", "-W"):
+                continue
             if not arg.startswith("-"):
                 break
             if re.fullmatch(r"-[A-Za-z]*c", arg):
                 code = args[index + 1] if index + 1 < len(args) else ""
-                try:
-                    yield from list(_python_reads(code))
-                except (ValueError, SyntaxError, RecursionError):
-                    yield None
+                yield from _python_operands(code)
                 if "argv" in code:  # иначе аргументы после -c программа не читает
                     yield from _option_operands(args[index + 2:], ("-o",))
                 return
+        if stdin:
+            yield from _python_operands(stdin)
         yield from _option_operands(args, ("-o",))
     elif name == "rg" and "--files" in args:  # шаблона нет, все операнды — пути
-        yield from _option_operands(args)
+        yield from map(_Walked, _option_operands(args))
     elif name in ("grep", "egrep", "fgrep", "rg"):
-        yield from _grep_operands(args)
+        recursive = name == "rg" or any(
+            re.fullmatch(r"-[A-Za-z]*[rR][A-Za-z]*|--(?:dereference-)?recursive", arg) for arg in args)
+        yield from map(_Walked if recursive else str, _grep_operands(args))
     elif name == "sed":
         yield from _filtered_operands(args, inline="e")
     elif name == "jq":
@@ -1639,7 +1681,9 @@ def _segment_operands(words: list[str], depth: int) -> Iterable[str | None]:
     elif name == "uniq":  # второй операнд — файл вывода
         yield from list(_option_operands(args, ("-f", "-s", "-w")))[:1]
     elif name in ("cp", "mv"):
-        yield from list(_option_operands(args))[:-1]
+        yield from _copy_sources(args)
+    elif name in _RECURSIVE or name == "ls" and any(re.fullmatch(r"-[A-Za-z]*R[A-Za-z]*", arg) for arg in args):
+        yield from map(_Walked, _option_operands(args))
     else:
         yield from _option_operands(args, ("-o",) if name in ("sort", "wget") else ())
 
@@ -1680,7 +1724,7 @@ def _python_reads(code: str) -> Iterable[str]:
 def _read_operands(tool: str, args: dict) -> Iterable[str | None]:
     value = args[_PATH_FIELDS[tool]]
     if tool != "shell":
-        yield value
+        yield _Walked(value) if tool == "content_search" else value
     elif _PATH_HINT_RE.search(value):
         yield from _shell_operands(value)
 
